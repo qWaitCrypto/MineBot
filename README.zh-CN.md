@@ -8,9 +8,10 @@
 
 ![MineBot 从林间基地出发，前往末地](assets/readme/hero.webp)
 
-<!-- 实机视频链接：Bilibili | YouTube -->
+**[B 站实机全程 · 从空手开局到击败末影龙](https://www.bilibili.com/video/BV14Z2xzpEHj/)**
 
-**MineBot 已在普通难度击败末影龙。** 在生存实测中，它从空背包起步采集资源，建造下界传送门，在下界要塞迎战烈焰人，再用末影之眼寻找主世界要塞。
+普通难度 · 世界种子 `1181451838371446027`<br>
+Agent `gpt-6.3-astra` (medium) · Decision `strands-decider-31B`
 
 - **真实客户端**。MineBot 通过 Fabric 模组操作 Minecraft Java 版角色。服务端无需安装 MineBot，也无需给机器人管理员权限。
 - **异步行动**。角色移动和应对危险时，Agent 可以同时规划下一步。

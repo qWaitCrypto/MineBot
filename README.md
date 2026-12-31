@@ -8,11 +8,10 @@ Developer preview · Minecraft Java **26.1.2** · Linux or WSL2 · [MIT](LICENSE
 
 ![MineBot setting out from a forest workshop toward the End](assets/readme/hero.webp)
 
-<!-- Gameplay video links: YouTube | Bilibili -->
+**[Watch on Bilibili · From an empty inventory to defeating the Ender Dragon](https://www.bilibili.com/video/BV14Z2xzpEHj/)**
 
-**MineBot has defeated the Ender Dragon on Normal difficulty.** In survival
-play, it has gathered resources from an empty inventory, built a Nether
-portal, fought blazes in a fortress, and tracked down a stronghold.
+Normal difficulty · Seed `1181451838371446027`<br>
+Agent `gpt-6.3-astra` (medium) · Decision `strands-decider-31B`
 
 - **Client-side play.** A Fabric mod controls the character. The server needs no MineBot mod or operator privileges for the bot.
 - **Asynchronous control.** The Agent can plan the next job while the character moves and reacts to danger.
