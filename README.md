@@ -22,11 +22,12 @@ still gathering wood. If a skeleton interrupts the trip, Decision can
 choose to retreat. The next plan can use a different cave and keep the
 same goal.
 
-| Layer | What it controls |
-| --- | --- |
-| [Agent](minebot/app/session.py) | Goals, plans, tool use and what counts as progress |
-| [Decision](minebot/app/decision_client.py) | Immediate choices such as continuing work, fighting or retreating |
-| [Body](minecraft/client/body/) | Movement, aiming, crafting, combat and observations from the game |
+![MineBot Agent Harness. The Agent plans work while Decision responds to events. Both share one Body and receive feedback from Minecraft.](assets/readme/agent-harness.png)
+
+The solid arrows show how the [Agent’s programs](minebot/app/session.py)
+and [Decision’s tactical choices](minebot/app/decision_client.py) share
+control of the [Body](minecraft/client/body/). The dashed arrows show how
+observations from the game inform the next tactical choice and the next plan.
 
 This repository includes the Agent runtime, the Decision client and the
 Fabric mod. **Bring a tool-capable language model for the Agent.** The

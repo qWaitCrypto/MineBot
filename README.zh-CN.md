@@ -10,6 +10,14 @@ MineBot 通过真实的 Minecraft Java 版客户端行动。它能采矿、合�
 
 MineBot 已在普通难度击败末影龙。项目目前处于开发预览阶段，每局表现会受到地形、模型和响应速度影响。
 
+## MineBot 如何行动
+
+比如你让它做一面盾牌。Body 还在砍树时，Agent 就能开始规划去哪里找铁。路上遇到骷髅，Decision 可以临场决定撤退。Agent 拿到新的观察结果后，可以换个矿洞继续找铁。
+
+![MineBot 运行原理图。Agent 异步规划，Decision 临场决策，两者共用一个 Body，并从游戏世界获得反馈。](assets/readme/agent-harness.png)
+
+沿实线看，[Agent](minebot/app/session.py) 编写的动作程序和 [Decision](minebot/app/decision_client.py) 的临场选择，通过控制层交给同一个 [Body](minecraft/client/body/) 执行。沿青色虚线看，游戏里的变化和执行结果会反馈给 Decision，也会进入 Agent 下一轮规划的上下文。
+
 ## 运行前要准备什么
 
 | 你想做的事 | 需要准备 |
@@ -18,7 +26,7 @@ MineBot 已在普通难度击败末影龙。项目目前处于开发预览阶段
 | 进入游戏 | JDK 25、Bash、`ss`、图形桌面、Minecraft Java 版 26.1.2 服务器、支持工具调用的语言模型 |
 | 让模型参与即时战斗决策 | 另行提供[兼容的 Decision 服务](CONFIGURATION.md#decision-service) |
 
-Agent 负责理解目标和调整计划，Decision 负责临场选择，Body 负责操作游戏并反馈实际结果。仓库包含 Decision 客户端，服务端和权重需另行准备。未连接该服务时，只有有限的本地应急行为。
+仓库包含 Decision 客户端，服务端和权重需另行准备。未连接该服务时，只有有限的本地应急行为。
 
 ## 第一次运行
 
