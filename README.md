@@ -1,19 +1,22 @@
 # MineBot
 
-**Give a Minecraft survival player a goal in plain language and watch it figure out how to get there.**
+**Give MineBot a goal in plain language. It plans and plays in a real Minecraft Java client.**
 
-[简体中文](README.zh-CN.md) · [First game](#play-locally) · [Configuration](CONFIGURATION.md) · [Architecture](ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md)
+[简体中文](README.zh-CN.md) · [Quick start](#offline-quick-start) · [First game](#play-locally) · [Configuration](CONFIGURATION.md) · [Architecture](ARCHITECTURE.md)
+
+Developer preview · Minecraft Java **26.1.2** · Linux or WSL2 · [MIT](LICENSE)
 
 ![MineBot setting out from a forest workshop toward the End](assets/readme/hero.webp)
 
-MineBot plays through a real Minecraft Java Edition client. It can collect
-resources, craft equipment, build portals, explore and fight. You can talk
-to it while it works, change the goal or leave it to choose the next step.
+<!-- Gameplay video links: YouTube | Bilibili -->
 
-**Developer preview** · Minecraft Java **26.1.2** · Linux or WSL2 · MIT
+**MineBot has defeated the Ender Dragon on Normal difficulty.** In survival
+play, it has gathered resources from an empty inventory, built a Nether
+portal, fought blazes in a fortress, and tracked down a stronghold.
 
-MineBot has defeated the Ender Dragon on Normal difficulty. Outcomes vary
-with terrain, model choices and the time it takes to get a decision.
+- **Client-side play.** A Fabric mod controls the character. The server needs no MineBot mod or operator privileges for the bot.
+- **Asynchronous control.** The Agent can plan the next job while the character moves and reacts to danger.
+- **Open-ended goals.** You can change the goal mid-task. The Agent chooses the route and judges open-ended results. There’s no scripted path to the dragon.
 
 ## How it plays
 
@@ -24,16 +27,28 @@ same goal.
 
 ![MineBot Agent Harness. The Agent plans work while Decision responds to events. Both share one Body and receive feedback from Minecraft.](assets/readme/agent-harness.png)
 
-The solid arrows show how the [Agent’s programs](minebot/app/session.py)
-and [Decision’s tactical choices](minebot/app/decision_client.py) share
-control of the [Body](minecraft/client/body/). The dashed arrows show how
-observations from the game inform the next tactical choice and the next plan.
+The solid arrows show who controls the character. The cyan arrows carry
+observations and action results back to Decision and the Agent.
 
-This repository includes the Agent runtime, the Decision client and the
-Fabric mod. **Bring a tool-capable language model for the Agent.** The
-low-latency Decision service and its weights are separate. Without that
-service, the runtime has limited local fallbacks. For model-driven combat
-and handoffs, [connect a Decision service](CONFIGURATION.md#decision-service).
+| Layer | When it acts | What it does |
+| --- | --- | --- |
+| [Agent](minebot/app/session.py) | Each planning turn | Writes programs, sets priorities, and revises the plan. |
+| [Decision](minebot/app/decision_client.py) | When the situation changes | Chooses whether to continue, interrupt, fight, or retreat. |
+| [Body](minecraft/client/body/) | Each game tick | Moves, aims, uses items, and reports what happened. |
+
+## Two ways to play
+
+Start with a language model that supports tool calls. You can run your
+first task without setting up a Decision server.
+
+| Model setup | What to try |
+| --- | --- |
+| Agent only | Gather wood, build a shelter, or explore together. Local reactions to danger are limited. |
+| Agent + [Decision service](CONFIGURATION.md#decision-service) | Try combat and expeditions where a tactical model can interrupt work and hand control back. |
+
+The repository includes the Agent runtime, Fabric mod, and Decision client.
+You supply the Agent model. The optional Decision server and its weights
+are separate.
 
 ## Offline quick start
 
@@ -108,6 +123,12 @@ Watch the client join the world and check the inventory for three logs.
 The session stays open for your next request. If a step fails, start with
 [the matching troubleshooting entry](SUPPORT.md#troubleshooting).
 
+Press `:` in the panel to try another goal in the same world.
+
+- “Build a covered bench by the village well. Keep the path clear.”
+- “Come mining with me. I’ll dig the tunnel, you light it up.”
+- “Defeat the Ender Dragon.”
+
 ## Watch and steer
 
 ![MineBot panel with the current task, actions and game state](assets/readme/panel-overview.webp)
@@ -127,8 +148,9 @@ These keys apply to an interactive terminal session.
 Use `minebot attach` to return. See [sessions and logs](CONFIGURATION.md#sessions-and-logs)
 for multiple sessions, foreground mode and replay.
 
-## Development
+## Documentation and development
 
+- [Configuration](CONFIGURATION.md) covers models, accounts, and servers.
 - [Architecture](ARCHITECTURE.md) follows one request from the Agent to the game.
 - [Testing](TESTING.md) covers offline checks, client tests and live verification.
 - [Contributing](CONTRIBUTING.md) explains how to share a fix or a reproducible game situation.

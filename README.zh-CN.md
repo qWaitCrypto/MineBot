@@ -2,13 +2,19 @@
 
 **用一句话给出目标，看它自己在《我的世界》里想办法。**
 
-[English](README.md) · [详细配置](CONFIGURATION.md) · [工作原理](ARCHITECTURE.md) · [参与开发](CONTRIBUTING.md)
+[English](README.md) · [快速开始](#离线检查) · [第一局](#本地运行) · [详细配置](CONFIGURATION.md) · [工作原理](ARCHITECTURE.md)
+
+开发预览版 · Minecraft Java **26.1.2** · Linux 或 WSL2 · [MIT](LICENSE)
 
 ![MineBot 从林间基地出发，前往末地](assets/readme/hero.webp)
 
-MineBot 通过真实的 Minecraft Java 版客户端行动。它能采矿、合成、建造传送门、探索和战斗。你可以随时跟它说话、改变目标，也可以让它自己决定下一步。
+<!-- 实机视频链接：Bilibili | YouTube -->
 
-MineBot 已在普通难度击败末影龙。项目目前处于开发预览阶段，每局表现会受到地形、模型和响应速度影响。
+**MineBot 已在普通难度击败末影龙。** 在生存实测中，它从空背包起步采集资源，建造下界传送门，在下界要塞迎战烈焰人，再用末影之眼寻找主世界要塞。
+
+- **真实客户端**。MineBot 通过 Fabric 模组操作 Minecraft Java 版角色。服务端无需安装 MineBot，也无需给机器人管理员权限。
+- **异步行动**。角色移动和应对危险时，Agent 可以同时规划下一步。
+- **开放目标**。你可以中途改变目标。Agent 自己选路线、判断开放任务是否完成，屠龙也没有预设通关流程。
 
 ## MineBot 如何行动
 
@@ -16,21 +22,28 @@ MineBot 已在普通难度击败末影龙。项目目前处于开发预览阶段
 
 ![MineBot 运行原理图。Agent 异步规划，Decision 临场决策，两者共用一个 Body，并从游戏世界获得反馈。](assets/readme/agent-harness.png)
 
-沿实线看，[Agent](minebot/app/session.py) 编写的动作程序和 [Decision](minebot/app/decision_client.py) 的临场选择，通过控制层交给同一个 [Body](minecraft/client/body/) 执行。沿青色虚线看，游戏里的变化和执行结果会反馈给 Decision，也会进入 Agent 下一轮规划的上下文。
+实线表示谁在控制角色。青色虚线表示游戏里的变化和动作结果如何反馈给 Decision 和 Agent。
 
-## 运行前要准备什么
+| 层级 | 何时工作 | 职责 |
+| --- | --- | --- |
+| [Agent](minebot/app/session.py) | 每轮规划时 | 编写动作程序、设定优先级、调整计划。 |
+| [Decision](minebot/app/decision_client.py) | 局势变化时 | 决定继续工作、中断、迎战或撤退。 |
+| [Body](minecraft/client/body/) | 每个游戏刻 | 移动、瞄准、使用物品，反馈实际结果。 |
 
-| 你想做的事 | 需要准备 |
+## 两种运行方式
+
+准备一个支持工具调用的语言模型就能开始第一局。可以先不搭建 Decision 服务。
+
+| 模型配置 | 可以尝试的任务 |
 | --- | --- |
-| 安装并运行离线检查 | Linux 或 WSL2、Git、Python 3.13 |
-| 进入游戏 | JDK 25、Bash、`ss`、图形桌面、Minecraft Java 版 26.1.2 服务器、支持工具调用的语言模型 |
-| 让模型参与即时战斗决策 | 另行提供[兼容的 Decision 服务](CONFIGURATION.md#decision-service) |
+| 仅接入 Agent | 采集木材、搭建庇护所、结伴探索。遇险时只有有限的本地应急反应。 |
+| Agent + [Decision 服务](CONFIGURATION.md#decision-service) | 尝试战斗和远征。战术模型能根据局势中断工作，处理威胁后交还控制权。 |
 
-仓库包含 Decision 客户端，服务端和权重需另行准备。未连接该服务时，只有有限的本地应急行为。
+仓库包含 Agent 运行时、Fabric 模组和 Decision 客户端。Agent 模型由你提供。可选的 Decision 服务端和权重需另行准备。
 
-## 第一次运行
+## 离线检查
 
-### 1. 安装和检查
+在 Linux 或 WSL2 上准备好 Git 和 Python 3.13。以下命令会安装启动器并检查仓库。
 
 ```bash
 git clone https://github.com/qWaitCrypto/MineBot.git
@@ -44,7 +57,11 @@ python -m pytest -q
 
 看到帮助和测试通过即可继续。以上检查不会启动游戏或调用模型。新开终端后，先进入仓库并执行 `source .venv/bin/activate`。
 
-### 2. 准备世界，构建客户端
+## 本地运行
+
+### 1. 准备世界，构建客户端
+
+客户端需要 JDK 25、Bash、`ss` 和图形桌面。支持 WSLg 的 Windows 主机也可以运行。
 
 建议使用新建的本地测试世界。机器人会挖方块、取走物品、改变地形。服务端无需安装 MineBot 模组，也无需授予管理员权限。
 
@@ -66,7 +83,7 @@ java -version
 (cd minecraft && ./gradlew :client:body:build)
 ```
 
-### 3. 配置模型
+### 2. 配置模型
 
 ```bash
 minebot init
@@ -81,7 +98,7 @@ minebot init
 
 模型请求会发送游戏观察数据，也可能产生费用。使用其他接口或登录方式时，参见[模型配置](CONFIGURATION.md#agent-provider)。
 
-### 4. 开始第一局
+### 3. 开始第一局
 
 保持服务端运行，先检查连接。
 
@@ -97,6 +114,12 @@ minebot "收集三块原木，告诉我找到了什么。"
 
 等客户端进入世界，观察它如何寻找树木、砍树和拾取掉落物。背包里出现三块原木，就能确认这一趟的实际结果。
 
+在面板按 `:`，就能在同一个世界里换个目标。
+
+- “在村子水井旁搭个带顶的长椅，别挡住小路。”
+- “陪我下矿，我挖隧道，你沿路插火把。”
+- “击败末影龙。”
+
 ## 观看和接管
 
 ![终端面板显示当前目标、操作和游戏状态](assets/readme/panel-overview.webp)
@@ -111,5 +134,13 @@ minebot "收集三块原木，告诉我找到了什么。"
 | 停止会话并关闭本次启动的客户端 | 连按两次 `q` |
 
 以上按键适用于默认交互模式。遇到问题可以查看[故障排查](SUPPORT.md#troubleshooting)和[会话日志](CONFIGURATION.md#sessions-and-logs)。公开反馈时请去掉密钥、登录链接和私人存档。
+
+## 文档与开发
+
+- [详细配置](CONFIGURATION.md)介绍模型、账号和服务器设置。
+- [工作原理](ARCHITECTURE.md)从一个请求讲到游戏里的实际动作。
+- [测试指南](TESTING.md)涵盖离线检查、客户端测试和实机验证。
+- [参与开发](CONTRIBUTING.md)说明如何提交修复或提供可复现的游戏场景。
+- [使用支持](SUPPORT.md)列出支持的平台和常见故障的排查步骤。
 
 MineBot 自有代码使用 [MIT 许可证](LICENSE)。[第三方组件](THIRD_PARTY.md)有各自的授权条款。MineBot 是独立项目，与 Mojang Studios 和 Microsoft 无隶属关系。
