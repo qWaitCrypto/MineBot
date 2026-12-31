@@ -1,4 +1,4 @@
-"""Agent-layer composition tools for Phase 1.
+"""Agent-layer composition tools.
 
 These tools compose registered leaf tools through the registry/weld path. They
 do not import Body transactions or game transport.
@@ -12,17 +12,21 @@ from typing import Any, Callable
 
 from minebot.brain.acquisition import AcquisitionError, AcquisitionStep, RecipeLookup, RecipeVariant, resolve_acquisition
 from minebot.brain.modes import RuntimeProfile
+from minebot.brain.obsidian import SEARCH_RADIUS as OBSIDIAN_RADIUS, cast_obsidian
 from minebot.brain.registry import RegisteredTool, ToolRegistry, ToolSidecar, WeldContext, execute_tool
-from minebot.contract.results import RECIPE_SOURCE_UNLOCKED_BOOK
 from minebot.contract import (
     Body,
     InventorySlot,
     JsonObject,
     ToolResult,
-    governance_confirmation_from,
     perception_next_cursor,
 )
+from minebot.contract.execution import (
+    ExecutionCancelled, current_claim_generation, current_tool_observation, execution_checkpoint,
+)
 from minebot.contract.harvest import PICKAXE_BY_TIER, best_owned_pickaxe, required_pickaxe_tier, tier_satisfies
+from minebot.contract.messages import swim_stall
+from minebot.contract.item_names import game_item_name
 from minebot.contract.tool_trace import canonical_args_hash, tool_tactic_signature
 
 
@@ -41,6 +45,8 @@ class CompositionContext:
     budget: CompositionBudget
     recipe_lookup: RecipeLookup | None = None
     trace: Callable[[str, dict[str, object]], None] | None = None
+    record_effect: Callable[[dict[str, object]], None] | None = None
+    placed_cells: Callable[[], frozenset[tuple[int, int, int]]] | None = None
 
 
 @dataclass(frozen=True)
@@ -75,7 +81,7 @@ def register_inventory_tools(registry: ToolRegistry, body: Body) -> None:
 def inventory_tool(body: Body) -> RegisteredTool:
     return RegisteredTool(
         name="read_inventory",
-        description="Read authoritative bot inventory counts.",
+        description="Read snapshot inventory counts in got['counts'].",
         input_schema={
             "type": "object",
             "properties": {},
@@ -115,6 +121,17 @@ def collect_resource_observation_projector(_reason: str, metrics: dict[str, obje
         )
         if key in metrics
     }
+    cast = metrics.get('cast')
+    if isinstance(cast, dict):
+        # The complete sequence of reads and per-cell proofs is in the archive.
+        brief = {k: cast[k] for k in ('pours', 'turned', 'mined', 'mined_existing') if k in cast}
+        left = cast.get('left')
+        if isinstance(left, list) and left:
+            brief.update(left=left[:2], listed=len(left))
+        if cast.get("stopped_because") == "mine_stand_unreachable":
+            if miss := next((s for s in reversed(cast.get("steps", [])) if s.get("phase") == "mine_stand"), None):
+                brief["last_approach"] = miss
+        summary['cast'] = brief
     budget = metrics.get("budget")
     if isinstance(budget, dict):
         summary["budget"] = {
@@ -205,7 +222,6 @@ def ensure_tool_observation_projector(_reason: str, metrics: dict[str, object]) 
             "current_count",
             "remaining_count",
             "resume_hint",
-            "governance_confirmation",
         )
         if key in metrics
     }
@@ -259,14 +275,10 @@ def collect_resource_tool(context: CompositionContext) -> RegisteredTool:
     return RegisteredTool(
         name="collect_resource",
         description=(
-            "Collect a resource batch to the requested inventory total. Existing inventory counts toward the total; "
-            "logs are a minimum: collection may finish the current tree and exceed the requested count. "
-            "Request the amount needed for the next stage together, rather than issuing one call per block. "
-            "item and count describe this stage and are never overridden by global goal wording. "
-            "The tool handles discovery, local collection and inventory verification. When a recipe or goal accepts any "
-            "equivalent material family, request "
-            "the family name, e.g. item='logs' for any log/stem; use an exact species such as "
-            "item='oak_log' only when that exact species is part of the goal or known recipe output."
+            "Gather to an inventory total. By default this can acquire missing tools, including mining "
+            "diamonds for a pickaxe. Use auto_prerequisites=False to work with current equipment. "
+            "Collecting obsidian needs a diamond or netherite pickaxe, plus a bucket only to cast more. "
+            "Use item='logs' for any log or stem (may finish a tree), or an exact species such as 'oak_log'."
         ),
         input_schema={
             "type": "object",
@@ -295,6 +307,10 @@ def collect_resource_tool(context: CompositionContext) -> RegisteredTool:
                         "avoided_targets. Set true to try them again after changing how the Body can reach them."
                     ),
                 },
+                "auto_prerequisites": {
+                    "type": "boolean",
+                    "description": "Allow gathering and crafting missing tools (default true within existing permissions).",
+                },
             },
             "required": ["item", "count"],
             "additionalProperties": False,
@@ -302,6 +318,7 @@ def collect_resource_tool(context: CompositionContext) -> RegisteredTool:
         callable=lambda params: collect_resource(params, context),
         sidecar=ToolSidecar(
             progress_key="collect_resource",
+            inventory_count="total",
             mutating=False,
             source="agent.composition",
             tool_type="resource",
@@ -405,10 +422,21 @@ def collect_resource(params: JsonObject, context: CompositionContext) -> ToolRes
             "complete",
         )
 
-    auto_prerequisites = bool(constraints.get("auto_prerequisites", True))
+    filled_by = FILLED_NOT_MINED.get(plan.requested_item)
+    if filled_by is not None:
+        return ToolResult(
+            False,
+            "not_a_block_to_collect",
+            False,
+            f"{plan.requested_item} comes from {filled_by}",
+            metrics={"item": plan.requested_item, "target_count": count, "current_count": before_count},
+        )
+
+    # Under a scope the work keeps to its box: a missing tool is said, not fetched from wherever it can be made.
+    auto_prerequisites = ("within" not in params and constraints.get("auto_prerequisites", True)
+                          and params.get("auto_prerequisites", True))
     if auto_prerequisites:
-        prerequisite = _collect_prerequisite_tool(plan, _inventory_counts_from_result(before_result))
-        if prerequisite is not None:
+        for prerequisite in _collect_prerequisite_tools(plan, _inventory_counts_from_result(before_result)):
             ensured = ensure_item(
                 {"item": prerequisite, "count": 1, "resource": plan.requested_item},
                 context,
@@ -422,9 +450,6 @@ def collect_resource(params: JsonObject, context: CompositionContext) -> ToolRes
                     "ensure_result": ensured.to_payload(),
                     "resume_hint": (ensured.metrics or {}).get("resume_hint", "reinvoke_ensure"),
                 }
-                confirmation = governance_confirmation_from(ensured.to_payload())
-                if confirmation is not None:
-                    ensure_metrics["governance_confirmation"] = confirmation
                 return ToolResult(
                     False,
                     ensured.reason,
@@ -451,6 +476,10 @@ def collect_resource(params: JsonObject, context: CompositionContext) -> ToolRes
                     "complete",
                 )
 
+    if plan.requested_item == "obsidian":
+        return _collect_obsidian(params, context, plan, count, before_count, budget,
+                                 auto_prerequisites, radius if constraints.get("radius") is not None else OBSIDIAN_RADIUS)
+
     remaining_count = max(1, count - current_count)
     find_limit = min(
         12,
@@ -475,6 +504,8 @@ def collect_resource(params: JsonObject, context: CompositionContext) -> ToolRes
             "dry": allow_dry,
             "avoid": [list(pos) for pos in params.get("avoid") or ()],
             "retry_unreachable": bool(params.get("retry_unreachable", False)),
+            # Set by the scope check at the commit point (body_constraints.judge), never by the Agent.
+            **({"within": params["within"]} if isinstance(params.get("within"), dict) else {}),
         },
     )
     _emit_trace(
@@ -558,9 +589,6 @@ def collect_resource(params: JsonObject, context: CompositionContext) -> ToolRes
     )
     metrics = dict(result.metrics or {})
     metrics["body_process"] = body_process
-    confirmation = governance_confirmation_from(body_process)
-    if confirmation is not None:
-        metrics["governance_confirmation"] = confirmation
     # Why the Body stopped is small and decisive; keep it where the Agent reads
     # it instead of only inside the nested process record.
     process_metrics = body_process.get("metrics") if isinstance(body_process, dict) else None
@@ -636,25 +664,14 @@ def ensure_item(
                 # missing target and authoritative inventory, then leave the
                 # acquisition choice to the Agent.
                 unknown = _normalize_item(str(plan.detail.get("missing_recipe") or item))
-                if plan.detail.get("recipe_source") == RECIPE_SOURCE_UNLOCKED_BOOK:
-                    # Villa run 2026-10-15: with logs only, stone_pickaxe was
-                    # "missing materials: stone_pickaxe 1" six times; the real
-                    # reason is that its recipe was not in the book yet.
-                    suggestion = (
-                        f"The Body's recipe book does not show a recipe for {unknown} yet; a recipe appears "
-                        "once one of its ingredients has been held. Obtain the ingredients you know it needs "
-                        "(the Body cannot list them), then retry."
-                    )
-                else:
-                    suggestion = (
-                        f"The Body has no recipe or gathering route for {unknown}. "
-                        "Choose what materials to obtain, then retry."
-                    )
                 return ToolResult(
                     False,
                     "missing_materials",
                     False,
-                    next_suggestion=suggestion,
+                    next_suggestion=(
+                        f"The Body has no recipe or gathering route for {unknown}. "
+                        "Choose what materials to obtain, then retry."
+                    ),
                     metrics={
                         "item": item,
                         "target_count": count,
@@ -677,13 +694,7 @@ def ensure_item(
                 False,
                 plan.reason,
                 False,
-                next_suggestion=(
-                    "The recipe for the missing item is not unlocked on this Body yet, so the chain cannot "
-                    "be expanded from here. Look the recipe up in the wiki, obtain its ingredients (which "
-                    "unlocks it), then retry."
-                    if plan.detail.get("recipe_source") == RECIPE_SOURCE_UNLOCKED_BOOK
-                    else "choose a reachable item/resource or add a recipe/acquisition route"
-                ),
+                next_suggestion="choose a reachable item/resource or add a recipe/acquisition route",
                 metrics={
                     "item": item,
                     "target_count": count,
@@ -775,6 +786,7 @@ def ensure_item(
                     completed_steps=completed_steps,
                     failed_step=step_record,
                     resume_hint="reinvoke_ensure",
+                    next_suggestion=result.get("nextSuggestion"),
                 )
             step_count = _acquisition_step_inventory_count(context, step)
             if step_count is None:
@@ -849,12 +861,22 @@ def _search_max_pages_for_budget(budget: CompositionBudget, find_limit: int) -> 
     return min(8, max(1, requested_pages))
 
 
+def _composition_checkpoint(context: CompositionContext) -> None:
+    # The whole composition (including its reads) belongs to the admitted
+    # claim. Independent observations have no claim and remain concurrent.
+    execution_checkpoint()
+    generation = current_claim_generation()
+    if generation is not None and not context.weld_context.authority.generation_current(generation):
+        raise ExecutionCancelled("claim_revoked")
+
+
 def _execute_composition_phase(
     context: CompositionContext,
     phase: str,
     tool: RegisteredTool,
     tool_input: JsonObject,
 ) -> JsonObject:
+    _composition_checkpoint(context)
     _emit_tool_invoke(context, phase, tool, tool_input)
     try:
         result = execute_tool(tool, tool_input, context.weld_context)
@@ -871,11 +893,29 @@ def _execute_composition_phase(
             },
         )
         raise
+    _composition_checkpoint(context)
+    if result.get("reason") == "preempted":
+        raise ExecutionCancelled("preempted")
     summary = _summarize_composition_result(result)
+    # The enclosing operation owns the observation stream. Publish only
+    # completed physical steps. State/inventory reads cannot erase a miss.
+    observation = current_tool_observation()
+    if tool.sidecar.can_mutate_body and observation:
+        metrics = result.get("metrics") or {}
+        step = {"phase": phase, "tool": tool.name, "ok": bool(result.get("success")),
+                "reason": str(result.get("reason") or "")[:100], "dimension": metrics.get("dimension")}
+        if not step["ok"]:
+            step.update(swim_stall(metrics))
+        if tool.name == "__approach_any":
+            step["stands"] = len(tool_input["positions"])
+        elif "pos" in tool_input:
+            step["pos"] = tool_input["pos"]
+        observation[1]({"composition_step": step})
     _emit_trace(
         context,
         "composition_tool_result",
         {
+            "parent_call_id": observation[0] if observation else None,
             "phase": phase,
             "tool": tool.name,
             "success": bool(result.get("success", False)),
@@ -903,6 +943,7 @@ def _emit_tool_invoke(
             "tool": tool.name,
             "source": tool.sidecar.source,
             "tool_type": tool.sidecar.tool_type,
+            "body_mutating": tool.sidecar.can_mutate_body,
             "mutating": tool.sidecar.mutating,
             "permission": tool.sidecar.permission,
             "body_scope": list(tool.sidecar.body_scope),
@@ -927,7 +968,8 @@ def _summarize_composition_arguments(tool_input: JsonObject) -> dict[str, object
         "target",
         "pos",
         "search_radius",
-        "keep_temporary_table",
+        "auto_prerequisites",
+        "keep_table",
         "cleanup_existing_bot_table",
     ):
         if key in tool_input:
@@ -958,6 +1000,7 @@ def _summarize_composition_result(result: JsonObject) -> dict[str, object]:
 def _summarize_composition_metrics(metrics: dict[str, object]) -> dict[str, object]:
     selected: dict[str, object] = {}
     for key in (
+        "error",
         "item",
         "input_item",
         "fuel_item",
@@ -973,7 +1016,6 @@ def _summarize_composition_metrics(metrics: dict[str, object]) -> dict[str, obje
         "temporary_furnace_site",
         "furnace_pos",
         "seconds_needed",
-        "governance_confirmation",
     ):
         if key in metrics:
             selected[key] = metrics[key]
@@ -1058,21 +1100,7 @@ def _resolve_search_radius(plan: ResourcePlan, constraints: dict[str, object]) -
 
 
 def _read_count(context: CompositionContext, items: tuple[str, ...]) -> ToolResult:
-    try:
-        payload = context.registry.get("read_inventory").callable({}).to_payload()
-    except Exception as exc:
-        _emit_trace(
-            context,
-            "composition_phase_exception",
-            {
-                "phase": "inventory",
-                "tool": "read_inventory",
-                "error_type": type(exc).__name__,
-                "message": str(exc),
-                "recent_requests": _recent_body_requests(context.weld_context.body),
-            },
-        )
-        raise
+    payload = _execute_composition_phase(context, "inventory", context.registry.get("read_inventory"), {})
     if not payload.get("success"):
         return ToolResult(
             False,
@@ -1096,33 +1124,48 @@ def _read_count(context: CompositionContext, items: tuple[str, ...]) -> ToolResu
     )
 
 
+# Items no block drops: a bucket is filled, not mined.
+FILLED_NOT_MINED = {
+    "water_bucket": "an empty bucket used on a water source (use_on_block item=bucket at the water)",
+    "lava_bucket": "an empty bucket used on a lava source (use_on_block item=bucket at the lava)",
+    "powder_snow_bucket": "an empty bucket used on powder snow (use_on_block item=bucket at it)",
+    "milk_bucket": "an empty bucket used on a cow, goat or mooshroom",
+}
+
+
+# Resource words collect_resource and ensure_tool_for read themselves: what each stands for (the item kept, the
+# blocks it comes from, the drops counted). name_params lets these words pass the game-name check as written.
+RESOURCE_ALIASES: dict[str, tuple[str, tuple[str, ...], tuple[str, ...]]] = {
+    "log": (
+        "oak_log",
+        LOG_RESOURCE_ITEMS,
+        LOG_RESOURCE_ITEMS,
+    ),
+    "logs": (
+        "oak_log",
+        LOG_RESOURCE_ITEMS,
+        LOG_RESOURCE_ITEMS,
+    ),
+    "coal": ("coal", ("coal_ore", "deepslate_coal_ore"), ("coal",)),
+    "iron": ("raw_iron", ("iron_ore", "deepslate_iron_ore"), ("raw_iron",)),
+    "raw_iron": ("raw_iron", ("iron_ore", "deepslate_iron_ore"), ("raw_iron",)),
+    "gold": ("raw_gold", ("gold_ore", "deepslate_gold_ore"), ("raw_gold",)),
+    "raw_gold": ("raw_gold", ("gold_ore", "deepslate_gold_ore"), ("raw_gold",)),
+    "stone": ("cobblestone", ("stone", "cobblestone"), ("cobblestone",)),
+    "cobblestone": ("cobblestone", ("stone", "cobblestone"), ("cobblestone",)),
+    "diamond": ("diamond", ("diamond_ore", "deepslate_diamond_ore"), ("diamond",)),
+    "dirt": ("dirt", ("dirt", "grass_block", "coarse_dirt", "rooted_dirt"), ("dirt",)),
+    # An item that drops from grass; "wheat_seeds" was sent to the Body as a
+    # block name and refused ("Invalid block name").
+    "wheat_seeds": ("wheat_seeds", ("short_grass", "tall_grass"), ("wheat_seeds",)),
+    "seeds": ("wheat_seeds", ("short_grass", "tall_grass"), ("wheat_seeds",)),
+    "flint": ("flint", ("gravel",), ("flint",)),
+}
+
+
 def _resource_plan(item: str) -> ResourcePlan:
     item = _normalize_item(item)
-    aliases: dict[str, tuple[str, tuple[str, ...], tuple[str, ...]]] = {
-        "log": (
-            "oak_log",
-            LOG_RESOURCE_ITEMS,
-            LOG_RESOURCE_ITEMS,
-        ),
-        "logs": (
-            "oak_log",
-            LOG_RESOURCE_ITEMS,
-            LOG_RESOURCE_ITEMS,
-        ),
-        "coal": ("coal", ("coal_ore", "deepslate_coal_ore"), ("coal",)),
-        "iron": ("raw_iron", ("iron_ore", "deepslate_iron_ore"), ("raw_iron",)),
-        "raw_iron": ("raw_iron", ("iron_ore", "deepslate_iron_ore"), ("raw_iron",)),
-        "gold": ("raw_gold", ("gold_ore", "deepslate_gold_ore"), ("raw_gold",)),
-        "raw_gold": ("raw_gold", ("gold_ore", "deepslate_gold_ore"), ("raw_gold",)),
-        "stone": ("cobblestone", ("stone", "cobblestone"), ("cobblestone",)),
-        "cobblestone": ("cobblestone", ("stone", "cobblestone"), ("cobblestone",)),
-        "diamond": ("diamond", ("diamond_ore", "deepslate_diamond_ore"), ("diamond",)),
-        "dirt": ("dirt", ("dirt", "grass_block", "coarse_dirt", "rooted_dirt"), ("dirt",)),
-        # An item that drops from grass; "wheat_seeds" was sent to the Body as a
-        # block name and refused ("Invalid block name", life-stage b2).
-        "wheat_seeds": ("wheat_seeds", ("short_grass", "tall_grass"), ("wheat_seeds",)),
-        "seeds": ("wheat_seeds", ("short_grass", "tall_grass"), ("wheat_seeds",)),
-    }
+    aliases = RESOURCE_ALIASES
     mapped = aliases.get(item)
     if mapped is not None:
         inventory_item, block_types, expected_drops = mapped
@@ -1133,6 +1176,12 @@ def _resource_plan(item: str) -> ResourcePlan:
             block_types=block_types,
             expected_drops=expected_drops,
         )
+    from minebot.contract.food import FOOD
+    harvested = (FOOD.get(item) or {}).get("harvest")
+    if harvested:
+        # A food is broken out of the blocks the food table names (sweet_berry_bush, melon, ...).
+        return ResourcePlan(requested_item=item, inventory_item=item, inventory_items=(item,),
+                            block_types=tuple(harvested), expected_drops=(item,))
     return ResourcePlan(requested_item=item, inventory_item=item, inventory_items=(item,), block_types=(item,), expected_drops=(item,))
 
 
@@ -1159,6 +1208,12 @@ def _is_tree_resource_plan(plan: ResourcePlan) -> bool:
 
 
 def _read_inventory_counts(body: Body, *, page_size: int = 12) -> ToolResult:
+    snapshot = getattr(body, "snapshot_inventory", None)
+    if callable(snapshot):
+        metrics = snapshot()
+        if metrics is None:
+            return ToolResult(False, "perception_failed", True, metrics={"scope": "inventory", "complete": False})
+        return ToolResult(True, "inventory_counted", False, metrics=metrics)
     start: int | None = 0
     slots: list[dict[str, object]] = []
     perception = None
@@ -1265,7 +1320,7 @@ def _blocked_clearance_summary(
     *,
     limit: int = 8,
 ) -> list[dict[str, object]]:
-    counts: dict[tuple[str, str], dict[str, object]] = {}
+    counts: dict[str, dict[str, object]] = {}
     for attempt in attempts:
         result = attempt.get("mine")
         if not isinstance(result, dict):
@@ -1280,16 +1335,10 @@ def _blocked_clearance_summary(
         if not isinstance(clearance_metrics, dict):
             continue
         block_type = str(clearance_metrics.get("block_type") or "unknown")
-        legality = clearance_metrics.get("legality")
-        legality_reason = "unknown"
-        if isinstance(legality, dict):
-            legality_reason = str(legality.get("reason") or legality_reason)
-        key = (block_type, legality_reason)
         row = counts.setdefault(
-            key,
+            block_type,
             {
                 "block_type": block_type,
-                "legality_reason": legality_reason,
                 "count": 0,
                 "sample_targets": [],
                 "sample_stand_blocks": [],
@@ -1536,18 +1585,96 @@ def _ensure_target_for(resource: str) -> str:
     return resource
 
 
-def _collect_prerequisite_tool(plan: ResourcePlan, counts: dict[str, int]) -> str | None:
+def _collect_prerequisite_tools(plan: ResourcePlan, counts: dict[str, int]) -> list[str]:
+    """Get the necessary pickaxe first. Only a new pour needs a bucket."""
+    needed: list[str] = []
     required_tier = None
     for block_type in plan.block_types:
         candidate = required_pickaxe_tier(block_type)
         if candidate is not None and (required_tier is None or not tier_satisfies(required_tier, candidate)):
             required_tier = candidate
-    if required_tier is None:
-        return None
-    best = best_owned_pickaxe(counts)
-    if best is not None and tier_satisfies(best[1], required_tier):
-        return None
-    return PICKAXE_BY_TIER[required_tier]
+    if required_tier is not None:
+        best = best_owned_pickaxe(counts)
+        if best is None or not tier_satisfies(best[1], required_tier):
+            needed.append(PICKAXE_BY_TIER[required_tier])
+    return needed
+
+
+def _collect_obsidian(
+    params: JsonObject,
+    context: CompositionContext,
+    plan: ResourcePlan,
+    count: int,
+    before_count: int,
+    budget: CompositionBudget,
+    auto_prerequisites: bool,
+    radius: int,
+) -> ToolResult:
+    """Obsidian is cast from still lava with a water bucket and then mined;
+    minebot/brain/obsidian.py holds the routine and how each step is checked."""
+
+    def run(phase: str, tool: str, tool_input: dict) -> dict:
+        return _execute_composition_phase(context, phase, context.registry.get(tool), tool_input)
+
+    prepared = None
+
+    def prepare_bucket() -> None:
+        nonlocal prepared
+        prepared = ensure_item({"item": "bucket", "count": 1, "resource": plan.requested_item},
+                               context, _recipe_lookup_from_context(context))
+
+    avoid = {tuple(int(v) for v in pos) for pos in params.get("avoid") or ()}
+    if context.placed_cells is not None:
+        avoid.update(context.placed_cells())
+    outcome = cast_obsidian(
+        run,
+        target=count,
+        multi_goal="__approach_any" in context.registry,
+        deadline=time.monotonic() + budget.max_wall_s,
+        avoid=avoid,
+        within=params.get("within"),
+        radius=radius,
+        prepare_bucket=prepare_bucket if auto_prerequisites else None,
+        record_effect=context.record_effect,
+    )
+    if outcome.reason == "no_bucket" and prepared is not None and not prepared.success:
+        return ToolResult(False, prepared.reason, prepared.can_retry, prepared.next_suggestion, metrics={
+            "item": plan.inventory_item, "requested_item": plan.requested_item, "required_tool": "bucket",
+            "ensure_result": prepared.to_payload(), "cast": outcome.facts(), "current_count": outcome.count,
+            "resume_hint": (prepared.metrics or {}).get("resume_hint", "reinvoke_ensure")})
+    success = (outcome.reason == "collected" and outcome.count >= count
+               and outcome.mined >= count - before_count)
+    reason = "target_effect_unobserved" if outcome.reason == "collected" and not success else outcome.reason
+    last_failure = None if success else {"phase": "cast_obsidian", "reason": reason}
+    _emit_collect_summary(
+        context,
+        reason=reason,
+        success=success,
+        plan=plan,
+        target_count=count,
+        before_count=before_count,
+        current_count=outcome.count,
+        attempts=[],
+        skipped=[],
+        last_failure=last_failure,
+    )
+    result = _collect_result(
+        success,
+        reason,
+        not success and outcome.reason != "missing_required_tool",
+        plan,
+        count,
+        before_count,
+        outcome.count,
+        [],
+        [],
+        "complete" if success else "reconsider_or_resume_collect",
+        next_suggestion=None if success else outcome.suggestion,
+        last_failure=last_failure,
+        budget=budget,
+    )
+    return ToolResult(result.success, result.reason, result.can_retry, result.next_suggestion,
+                      metrics={**(result.metrics or {}), "cast": outcome.facts()})
 
 
 def _recipe_lookup_from_context(context: CompositionContext) -> RecipeLookup:
@@ -1578,8 +1705,8 @@ def _execute_acquisition_step(
         craft_input: JsonObject = {"item": step.item, "count": step.count}
         if bool(step.detail.get("requires_table")):
             craft_input["search_radius"] = COMPOSITION_WORKSTATION_SEARCH_RADIUS
-            if keep_workstation:
-                craft_input["keep_temporary_table"] = True
+            # The chain walks off to gather between table crafts: the table comes along then.
+            craft_input["keep_table"] = keep_workstation
             if cleanup_workstation:
                 craft_input["cleanup_existing_bot_table"] = True
         return _execute_composition_phase(
@@ -1593,33 +1720,12 @@ def _execute_acquisition_step(
             "input_item": step.detail.get("input_item") or step.item,
             "count": int(step.detail.get("input_count") or step.count),
         }
-        result = _execute_composition_phase(
+        return _execute_composition_phase(
             context,
             "ensure_smelt",
             context.registry.get("smelt_item"),
             smelt_input,
         )
-        if result.get("success") or result.get("reason") != "temporary_furnace_no_supported_site":
-            return result
-        try:
-            surface_tool = context.registry.get("go_to_surface")
-        except KeyError:
-            return result
-        recovery = _execute_composition_phase(
-            context,
-            "ensure_smelt_workspace_recovery",
-            surface_tool,
-            {"timeout_s": min(120.0, max(1.0, context.budget.max_wall_s))},
-        )
-        if not recovery.get("success"):
-            return _with_workspace_recovery(result, recovery)
-        retry = _execute_composition_phase(
-            context,
-            "ensure_smelt_after_workspace_recovery",
-            context.registry.get("smelt_item"),
-            smelt_input,
-        )
-        return _with_workspace_recovery(retry, recovery)
     if step.kind == "equip":
         return _execute_composition_phase(
             context,
@@ -1628,14 +1734,6 @@ def _execute_acquisition_step(
             {"item": step.item, "target": "mainhand"},
         )
     return ToolResult(False, "unknown_acquisition_step", False, metrics={"step": _acquisition_step_payload(step)}).to_payload()
-
-
-def _with_workspace_recovery(result: JsonObject, recovery: JsonObject) -> JsonObject:
-    enriched = dict(result)
-    metrics = dict(enriched.get("metrics") or {})
-    metrics["workspace_recovery"] = recovery
-    enriched["metrics"] = metrics
-    return enriched
 
 
 def _acquisition_step_inventory_count(context: CompositionContext, step: AcquisitionStep) -> int | None:
@@ -1729,6 +1827,7 @@ def _ensure_result(
     failed_step: dict[str, object] | None = None,
     current_count: int | None = None,
     resume_hint: str,
+    next_suggestion: str | None = None,
 ) -> ToolResult:
     metrics: dict[str, object] = {
         "item": item,
@@ -1739,13 +1838,10 @@ def _ensure_result(
     }
     if failed_step is not None:
         metrics["failed_step"] = failed_step
-        confirmation = governance_confirmation_from(failed_step)
-        if confirmation is not None:
-            metrics["governance_confirmation"] = confirmation
     if current_count is not None:
         metrics["current_count"] = current_count
         metrics["remaining_count"] = max(0, target_count - current_count)
-    return ToolResult(success, reason, can_retry, metrics=metrics)
+    return ToolResult(success, reason, can_retry, next_suggestion=next_suggestion, metrics=metrics)
 
 
 def _acquisition_step_payload(step: AcquisitionStep) -> dict[str, object]:
@@ -1763,7 +1859,7 @@ def _acquisition_error_payload(error: AcquisitionError) -> dict[str, object]:
 
 
 def _normalize_item(item: str) -> str:
-    return item.removeprefix("minecraft:").strip().lower().replace(" ", "_")
+    return game_item_name(item.removeprefix("minecraft:").strip().lower().replace(" ", "_"))
 
 
 def _next_start(perception) -> object | None:

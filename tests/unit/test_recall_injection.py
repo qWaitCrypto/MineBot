@@ -23,9 +23,10 @@ class _Recall:
 def _runtime(recall):
     runtime = AgentRuntime.__new__(AgentRuntime)
     runtime.recall = recall
+    # A Body without a sample cache (no latest_state): the last state seen is the one set here.
+    runtime.body = object()
     runtime.last_known_body_state = {"pos": [4.0, 70.0, 9.0], "dimension": "overworld"}
     runtime.agent_context = AgentContext(system_prompt="stable", goal_text="collect iron")
-    runtime._last_recalled_handles = set()
     runtime.trace = _Trace()
 
     async def run_read(callback, query, timeout_s=None):
@@ -78,10 +79,46 @@ class RecallInjectionTests(unittest.TestCase):
         asyncio.run(runtime._attach_turn_recall())
         self.assertEqual(runtime.agent_context.pending_turn_input(fallback="continue"), ("continue", 0))
 
+    def test_turn_recall_reads_only_the_indexed_stores(self):
+        # Once a run had grown, every turn's recall timed out (0.15 s): the
+        # conversation archive scan and the tool-observation LIKE scan took
+        # longer than that, both growing with the run; the
+        # memory store (danger spots) answered in 2 ms but never got a turn.
+        scanned = []
+
+        class Unindexed:
+            def __init__(self, kind):
+                self.kind = kind
+
+            def search(self, text, *, limit):
+                scanned.append(self.kind)
+                return ()
+
+        class Memory:
+            kind = RecallKind.MEMORY
+
+            def search_query(self, query):
+                return (RecallItem(RecallKind.MEMORY, "memory:death", {"excerpt": "died to lava here"}, "observed"),)
+
+        recall = FanOutRecall([
+            Memory(),
+            Unindexed(RecallKind.CONVERSATION),
+            Unindexed(RecallKind.OBSERVATION),
+            Unindexed(RecallKind.SKILL),
+        ])
+        runtime = _runtime(recall)
+        # Words of the moment (a failed call) are what the skill catalog is asked with.
+        runtime._note_failed_body_call("dig_down", {"success": False, "reason": "no_path"})
+        asyncio.run(runtime._attach_turn_recall())
+        text, count = runtime.agent_context.pending_turn_input(fallback="continue")
+        self.assertEqual(count, 1)
+        self.assertIn("died to lava here", text)
+        self.assertEqual(scanned, [RecallKind.SKILL])
+
     def test_two_turn_stable_prefix_is_byte_identical(self):
         items = tuple(
             RecallItem(RecallKind.MEMORY, f"memory:{i}", {"excerpt": f"fact {i}"}, "observed")
-            for i in range(4)
+            for i in range(8)
         )
         runtime = _runtime(_Recall(RecallResult(items=items)))
         first_prefix = runtime.agent_context.compile().text
@@ -92,9 +129,11 @@ class RecallInjectionTests(unittest.TestCase):
         asyncio.run(runtime._attach_turn_recall())
         input_two, _ = runtime.agent_context.pending_turn_input(fallback="continue")
         self.assertEqual(first_prefix, second_prefix)
-        self.assertIn("fact 0", input_one)
-        self.assertNotIn("fact 3", input_one)
-        self.assertIn("fact 3", input_two)
+        # At most six a turn; the next turn shows the ones not shown.
+        self.assertIn("fact 5", input_one)
+        self.assertNotIn("fact 6", input_one)
+        self.assertIn("fact 6", input_two)
+        self.assertNotIn("fact 0", input_two)
 
 
 if __name__ == "__main__":

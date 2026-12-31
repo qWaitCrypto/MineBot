@@ -125,8 +125,8 @@ class StartupReconciliationTests(unittest.TestCase):
         )
 
     def test_a_client_body_without_an_event_cursor_still_resumes_its_running_task(self):
-        """eval-20261020-m1 run-2: restarted mid-task at 17:05 and 17:20 with
-        the client Body, the session never took the task up again."""
+        """Restarted mid-task with the client Body, the session never took the
+        task up again."""
         class ClientBody(ReconcileBody):
             event_head = None
 

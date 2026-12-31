@@ -34,9 +34,9 @@ AGENT_RESTART_WINDOW_S = 1800.0
 CLIENT_RESTART_DELAY_S = 5.0
 CLIENT_RESTART_LIMIT = 4
 CLIENT_RESTART_WINDOW_S = 1800.0
-# A client of ours still running but off the server this long is started
-# again, which joins the server the way it does at launch.
-CLIENT_REJOIN_AFTER_S = 30.0
+# The session asks for a client that is out of the world to be started again
+# (``rejoin_client``); one started less than this long ago may still be joining.
+CLIENT_REJOIN_SETTLE_S = 60.0
 LINGER_S = 3.0  # keep answering after stopping so front ends see the final messages
 OPTIONS_NAME = "launcher-options.json"
 
@@ -61,7 +61,7 @@ class Supervisor:
         self.launcher = launcher
         self.orphan_s = orphan_s
         self.server = ControlServer(launcher, on_stop=self.request_stop, on_retry=self.retry,
-                                    on_restart_client=self.restart_client)
+                                    on_restart_client=self.restart_client, on_rejoin_client=self.rejoin_client)
         self._stop = threading.Event()
         self._keep_client = False
         self._run_thread: threading.Thread | None = None
@@ -73,6 +73,8 @@ class Supervisor:
         self._client_restarts: list[float] = []
         self._client_next_restart = 0.0
         self._client_gave_up = False
+        self._client_last_start = 0.0
+        self._client_lock = threading.Lock()  # one client start at a time, whoever asks
 
     def request_stop(self, keep_client: bool = False) -> None:
         self._keep_client = keep_client
@@ -119,9 +121,8 @@ class Supervisor:
         """A game client that exited while the bot runs is started again.
 
         The launcher stops the client only on an orderly stop, so any other
-        exit leaves the Body out of the world: in the house run (2026-10-17)
-        the window closed at 00:31 and the Agent waited 13 hours for a Body
-        nobody brought back. A reused client is not ours to start.
+        exit leaves the Body out of the world: the window closed and the Agent
+        waited for hours for a Body nobody brought back. A reused client is not ours to start.
         """
         launcher = self.launcher
         if (launcher.phase != "ready" or launcher.client_alive or self._stop.is_set()
@@ -130,35 +131,43 @@ class Supervisor:
         code = launcher.client.returncode if launcher.client is not None else None
         self._restart_client_counted(lambda count: f"游戏客户端意外退出（代码 {code}），正在第 {count} 次重新拉起")
 
-    def _rejoin_lost_client(self) -> None:
-        """A client of ours that lost the server and stays off it is started again.
+    def rejoin_client(self) -> None:
+        """Start the client again so it joins the server the way it does at launch.
 
-        Nothing else brings it back: in H5 (2026-10-29) a server stall
-        dropped the client at 10:39; it stayed at the menu, alive, so
-        ``_keep_client_alive`` had nothing to do, and the Body never came
-        back (s7-later-20261029.md §8.15). A new client joins the server the
-        way it does at launch. It counts with the restarts above.
+        The session asks while its Body is out of the world and paces its
+        asks, so no count stops them. A start under way, or one less than
+        CLIENT_REJOIN_SETTLE_S old, is left to finish joining. The client log
+        is no trigger: a relaunch whose login met the same server stall wrote
+        no disconnect line and stayed at the menu for hours.
         """
         launcher = self.launcher
-        lost = launcher.connection
-        if (launcher.phase != "ready" or self._stop.is_set() or launcher.client is None
-                or not launcher.client_alive or lost.get("state") != "lost"
-                or time.time() - float(lost.get("since") or 0.0) < CLIENT_REJOIN_AFTER_S):
-            return
-        reason = lost.get("reason") or "?"
+        if launcher.phase != "ready" or self._stop.is_set():
+            raise ControlError("启动器不在运行中")
+        if launcher.client_reused:
+            raise ControlError("这个客户端不是我启动的，不自动重启它")
 
         def rejoin() -> None:
             launcher.stop_client()
             launcher.restart_client()
 
-        if self._restart_client_counted(
-                lambda count: f"游戏客户端掉线 {CLIENT_REJOIN_AFTER_S:.0f} 秒还没回到服务器（{reason}），"
-                              f"正在第 {count} 次重启客户端重新进服", target=rejoin):
-            launcher.connection = {**lost, "state": "rejoining"}
+        with self._client_lock:
+            if self._client_thread is not None and self._client_thread.is_alive():
+                raise ControlError("客户端正在启动中")
+            if time.monotonic() - self._client_last_start < CLIENT_REJOIN_SETTLE_S:
+                raise ControlError("客户端刚启动，还在进服")
+            self._client_last_start = time.monotonic()
+            launcher.connection = {**launcher.connection, "state": "rejoining"}
+            launcher.say("fail", "身体不在世界里，会话要求重启游戏客户端重新进服")
+            self._client_thread = threading.Thread(target=rejoin, name="minebot-client-rejoin", daemon=True)
+            self._client_thread.start()
 
-    def _restart_client_counted(self, message, *, target=None) -> bool:
+    def _restart_client_counted(self, message) -> bool:
         """Start the client again in the background, within the restart limits."""
         launcher = self.launcher
+        with self._client_lock:
+            return self._restart_client_counted_locked(launcher, message)
+
+    def _restart_client_counted_locked(self, launcher, message) -> bool:
         if self._client_thread is not None and self._client_thread.is_alive():
             return False
         now = time.monotonic()
@@ -172,9 +181,10 @@ class Supervisor:
         if now < self._client_next_restart:
             return False
         self._client_restarts.append(now)
+        self._client_last_start = now
         self._client_next_restart = now + CLIENT_RESTART_DELAY_S * (2 ** len(self._client_restarts))
         launcher.say("fail", message(len(self._client_restarts)))
-        self._client_thread = threading.Thread(target=target or launcher.restart_client,
+        self._client_thread = threading.Thread(target=launcher.restart_client,
                                                name="minebot-client-restart", daemon=True)
         self._client_thread.start()
         return True
@@ -197,7 +207,6 @@ class Supervisor:
             launcher.watch_client_log()
             self._keep_agent_alive()
             self._keep_client_alive()
-            self._rejoin_lost_client()
             finished = launcher.phase == "failed" or (launcher.session is not None and not launcher.session_alive())
             if self.server.peers or not finished:
                 alone_since = None

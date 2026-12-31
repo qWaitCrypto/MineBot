@@ -6,17 +6,18 @@
 Successful records are flushed immediately and skipped on resume. Failed or
 incomplete answers are retried on the next invocation. Only a truncated final
 JSONL line is discarded. Changing the set, endpoint, model, or timeout requires
-a new result file. No credentials are loaded or sent.
+a new result file. DecisionClient reads MINEBOT_DECISION_API_KEY_FILE when set.
+Use a trusted endpoint or unset the key-file variable before replaying.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
-from collections import Counter
 import json
-from pathlib import Path
 import sys
+from collections import Counter
+from pathlib import Path
 from typing import Any
 
 if __package__ in (None, ""):
@@ -26,7 +27,12 @@ import httpx
 
 from minebot.app.decision_client import DecisionClient
 from tools.decision_replay.common import (
-    FORMAT, LIVE_TIMEOUT_S, complete_answers, digest, dumps, read_jsonl,
+    FORMAT,
+    LIVE_TIMEOUT_S,
+    complete_answers,
+    digest,
+    dumps,
+    read_jsonl,
 )
 
 
@@ -97,6 +103,8 @@ async def replay_set(
                         ok = complete_answers(payload, answer.raw)
                         result = {**record, "type": "result", "replayed": answer.raw,
                                   "replay_ms": answer.elapsed_s * 1000,
+                                  "decision_error_type": answer.error_type,
+                                  "replay_concurrency": concurrency,
                                   "sent_payload_sha256": digest(payload),
                                   "error": None if ok else "no_complete_answer"}
                         # There is no await between write and flush, so workers

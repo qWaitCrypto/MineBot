@@ -1,5 +1,5 @@
-"""GovernanceAnswerer binds proposals to the real GovernancePolicy path,
-and JavaBodyClient drives the protocol into ToolResults over a fake duplex."""
+"""JavaBodyClient drives the protocol into ToolResults over a fake duplex;
+every mutation proposal is allowed."""
 
 from __future__ import annotations
 
@@ -10,158 +10,38 @@ import time
 
 import pytest
 
-from minebot.contract.governance import Region, StructureRiskAssessment, StructureRiskLevel
 from minebot.app.execution_lane import SerialExecutionLane
-from minebot.game.governance import GovernancePolicy
-from minebot.game.java_body_adapter import (
-    GovernanceAnswerer,
-    JavaBodyClient,
-    TransportClosed,
-)
+from minebot.game.java_body_adapter import JavaBodyClient, TransportClosed
 from minebot.game.errors import BodyActionTimeoutError, BodyProtocolError
 from minebot.game.java_body import JavaBody
-from minebot.game.java_body_protocol import ServerProposal
 
 
 HOSTILE_UUID = "11111111-1111-4111-8111-111111111111"
 GUIDE_UUID = "22222222-2222-4222-8222-222222222222"
 
 
-def _proposal(
-    kind: str = "break",
-    block_id: str = "minecraft:oak_log",
-    pos=(10, 64, 10),
-    *,
-    context: str | None = None,
-) -> ServerProposal:
-    return ServerProposal(
-        proposal_id="mp-1",
-        bot="Bot",
-        action_id="collect-1",
-        kind=kind,
-        x=pos[0],
-        y=pos[1],
-        z=pos[2],
-        block_id=block_id,
-        payload={},
-        context=context,
-    )
 
 
-def test_proposal_context_selects_the_governance_break_context() -> None:
-    policy = _policy()
-    proposal = _proposal(block_id="minecraft:stone")
-    proposal = ServerProposal(**{**proposal.__dict__, "context": "recovery"})
-
-    allow, reason = GovernanceAnswerer(policy).verdict(proposal)
-
-    assert isinstance(allow, bool)
-    assert reason
 
 
-def _policy() -> GovernancePolicy:
-    return GovernancePolicy(
-        natural_regions=[Region("probe-natural", (-64, 0, -64), (64, 200, 64))],
-        protected_regions=[Region("player-base", (30, 60, 30), (40, 80, 40))],
-    )
 
 
-def test_natural_collect_target_is_allowed_by_the_real_policy() -> None:
-    allow, reason = GovernanceAnswerer(_policy()).verdict(_proposal())
-    assert allow is True
-    assert reason
 
 
-def test_protected_region_is_denied_by_the_real_policy() -> None:
-    allow, reason = GovernanceAnswerer(_policy()).verdict(_proposal(pos=(35, 64, 35)))
-    assert allow is False
-    assert reason == "protected_region"
 
 
-def test_open_proposal_uses_interaction_governance() -> None:
-    allowed = _proposal(
-        kind="open",
-        block_id="minecraft:chest",
-        pos=(10, 64, 10),
-        context="activate",
-    )
-    protected = _proposal(
-        kind="open",
-        block_id="minecraft:chest",
-        pos=(35, 64, 35),
-        context="activate",
-    )
-
-    assert GovernanceAnswerer(_policy()).verdict(allowed) == (True, "allowed_interaction")
-    assert GovernanceAnswerer(_policy()).verdict(protected) == (False, "protected_region")
 
 
-def test_open_proposal_without_context_is_denied_never_guessed() -> None:
-    proposal = _proposal(kind="open", block_id="minecraft:chest")
-
-    assert GovernanceAnswerer(_policy()).verdict(proposal) == (
-        False,
-        "unsupported_interaction_context:None",
-    )
 
 
-@pytest.mark.parametrize("context", ["activate", "farm"])
-def test_interact_proposal_uses_interaction_governance(context: str) -> None:
-    allowed = _proposal(
-        kind="interact",
-        block_id="minecraft:farmland" if context == "farm" else "minecraft:air",
-        pos=(10, 64, 10),
-        context=context,
-    )
-    protected = ServerProposal(**{**allowed.__dict__, "x": 35, "z": 35})
-
-    assert GovernanceAnswerer(_policy()).verdict(allowed) == (True, "allowed_interaction")
-    assert GovernanceAnswerer(_policy()).verdict(protected) == (False, "protected_region")
 
 
-def test_place_proposal_uses_place_governance() -> None:
-    allowed = _proposal(
-        kind="place",
-        block_id="minecraft:cobblestone",
-        pos=(10, 64, 10),
-        context="work",
-    )
-    protected = _proposal(
-        kind="place",
-        block_id="minecraft:cobblestone",
-        pos=(35, 64, 35),
-        context="work",
-    )
-
-    assert GovernanceAnswerer(_policy()).verdict(allowed) == (True, "allowed_place")
-    assert GovernanceAnswerer(_policy()).verdict(protected) == (False, "protected_region")
 
 
-def test_place_proposal_without_context_is_denied_never_guessed() -> None:
-    proposal = _proposal(kind="place", block_id="minecraft:cobblestone")
-
-    assert GovernanceAnswerer(_policy()).verdict(proposal) == (
-        False,
-        "unsupported_place_context:None",
-    )
 
 
-def test_bot_ledger_governs_bot_placed_blocks() -> None:
-    policy = _policy()
-    policy.record_bot_placement((12, 64, 12), "minecraft:cobblestone", "bridge", "Bot")
-    allow, reason = GovernanceAnswerer(policy).verdict(
-        _proposal(block_id="minecraft:cobblestone", pos=(12, 64, 12))
-    )
-    # Whatever the ledger decides, the decision came from the real policy
-    # with a typed reason — never from an adapter-side shortcut.
-    assert isinstance(allow, bool)
-    assert reason
 
 
-def test_unmapped_mutation_kind_is_denied_never_guessed() -> None:
-    allow, reason = GovernanceAnswerer(_policy()).verdict(_proposal(kind="set_block"))
-    assert allow is False
-    assert reason == "unsupported_mutation_kind:set_block"
 
 
 # ---------------------------------------------------------------------------
@@ -1075,7 +955,7 @@ class FakeBodyServer:
                     "bot_after": {"item": item if bot_after else None, "count": bot_after},
                 })
             else:
-                denial = f"governance_denied:{message.get('reason')}"
+                denial = f"mutation_denied:{message.get('reason')}"
                 self._emit_event("mutation_denied", action, {
                     "proposal_id": "mp-furnace-1", "reason": denial,
                 })
@@ -1114,7 +994,7 @@ class FakeBodyServer:
                     "bot_after": {"item": "minecraft:diamond", "count": count},
                 })
             else:
-                denial = f"governance_denied:{message.get('reason')}"
+                denial = f"mutation_denied:{message.get('reason')}"
                 self._emit_event("mutation_denied", action, {
                     "proposal_id": "mp-container-1", "reason": denial,
                 })
@@ -1154,7 +1034,7 @@ class FakeBodyServer:
             self._emit_event("mutation_denied", action, {"proposal_id": "mp-1", "reason": "protected_region"})
             self._emit_terminal(action, {
                 "classification": "failed",
-                "reason": "governance_denied",
+                "reason": "mutation_denied",
                 "phase_reason": "protected_region",
                 "attempts_consumed": 1,
                 "budget_remaining": int(collect_request.get("excavation_budget", 0)),
@@ -1254,8 +1134,8 @@ class ConcurrentRecvServer(FakeBodyServer):
                 self.active_recvs -= 1
 
 
-def _client(server, governance=None) -> JavaBodyClient:
-    return JavaBodyClient("Bot", lambda: server, governance, action_wall_timeout_s=5.0, recv_timeout_s=0.01)
+def _client(server) -> JavaBodyClient:
+    return JavaBodyClient("Bot", lambda: server, action_wall_timeout_s=5.0, recv_timeout_s=0.01)
 
 
 def test_connect_accounts_hello_in_negotiated_rate_window() -> None:
@@ -1472,8 +1352,7 @@ def test_owner_busy_ack_becomes_a_retryable_toolresult() -> None:
 
 def test_collect_allow_completes_with_inventory_delta() -> None:
     server = FakeBodyServer()
-    policy = GovernancePolicy(natural_regions=[Region("n", (-64, 0, -64), (64, 200, 64))])
-    client = _client(server, GovernanceAnswerer(policy))
+    client = _client(server)
     client.connect()
     result = client.collect_block(
         (5, 64, 5),
@@ -1488,8 +1367,7 @@ def test_collect_allow_completes_with_inventory_delta() -> None:
 
 def test_collect_request_carries_exact_target_and_expected_drop_independently() -> None:
     server = FakeBodyServer()
-    policy = GovernancePolicy(natural_regions=[Region("n", (-64, 0, -64), (64, 200, 64))])
-    client = _client(server, GovernanceAnswerer(policy))
+    client = _client(server)
     client.connect()
 
     result = client.collect_block(
@@ -1575,82 +1453,11 @@ def test_dig_down_is_one_java_objective_with_final_position_truth() -> None:
     assert request["timeout_ticks"] == 600
 
 
-def test_collect_denied_by_governance_never_relabels_success() -> None:
-    server = FakeBodyServer()
-    policy = GovernancePolicy(
-        natural_regions=[Region("n", (-64, 0, -64), (64, 200, 64))],
-        protected_regions=[Region("base", (0, 0, 0), (10, 128, 10))],
-    )
-    client = _client(server, GovernanceAnswerer(policy))
-    client.connect()
-    result = client.collect_block(
-        (5, 64, 5),
-        expected_block_id="minecraft:oak_log",
-        expected_item_ids=["minecraft:oak_log"],
-    )
-    assert result.success is False
-    assert result.reason == "governance_denied"
-    assert server.verdict_seen == [("mp-1", False)]
-
-
-def test_collect_complete_ambiguous_risk_returns_model_actionable_scope_confirmation() -> None:
-    class AmbiguousRisk:
-        def assess(self, pos, block_type, context, *, bot_placements=None):
-            return StructureRiskAssessment(
-                pos=pos,
-                block_type=block_type,
-                level=StructureRiskLevel.AMBIGUOUS,
-                score=0.4,
-                complete=True,
-                sampled_cells=63,
-                signals=("local_axis_symmetry",),
-            )
-
-    server = FakeBodyServer()
-    policy = GovernancePolicy(
-        natural_regions=[Region("n", (-64, 0, -64), (64, 200, 64))],
-        structure_risk_assessor=AmbiguousRisk(),
-        require_structure_assessment=True,
-        bot_name="Bot",
-    )
-    client = _client(server, GovernanceAnswerer(policy))
-    client.connect()
-
-    result = client.collect_block(
-        (5, 64, 5),
-        expected_block_id="minecraft:oak_log",
-        expected_item_ids=["minecraft:oak_log"],
-    )
-
-    assert result.success is False
-    assert result.reason == "governance_confirmation_required"
-    assert result.can_retry is True
-    confirmation = result.metrics["governance_confirmation"]
-    assert confirmation["challenge_id"].startswith("gc-")
-    assert confirmation["context"] == "collect"
-    verdict = next(request for request in server.requests if request.get("type") == "MUTATION_VERDICT")
-    assert verdict["reason"] == (
-        f"governance_confirmation_required:{confirmation['challenge_id']}"
-    )
-    confirmed = policy.confirm_scope(
-        confirmation["challenge_id"],
-        "collect the requested natural log",
-    )
-    retried = client.collect_block(
-        (5, 64, 5),
-        expected_block_id="minecraft:oak_log",
-        expected_item_ids=["minecraft:oak_log"],
-    )
-    assert confirmed["confirmed"] is True
-    assert retried.success is True
-    assert server.verdict_seen == [("mp-1", False), ("mp-1", True)]
-
-
 def test_ascend_maps_verified_surface_terminal() -> None:
     server = FakeBodyServer()
     client = _client(server)
 
-    result = client.ascend(max_mutations=7, timeout_ticks=2_400)
+    result = client.ascend(timeout_ticks=2_400)
 
     assert result.success is True
     assert result.reason == "surface_reached"
@@ -1671,18 +1478,7 @@ def test_ascend_maps_verified_surface_terminal() -> None:
     assert result.metrics["pillar_continuation_preflight_allowed"] == 1
     assert len(result.metrics["placed"]) == 2
     request = next(item for item in server.requests if item["type"] == "ASCEND")
-    assert request["max_mutations"] == 7
-
-
-def test_ascend_records_server_verified_pillars_in_shared_governance() -> None:
-    policy = _policy()
-    client = _client(FakeBodyServer(), GovernanceAnswerer(policy))
-
-    result = client.ascend(timeout_ticks=2_400)
-
-    assert result.success is True
-    assert policy.bot_placements[(1, 64, 0)].purpose == "pillar"
-    assert policy.bot_placements[(1, 65, 0)].block_type == "cobblestone"
+    assert "max_mutations" not in request
 
 
 def test_engage_entity_preserves_server_kill_facts_and_action_identity() -> None:
@@ -1780,17 +1576,17 @@ def test_follow_entity_preserves_target_lock_and_final_distance() -> None:
     assert result.metrics["target_replans"] == 1
 
 
-def test_no_governance_denies_proposals_by_default() -> None:
-    client = _client(FakeBodyServer())
+def test_every_mutation_proposal_is_allowed() -> None:
+    server = FakeBodyServer()
+    client = _client(server)
     client.connect()
     result = client.collect_block(
         (5, 64, 5),
         expected_block_id="minecraft:oak_log",
         expected_item_ids=["minecraft:oak_log"],
     )
-    assert result.success is False
-    assert client._governance is None
-    # The proposal was answered with a denial, not left to time out silently.
+    assert result.success is True
+    assert server.verdict_seen == [("mp-1", True)]
 
 
 def test_transport_drop_reconciles_via_query_action() -> None:
@@ -2554,10 +2350,9 @@ def test_java_body_special_use_methods_preserve_world_and_inventory_terminals() 
     assert sow.data["item_count_after"] == 2
 
 
-def test_java_body_container_transfer_preserves_caller_id_governance_and_terminal_facts() -> None:
+def test_java_body_container_transfer_preserves_caller_id_verdict_and_terminal_facts() -> None:
     server = FakeBodyServer()
-    policy = GovernancePolicy(natural_regions=[Region("n", (-64, 0, -64), (64, 200, 64))])
-    body = JavaBody(_client(server, GovernanceAnswerer(policy)), "Bot")
+    body = JavaBody(_client(server), "Bot")
     action = Action.create("containerTransfer", {
         "pos": [1, 64, 0],
         "direction": "container_to_bot",
@@ -2579,26 +2374,6 @@ def test_java_body_container_transfer_preserves_caller_id_governance_and_termina
     request = next(item for item in server.requests if item.get("type") == "CONTAINER_TRANSFER")
     assert request["action_id"] == action.id
     assert request["pos"] == [1, 64, 0]
-
-
-def test_java_body_container_transfer_governance_denial_is_not_relabelled() -> None:
-    server = FakeBodyServer()
-    body = JavaBody(_client(server, GovernanceAnswerer(GovernancePolicy())), "Bot")
-    action = Action.create("containerTransfer", {
-        "pos": [1, 64, 0],
-        "direction": "container_to_bot",
-        "container_slot": 0,
-        "bot_slot": 1,
-        "count": 2,
-    })
-
-    accepted = body.execute(action)
-    terminal = body.await_action_terminal(action.id)
-
-    assert accepted.ok and accepted.accepted
-    assert terminal.data["success"] is False
-    assert terminal.data["stopped_reason"] == "governance_denied:unknown_provenance"
-    assert server.verdict_seen == [("mp-container-1", False)]
 
 
 def test_java_body_craft_item_preserves_caller_id_and_authoritative_terminal_facts() -> None:
@@ -2642,10 +2417,9 @@ def test_java_body_craft_item_preserves_recipe_rejection_without_relabeling() ->
     assert terminal.data["stopped_reason"] == "recipe_mismatch"
 
 
-def test_java_body_furnace_transfer_preserves_caller_id_governance_and_terminal_facts() -> None:
+def test_java_body_furnace_transfer_preserves_caller_id_verdict_and_terminal_facts() -> None:
     server = FakeBodyServer()
-    policy = GovernancePolicy(natural_regions=[Region("n", (-64, 0, -64), (64, 200, 64))])
-    body = JavaBody(_client(server, GovernanceAnswerer(policy)), "Bot")
+    body = JavaBody(_client(server), "Bot")
     action = Action.create("furnaceTransfer", {
         "pos": [1, 64, 0],
         "direction": "bot_to_furnace",
@@ -2668,26 +2442,6 @@ def test_java_body_furnace_transfer_preserves_caller_id_governance_and_terminal_
     request = next(item for item in server.requests if item.get("type") == "FURNACE_TRANSFER")
     assert request["action_id"] == action.id
     assert request["pos"] == [1, 64, 0]
-
-
-def test_java_body_furnace_transfer_governance_denial_is_not_relabelled() -> None:
-    server = FakeBodyServer()
-    body = JavaBody(_client(server, GovernanceAnswerer(GovernancePolicy())), "Bot")
-    action = Action.create("furnaceTransfer", {
-        "pos": [1, 64, 0],
-        "direction": "bot_to_furnace",
-        "furnace_slot": "fuel",
-        "bot_slot": 6,
-        "count": 1,
-    })
-
-    accepted = body.execute(action)
-    terminal = body.await_action_terminal(action.id)
-
-    assert accepted.ok and accepted.accepted
-    assert terminal.data["success"] is False
-    assert terminal.data["stopped_reason"] == "governance_denied:unknown_provenance"
-    assert server.verdict_seen == [("mp-furnace-1", False)]
 
 
 def test_java_body_poll_events_drains_contract_events() -> None:

@@ -1,4 +1,4 @@
-"""Structural guards for the brain layer (brain-cognitive-framework.md §12 H3).
+"""Dependency boundaries and projection rules for the brain layer.
 
 These tests make architectural drift a test failure instead of a review
 opinion:
@@ -26,14 +26,12 @@ from minebot.app.skills import register_skill_tools
 from minebot.app.tasks import register_task_tools
 from minebot.app.wiki import register_wiki_tools
 from minebot.brain.registry import ToolRegistry
-from minebot.contract import Region
 
 
 BRAIN_ROOT = Path("minebot/brain")
 
 # Import roots minebot/brain is allowed to reach. Everything else that starts
-# with ``minebot.`` — and the agent SDK — is a layering violation
-# (agent-layer-architecture.md §9; brain-cognitive-framework.md §1 C6/§3.2).
+# with ``minebot.`` — and the agent SDK — is a layering violation.
 ALLOWED_BRAIN_ROOTS = ("minebot.contract", "minebot.brain")
 FORBIDDEN_BRAIN_ROOTS = ("minebot.app", "minebot.body", "minebot.game", "minebot.camera", "agents")
 
@@ -82,7 +80,7 @@ def _phase1_registry() -> ToolRegistry:
     body.bot_name = "Bot1"
     return build_phase1_registry(
         body,
-        Phase1RuntimeConfig(natural_region=Region("test", (-64, -64, -64), (64, 320, 64))),
+        Phase1RuntimeConfig(),
     )
 
 
@@ -107,16 +105,6 @@ class BrainImportBoundaryTests(unittest.TestCase):
                 elif module.startswith("minebot") and not module.startswith(ALLOWED_BRAIN_ROOTS):
                     offenders.append(f"{path}:{module}")
         self.assertEqual(offenders, [])
-
-
-
-
-
-
-
-
-
-
 
 
 class ProjectorWiringTests(unittest.TestCase):

@@ -57,7 +57,9 @@ MINEBOT_LLM_MODEL=
 MINEBOT_LLM_KIND=openai_responses
 MINEBOT_LLM_BASE_URL=
 MINEBOT_LLM_API_KEY=
-MINEBOT_LLM_REASONING_EFFORT=xhigh
+# The Agent's effort per request follows the Body's state; only the two levels are set here.
+MINEBOT_AGENT_EFFORT_DEEP=high
+MINEBOT_AGENT_EFFORT_SHORT=low
 MINEBOT_LLM_PARALLEL_TOOL_CALLS=false
 # For Anthropic Messages, set MINEBOT_LLM_KIND=anthropic_messages and provide
 # ANTHROPIC_API_KEY (or set MINEBOT_LLM_API_KEY_ENV explicitly).
@@ -122,6 +124,7 @@ def initialize_runtime_env(
     *,
     environ: Mapping[str, str] | None = None,
     home: Path | None = None,
+    template: str = _RUNTIME_ENV_TEMPLATE,
 ) -> tuple[Path, bool]:
     environment = os.environ if environ is None else environ
     configured = (environment.get(RUNTIME_ENV_VAR) or "").strip()
@@ -131,13 +134,15 @@ def initialize_runtime_env(
         selected = Path(configured).expanduser()
     else:
         selected = default_runtime_env_path(environ=environment, home=home)
-    if selected.exists():
+    selected.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        fd = os.open(selected, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
         if not selected.is_file():
             raise LocalLauncherError(f"runtime env path is not a file: {selected}")
         return selected.resolve(), False
-    selected.parent.mkdir(parents=True, exist_ok=True)
-    selected.write_text(_RUNTIME_ENV_TEMPLATE, encoding="utf-8")
-    selected.chmod(0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        stream.write(template)
     return selected.resolve(), True
 
 

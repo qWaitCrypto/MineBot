@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import gc
 import os
 import re
 import sys
@@ -17,6 +18,7 @@ import threading
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 from pathlib import Path
 from uuid import uuid4
 
@@ -33,7 +35,6 @@ from minebot.app.conversation import PersistentWindowedConversationSession
 from minebot.app.observation_artifacts import PersistentToolObservationArchive
 from minebot.app.ownership_ledger import OwnershipLedger
 from minebot.app.progress_epochs import PersistentProgressEpochArchive
-from minebot.app.exploration import PersistentExplorationCoverageStore
 from minebot.app.observability import JsonlObservationSink
 from minebot.app.phase1_runtime import Phase1RuntimeConfig, build_phase1_agent_runtime, inventory_count
 from minebot.app.life_profile import LifeProfileUnreadable, LifeStore
@@ -43,6 +44,7 @@ from minebot.app.skills import (
     SkillCatalog,
     SkillCatalogError,
     SkillOperationError,
+    SkillSettings,
     SkillWorkspace,
 )
 from minebot.app.wiki import WikiKnowledge
@@ -59,7 +61,8 @@ from minebot.app.runner import RUN_OBSERVATION_EVENTS, RuntimeTrace
 from minebot.app.session import DEFAULT_RUNAWAY_STEP_LIMIT, AgentSession, SessionCommand, SessionCommandKind, SessionStep
 from minebot.brain.lifecycle import LifecycleState
 from minebot.brain.composition import resource_plan_for
-from minebot.contract import Body, InventorySlot, Region
+from minebot.contract import Body, InventorySlot
+from minebot.contract.game_names import NameRule, UnknownName, read_name
 from minebot.game.errors import BodyProtocolError
 from minebot.game.real_client_ipc import RealClientIpc
 
@@ -67,6 +70,25 @@ IDLE_BODY_STATE_SAMPLE_INTERVAL_S = 120.0
 # Recent trace events kept in memory by a long-lived interactive session;
 # the JSONL file keeps all of them.
 TRACE_RETAIN_LIMIT = 5000
+
+
+def freeze_startup_heap(trace) -> None:
+    """Leave what start-up built out of every later full collection.
+
+    Modules, tool schemas, the skill catalog and the tokenizer live for the
+    whole session, yet each full collection walks them again with the
+    interpreter lock held, and the loop waits. A collection first frees what
+    start-up dropped; gc.freeze then moves the survivors to the permanent
+    generation. Reference counting still frees them. MINEBOT_GC_FREEZE=0
+    leaves the collector as it was, for a comparison run.
+    """
+    if os.environ.get("MINEBOT_GC_FREEZE", "1") == "0":
+        trace.emit("gc_frozen", frozen=0, seconds=0.0, enabled=False)
+        return
+    started = time.monotonic()
+    gc.collect()
+    gc.freeze()
+    trace.emit("gc_frozen", frozen=gc.get_freeze_count(), seconds=round(time.monotonic() - started, 3), enabled=True)
 IDLE_BODY_EVENT_POLL_BASE_DELAY_S = 0.25
 IDLE_BODY_EVENT_POLL_MAX_DELAY_S = 5.0
 
@@ -75,7 +97,6 @@ IDLE_BODY_EVENT_POLL_MAX_DELAY_S = 5.0
 class RealServerConfig:
     java_body_url: str
     bot_name: str
-    natural_region: Region
     recovery_respawn_pos: tuple[int, int, int] | None
     log_path: Path
     language: str
@@ -87,6 +108,9 @@ class RealServerConfig:
     body_provider: str = "java"
     real_client_host: str = "127.0.0.1"
     real_client_port: int = 8768
+    # The launcher that started the game client (its control.sock), when one did.
+    launcher_dir: Path | None = None
+    unattended: bool = False
 
 
 class RealServerConfigError(RuntimeError):
@@ -229,15 +253,6 @@ class InteractiveScenarioContext:
         await asyncio.to_thread(self._rcon.request, f"player {name} kill")
         self._trace_event("scenario_fake_player_removed", {"name": name})
 
-    async def spawn_fake_player_near_bot(self, name: str, *, distance: int = 5) -> None:
-        if distance < 1 or distance > 32:
-            raise ValueError("fixture fake-player distance must be between 1 and 32")
-        state = await self._bot_state()
-        await self.spawn_fake_player(
-            name,
-            (round(state.pos[0]) + distance, round(state.pos[1]), round(state.pos[2])),
-        )
-
     async def set_difficulty(self, difficulty: str) -> None:
         normalized = str(difficulty).lower()
         if normalized not in {"peaceful", "easy", "normal", "hard"}:
@@ -269,30 +284,6 @@ class InteractiveScenarioContext:
             "scenario_husk_spawned",
             {"position": [x, y, z], "distance": distance},
         )
-
-    async def provoke_husk_attack(self, *, timeout_s: float = 45.0) -> None:
-        if timeout_s <= 0:
-            raise ValueError("fixture attack timeout must be positive")
-        baseline = await self._bot_state()
-        baseline_health = baseline.health
-        deadline = asyncio.get_running_loop().time() + timeout_s
-        offsets = ((1, 0), (-1, 0), (0, 1), (0, -1))
-        attempt = 0
-        while asyncio.get_running_loop().time() < deadline:
-            await self.spawn_husk_near_bot(offset=offsets[attempt % len(offsets)])
-            attempt += 1
-            attempt_deadline = min(deadline, asyncio.get_running_loop().time() + 8.0)
-            while asyncio.get_running_loop().time() < attempt_deadline:
-                state = await self._bot_state()
-                if state.health < baseline_health:
-                    self._trace_event(
-                        "scenario_husk_attack_observed",
-                        {"health": state.health, "attempt": attempt},
-                    )
-                    return
-                await asyncio.sleep(0.25)
-            await self.clear_hostiles()
-        raise TimeoutError("fixture husk did not damage the bot")
 
     async def clear_hostiles(self) -> None:
         await asyncio.to_thread(self._rcon.request, "kill @e[type=minecraft:husk]")
@@ -530,7 +521,6 @@ def real_server_config_from_env(env: Mapping[str, str] | None = None) -> RealSer
     if not 1 <= real_client_port <= 65535:
         raise RealServerConfigError("MINEBOT_REAL_CLIENT_PORT must be between 1 and 65535")
     bot_name = env_required(env, "MINEBOT_REAL_BOT")
-    natural_region = _region_from_env(env)
     recovery_respawn_pos = _position_from_env(env, "MINEBOT_REAL_RECOVERY_RESPAWN_POS")
     log_path = Path(env.get("MINEBOT_AGENT_LOG_PATH") or "logs/agent-session.jsonl")
     language = agent_language_from_env(env)
@@ -541,10 +531,11 @@ def real_server_config_from_env(env: Mapping[str, str] | None = None) -> RealSer
         or java_body_url
         or f"real-client://{real_client_host}:{real_client_port}"
     ).strip()
+    # An operator can answer outside Minecraft. Only explicit unattended runs opt out.
+    unattended = env.get("MINEBOT_UNATTENDED", "").strip().lower() in {"1", "true", "yes"}
     return RealServerConfig(
         java_body_url=java_body_url,
         bot_name=bot_name,
-        natural_region=natural_region,
         recovery_respawn_pos=recovery_respawn_pos,
         log_path=log_path,
         language=language,
@@ -557,7 +548,33 @@ def real_server_config_from_env(env: Mapping[str, str] | None = None) -> RealSer
         body_provider=requested_provider,
         real_client_host=real_client_host,
         real_client_port=real_client_port,
+        launcher_dir=Path(env["MINEBOT_LAUNCHER_DIR"]) if env.get("MINEBOT_LAUNCHER_DIR") else None,
+        unattended=unattended,
     )
+
+
+def client_rejoiner(config: RealServerConfig) -> Callable[[], str] | None:
+    """Ask the launcher to start the game client again; None without a launcher.
+
+    The answer is the attempt's outcome as the trace keeps it: ``started``,
+    ``refused: <why>``, or ``unreachable: <why>``.
+    """
+    if config.launcher_dir is None:
+        return None
+    from minebot.shell.control import ControlClient, ControlError
+
+    def rejoin() -> str:
+        control = ControlClient(config.launcher_dir)
+        try:
+            control.connect()
+            reply = control.request("rejoin_client")
+        except (ControlError, ValueError) as exc:
+            return f"unreachable: {exc}"
+        finally:
+            control.close()
+        return "started" if reply.get("ok") else f"refused: {reply.get('error')}"
+
+    return rejoin
 
 
 def _body_endpoint(config: RealServerConfig) -> str:
@@ -571,7 +588,6 @@ def _build_real_server_body_provider(config: RealServerConfig):
         return build_body_provider(
             "real_client",
             bot_name=config.bot_name,
-            natural_region=config.natural_region,
             real_client_connect=lambda: RealClientIpc(
                 config.real_client_host,
                 config.real_client_port,
@@ -580,19 +596,8 @@ def _build_real_server_body_provider(config: RealServerConfig):
     return build_body_provider(
         "java",
         bot_name=config.bot_name,
-        natural_region=config.natural_region,
         java_body_url=config.java_body_url,
     )
-
-
-def _region_from_env(env: Mapping[str, str]) -> Region:
-    raw = env.get("MINEBOT_REAL_NATURAL_REGION")
-    if raw:
-        parts = [int(part.strip()) for part in raw.split(",")]
-        if len(parts) != 6:
-            raise RealServerConfigError("MINEBOT_REAL_NATURAL_REGION must be six comma-separated ints")
-        return Region("real-server-natural", tuple(parts[:3]), tuple(parts[3:]))
-    return Region("real-server-natural", (-256, -64, -256), (256, 320, 256))
 
 
 def _position_from_env(env: Mapping[str, str], name: str) -> tuple[int, int, int] | None:
@@ -629,6 +634,7 @@ async def run_real_server_goal(
             trace = RuntimeTrace(session_id=config.bot_name, sink=sink)
             trace.emit(
                 "provider_manifest",
+                **SkillSettings.from_env().manifest(),
                 default_route=provider.default,
                 language=config.language,
                 providers=provider.trace_configs(),
@@ -641,9 +647,8 @@ async def run_real_server_goal(
                 goal_text=goal_text,
                 model_provider=provider,
                 config=Phase1RuntimeConfig(
-                    natural_region=config.natural_region,
                     body_provider=body_runtime.name.value,
-                    governance_policy=body_runtime.governance,
+                    own_blocks=body_runtime.own_blocks,
                     recovery_respawn_pos=config.recovery_respawn_pos,
                     recovery_gamemode="survival",
                     goal_facts_refresher=lambda context: context.observe_goal_facts(
@@ -673,7 +678,7 @@ async def run_real_server_goal(
             parts = getattr(session, "parts", None)
             runtime = getattr(parts, "runtime", None)
             if truth.satisfied and not bool(getattr(runtime, "native_responses", False)):
-                final, truth = _complete_session_goal(session, body, truth, final)
+                final, truth = await asyncio.to_thread(_complete_session_goal, session, body, truth, final)
             if parts is not None:
                 parts.runtime.trace.emit(
                     "session_terminal",
@@ -748,36 +753,29 @@ async def run_real_server_interactive(
                 bot_id=config.bot_name,
             )
             state_store = RuntimeStateStore(config.state_db_path)
-            state_store.register_scope(scope)
-            task_workspace = TaskWorkspace(state_store, scope)
+            await asyncio.to_thread(state_store.register_scope, scope)
+            task_workspace = TaskWorkspace(state_store, scope, unattended=config.unattended)
             memory_workspace = MemoryWorkspace(state_store, scope)
             life_store = (
                 None if config.life_dir is None
                 else LifeStore(config.life_dir, scope, seed_path=config.life_seed_path)
             )
-            skill_workspace = SkillWorkspace(
+            skill_workspace = await asyncio.to_thread(
+                SkillWorkspace,
                 state_store,
                 scope,
                 SkillCatalog(),
                 task_workspace=task_workspace,
             )
             wiki_knowledge = WikiKnowledge(state_store)
-            work_queue = PersistentWorkIntentQueue(state_store, scope)
+            work_queue = await asyncio.to_thread(PersistentWorkIntentQueue, state_store, scope)
             ownership_ledger = None
             ownership_loaded = 0
             if config.world_id_override is not None:
-                protected_sink = (
-                    body_runtime.real_client_body.sync_protected_positions
-                    if body_runtime.real_client_body is not None else None
-                )
-                ownership_ledger = OwnershipLedger(
-                    body_runtime.governance,
-                    protected_positions_sink=protected_sink,
-                )
+                ownership_ledger = OwnershipLedger(body_runtime.own_blocks)
                 ownership_loaded = ownership_ledger.load(state_store.list_bot_placements(scope))
             observation_archive = PersistentToolObservationArchive(state_store, scope, ledger=ownership_ledger)
             progress_epoch_archive = PersistentProgressEpochArchive(state_store, scope)
-            exploration_coverage_store = PersistentExplorationCoverageStore(state_store, scope)
             conversation_session = PersistentWindowedConversationSession(
                 scope.conversation_session_id,
                 config.state_db_path,
@@ -790,7 +788,8 @@ async def run_real_server_interactive(
             # Client tools return their own terminals; fresh state is read by
             # the model kernel before every request.
             if callable(getattr(body, "event_head", None)):
-                body_event_pump = BodyEventPump(
+                body_event_pump = await asyncio.to_thread(
+                    BodyEventPump,
                     body,
                     work_queue,
                     state_store,
@@ -798,7 +797,8 @@ async def run_real_server_interactive(
                 )
             # Reconciled with or without an event cursor: restarted mid-task
             # with the client Body, a session never took its task up again
-            # and nothing woke the Agent (eval-20261020-m1 run-2, 17:05 and 17:20).
+            # and nothing woke the Agent.
+            task_workspace.resume_unattended_question()
             startup_reconciliation = enqueue_startup_reconciliation(
                 body=body,
                 event_pump=body_event_pump,
@@ -837,12 +837,16 @@ async def run_real_server_interactive(
             session_id=config.bot_name,
             sink=sink,
             retain_limit=TRACE_RETAIN_LIMIT,
-            durable_events=RUN_OBSERVATION_EVENTS,
+            retain_only=RUN_OBSERVATION_EVENTS,
         )
+        # Slow writes, slow checkpoints and event-loop waits on the state writer.
+        if state_store is not None:
+            state_store.trace = trace
 
         def make_parts(goal_text: str):
             trace.emit(
                 "provider_manifest",
+                **SkillSettings.from_env().manifest(),
                 default_route=provider.default,
                 language=config.language,
                 providers=provider.trace_configs(),
@@ -855,9 +859,8 @@ async def run_real_server_interactive(
                 goal_text=goal_text,
                 model_provider=provider,
                 config=Phase1RuntimeConfig(
-                    natural_region=config.natural_region,
                     body_provider=body_runtime.name.value,
-                    governance_policy=body_runtime.governance,
+                    own_blocks=body_runtime.own_blocks,
                     recovery_respawn_pos=config.recovery_respawn_pos,
                     recovery_gamemode="survival",
                     goal_facts_refresher=lambda context: context.observe_goal_facts(
@@ -868,7 +871,6 @@ async def run_real_server_interactive(
                     task_workspace=task_workspace,
                     observation_archive=observation_archive,
                     progress_epoch_archive=progress_epoch_archive,
-                    exploration_coverage_store=exploration_coverage_store,
                     memory_workspace=memory_workspace,
                     life_store=life_store,
                     skill_workspace=skill_workspace,
@@ -878,7 +880,8 @@ async def run_real_server_interactive(
                 language=config.language,
                 trace=trace,
             )
-            trace.emit("runtime_scope", **scope.to_payload(), scope_key=scope.key,
+            parts.runtime.client_rejoiner = client_rejoiner(config)
+            trace.emit("runtime_scope", **scope.to_payload(), scope_key=scope.key, unattended=config.unattended,
                        ownership_persistent=ownership_ledger is not None, ownership_loaded=ownership_loaded)
             if startup_reconciliation is not None:
                 trace.emit(
@@ -941,6 +944,7 @@ async def run_real_server_interactive(
             f"server={_body_endpoint(config)}",
             flush=True,
         )
+        freeze_startup_heap(trace)
         watchdog = LoopWatchdog(trace)
         watchdog.start()
         _install_task_dump(session)
@@ -985,10 +989,13 @@ async def run_real_server_interactive(
                 if callable(close_session_sync):
                     close_session_sync()
             await watchdog.stop()
+            trace.emit("state_writes", **state_store.write_account())
             trace.close()
             if getattr(session, "parts", None) is None:
                 conversation_session.close()
             state_store.close()
+            if life_store is not None:
+                life_store.flush()
             await camera.close()
             await provider.aclose()
 
@@ -1031,14 +1038,9 @@ def _startup_terminal_probe(task, counts: dict[str, int]) -> dict[str, object]:
     }
 
 
-def _watch_interactive_chat(rcon: object, bot_name: str) -> None:
-    from minebot.game.protocol import build_watch_call
-
-    rcon.request(build_watch_call(bot_name))
-
 
 def _interactive_speech_sink(body: object, *, policy: ExpressionPolicy | None = None):
-    """Chat egress, gated by the F6 expression policy.
+    """Chat egress, gated by the expression policy.
 
     The default policy suppresses only consecutive duplicates, which is the
     behavior this sink has always had; a paced policy is the operator opt-in.
@@ -1109,7 +1111,7 @@ async def _wait_for_world_identity(world_identity: Callable[[], object], *,
 
     A session restarted while its client was itself restarting used to exit
     at once; four quick restarts then used up the supervisor's tries before
-    the client was back (house-continuity run 2026-10-17).
+    the client was back.
     """
     deadline = time.monotonic() + wait_s
     delay = 1.0
@@ -1127,8 +1129,8 @@ async def _wait_for_world_identity(world_identity: Callable[[], object], *,
 def _install_task_dump(session: object = None) -> None:
     """``kill -USR2 <pid>`` prints every asyncio task's await chain to agent.log.
 
-    In run-2 of eval-20261020-m1 the loop kept serving Decision frames while
-    the Agent's own loop never took a queued hand-off for 17 minutes; a
+    The loop can keep serving Decision frames while the Agent's own loop
+    never takes a queued hand-off for many minutes; a
     thread dump only shows the idle event loop, and the desktop does not
     allow attaching a debugger.
     """
@@ -1194,9 +1196,12 @@ async def _run_interactive_loop(
             if iteration_hook is not None:
                 iteration_hook()
             _poll_chat_commands(session, chat_source)
+            review = getattr(session, "queue_review_if_due", None)
+            if callable(review) and await asyncio.to_thread(review):
+                continue
             if not getattr(session, "has_pending_work", True):
                 heartbeat = getattr(session, "queue_heartbeat_if_due", None)
-                if callable(heartbeat) and heartbeat():
+                if callable(heartbeat) and await asyncio.to_thread(heartbeat):
                     continue
                 if body_event_pump is not None:
                     try:
@@ -1209,7 +1214,7 @@ async def _run_interactive_loop(
                             else task_workspace.store.get_latest_checkpoint(task.task_id)
                         )
                         # A yield hands one decision to the player; the
-                        # Body's events still reach the Agent (s7-later §8 D1).
+                        # Body's events still reach the Agent.
                         task_wakeable = task is not None and task.status in {
                             TaskStatus.RUNNING,
                             TaskStatus.WAITING_EVENT,
@@ -1278,7 +1283,7 @@ async def _run_interactive_loop(
                 # failed. That is one turn, not the end of the Agent: when the
                 # client was killed, a turn's Body read timed out and this
                 # returned, so the process exited and its restarts ran out
-                # before the client was back (house-continuity run 2026-10-17).
+                # before the client was back.
                 step_failures += 1
                 _trace_step_retry(session, str(last.message), step_failures)
                 if remaining is not None:
@@ -1290,7 +1295,9 @@ async def _run_interactive_loop(
                 return last
             truth = safe_evaluate_terminal_truth(body, _session_goal(session, fallback_goal), last, session=session)
             if truth.satisfied:
-                completed, completed_truth = _complete_session_goal(session, body, truth, last)
+                completed, completed_truth = await asyncio.to_thread(
+                    _complete_session_goal, session, body, truth, last
+                )
                 _announce_interactive_terminal(body, completed_truth)
                 last = completed
             elif (
@@ -1311,7 +1318,7 @@ async def _run_interactive_loop(
                         evidence=[] if checkpoint is None else list(checkpoint.evidence),
                         required_authority="terminal_truth",
                     )
-                session.reject_completion_request(truth.to_trace())
+                await asyncio.to_thread(session.reject_completion_request, truth.to_trace())
             if remaining is not None:
                 remaining -= 1
             await asyncio.sleep(0)
@@ -1327,7 +1334,7 @@ async def _run_interactive_loop(
 
 
 async def _panel_idle_sample_loop(session: AgentSession, body: Body, *, interval_s: float = 1.0) -> None:
-    """Observer-only 1 Hz Body sample for the live panel; never touches Agent state."""
+    """Send the live panel a 1 Hz idle sample from the Body's usual state read."""
 
     sample = getattr(body, "sample_native_state", None)
     if not callable(sample):
@@ -2141,12 +2148,32 @@ def parse_goal_target(goal: str) -> GoalTarget | None:
     if parsed is None:
         return None
     item, count = parsed
-    return GoalTarget(kind="acquire", item=item, count=count, inventory_items=(item,))
+    observed = _inventory_item(item)
+    if observed is None:
+        return None
+    return GoalTarget(kind="acquire", item=item, count=count, inventory_items=(observed,))
 
 
-def _collect_target(item: str, count: int) -> CollectTarget:
+@lru_cache(maxsize=128)
+def _inventory_item(name: str) -> str | None:
+    # Ordinary requests also start with "make", "build" or "get". Only a
+    # registered item can be measured by the inventory benchmark.
+    try:
+        items, _ = read_name(name, NameRule("item"), many=False)
+    except UnknownName:
+        return None
+    return items[0]
+
+
+def _collect_target(item: str, count: int) -> CollectTarget | None:
     plan = resource_plan_for(item)
-    return CollectTarget(item=plan.requested_item, count=count, inventory_items=plan.inventory_items)
+    items = []
+    for drop in plan.inventory_items:
+        observed = _inventory_item(drop)
+        if observed is None:
+            return None
+        items.append(observed)
+    return CollectTarget(item=plan.requested_item, count=count, inventory_items=tuple(items))
 
 
 def _parse_acquire_goal(goal: str) -> tuple[str, int] | None:
@@ -2182,8 +2209,8 @@ def _load_model_client_modules() -> None:
     """Import the model SDK before the event loop starts.
 
     The first model request imported ``openai.resources`` (several hundred
-    modules) on the event-loop thread and held the loop for 11.8 s while the
-    Body loop was already running (watchdog, house-continuity run 2026-10-17).
+    modules) on the event-loop thread and held the loop for seconds while the
+    Body loop was already running (watchdog).
     """
     import openai.resources  # noqa: F401
 

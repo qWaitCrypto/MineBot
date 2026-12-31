@@ -117,14 +117,12 @@ def test_v18_migration_keeps_legacy_commit_inputs_unknown(tmp_path):
 def test_production_task_binding_follows_workspace_without_freezing_initial_task(tmp_path):
     from minebot.app.phase1_runtime import Phase1RuntimeConfig, build_phase1_agent_runtime
     from minebot.app.tasks import TaskWorkspace
-    from minebot.contract import Region
     from tests.unit.test_agent_real_server_entrypoint import HarnessBody
 
     with closing(RuntimeStateStore(tmp_path / "state.sqlite3")) as store:
         workspace = TaskWorkspace(store, RuntimeScope("server", "world", "Bot"))
         parts = build_phase1_agent_runtime(body=HarnessBody(), goal_text="wait",
             model_provider=None, config=Phase1RuntimeConfig(
-                natural_region=Region("test", (0, 0, 0), (16, 128, 16)),
                 task_workspace=workspace))
         try:
             assert parts.runtime.progress_task_id() is None

@@ -1,4 +1,4 @@
-"""Long-lived Agent session supervisor for Phase 1.
+"""Long-lived Agent session supervisor.
 
 This is an app-layer object: it owns the outer autonomous/session loop around
 the SDK inner `Runner.run` turns. It may see the runtime, Body, lifecycle, and
@@ -12,6 +12,7 @@ import contextlib
 import hashlib
 import inspect
 import json
+import os
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -24,7 +25,13 @@ from minebot.app.body_loop import NONE_STARTED_AFTER_S
 from minebot.app.progress_epochs import ContinuationEpochBudget
 from minebot.app.body_events import agent_event_data, event_matches_wait_conditions
 from minebot.app.ladder_view import notices_message
+from minebot.brain.plain_facts import fact_message
 from minebot.app.principals import AdmissionCapability, PrincipalRegistry
+from minebot.app import fact_view
+from minebot.app.reflex_tools import reflex_fact_for_agent
+from minebot.app.review_trigger import ReviewHistory, places_of, review_prompt
+from minebot.app import wake_channel as wakes
+from minebot.app.wake_channel import FACT_KIND
 from minebot.app.wiring import AgentRuntimeParts
 from minebot.app.runner import ModelTurnTransportError, RecoveryOutcome
 from minebot.app.runtime_state import (
@@ -47,6 +54,7 @@ from minebot.app.work_queue import (
 from minebot.brain.lifecycle import LifecycleError, LifecycleState
 from minebot.brain.modes import AgentSignal, signalize_events
 from minebot.contract import Event, ProgressStopReason
+from minebot.contract.sleep import sleep_window
 
 
 def _missing_result_facts(result: object) -> list[str]:
@@ -105,9 +113,8 @@ class SessionCommandKind(Enum):
     REPLACE_GOAL = "replace_goal"
     MESSAGE = "message"
     QUIT = "quit"
-    # G1 authority vocabulary (in-game-dialogue.md §3): additive kinds on the
-    # one admission path. Grammar lives in app/dialogue.py; until P2 wires
-    # execution semantics these degrade to conversation after admission.
+    # Authority kinds on the one admission path; they degrade to
+    # conversation after admission.
     TRUST = "trust"
     STANCE = "stance"
     ABANDON = "abandon"
@@ -158,7 +165,7 @@ class SessionStep:
     progress_stop_reason: ProgressStopReason | None = None
 
 
-# Command spelling -> what the principal is actually trying to do (F5 §8.2).
+# Command spelling -> what the principal is actually trying to do.
 _ADMISSION_CAPABILITY: dict[SessionCommandKind, AdmissionCapability] = {
     SessionCommandKind.MESSAGE: AdmissionCapability.CONVERSE,
     SessionCommandKind.START: AdmissionCapability.START_WORK,
@@ -173,13 +180,11 @@ _ADMISSION_CAPABILITY: dict[SessionCommandKind, AdmissionCapability] = {
     # CONFIRM's entry gate is deliberately CONVERSE: a confirmation slot only
     # exists for a principal whose original command already passed admission,
     # and the stored action's capability is re-checked at confirm time
-    # (in-game-dialogue.md §4) — the static row is the door, not the check.
+    # — the static row is the door, not the check.
     SessionCommandKind.CONFIRM: AdmissionCapability.CONVERSE,
 }
 
-# G1 kinds whose execution semantics arrive at P2 activation. An admitted
-# authority command degrades to conversation (typed trace) instead of reaching
-# the scheduler, so landing the vocabulary cannot change production behavior.
+# Dialogue commands without scheduler support are recorded as conversation.
 _UNWIRED_DIALOGUE_KINDS = frozenset({
     SessionCommandKind.TRUST,
     SessionCommandKind.STANCE,
@@ -201,12 +206,28 @@ ShouldStop = Callable[[SessionStep], bool]
 _WORK_PREEMPTED = object()
 # An Agent with a goal is checked on after this long without anything to act
 # on, then at doubling intervals up to the cap while only heartbeats arrive.
+WORK_LEASE_RENEW_INTERVAL_S = 20.0
 HEARTBEAT_BASE_S = 120.0
 HEARTBEAT_MAX_S = 900.0
 # A request the model provider rejected is asked again after this, doubling.
 MODEL_REJECTED_BASE_DELAY_S = 30.0
 MODEL_REJECTED_MAX_DELAY_S = 900.0
 HEARTBEAT_SOURCE = "heartbeat"
+# A question the Agent's yield put to the player waits this long for an
+# answer, then the wait ends by itself (MINEBOT_PLAYER_WAIT_S; 0 waits until
+# someone speaks, as before).
+PLAYER_WAIT_DEFAULT_S = 600.0
+PLAYER_WAIT_SOURCE = "player_wait"
+
+
+def _player_wait_limit_s() -> float:
+    raw = os.environ.get("MINEBOT_PLAYER_WAIT_S", "").strip()
+    if not raw:
+        return PLAYER_WAIT_DEFAULT_S
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return PLAYER_WAIT_DEFAULT_S
 
 
 @dataclass
@@ -219,13 +240,15 @@ class AgentSession:
     work_queue: WorkIntentQueue | None = None
     autonomy_coordinator: AutonomyCoordinator | None = None
     parts: AgentRuntimeParts | None = None
-    # F5 admission. None (default) = no principal layer at all, exactly
+    # Work admission. None (default) = no principal layer at all, exactly
     # today's behavior; an open registry is also inert. Enforcement begins
     # only when owner names are configured.
     principals: PrincipalRegistry | None = None
     max_recovery_attempts: int = 3
     max_model_recovery_attempts: int = 3
-    model_recovery_cooldown_s: float = 60.0
+    # Seconds a question put to the player waits unanswered; 0 = no limit.
+    player_wait_limit_s: float = field(default_factory=_player_wait_limit_s)
+    model_recovery_cooldown_s: float = 15.0
     _goal_principal_id: str | None = None
     _recovery_attempts: int = 0
     # Recoveries asked again after one already ran under the same key.
@@ -236,6 +259,14 @@ class AgentSession:
     # have woken it since without anything else arriving.
     _last_work_monotonic: float = field(default_factory=time.monotonic)
     _heartbeat_streak: int = 0
+    # Whole-situation reviews are deliberately sparse: they share the
+    # maintenance queue but use the normal full-context, body-capable turn.
+    _last_review_monotonic: float = 0.0
+    _review_history: ReviewHistory = field(default_factory=ReviewHistory)
+    _review_listener_bound: bool = False
+    _review_change_start: int = 0
+    _review_memory_start: int = 0
+    _review_program_start: int = 0
     _active_turn_request: tuple[str, str] | None = None
     _suspended_turn_request: tuple[str, str] | None = None
     _work_in_flight: bool = False
@@ -257,7 +288,7 @@ class AgentSession:
         *,
         dedupe_key: str | None = None,
     ) -> WorkIntent:
-        # F5 admission (brain-cognitive-framework.md §8): evaluated before any
+        # Work admission: evaluated before any
         # intent is created, any generation is invalidated, and any execution
         # lane is cancelled — a denied CANCEL must not cancel anything. A
         # denied command degrades to conversation so the model still sees it.
@@ -315,7 +346,7 @@ class AgentSession:
         return intent
 
     def _admit(self, command: SessionCommand) -> SessionCommand:
-        """Apply the F5 admission matrix; degrade denied commands to chat."""
+        """Apply the Work admission matrix; degrade denied commands to chat."""
         if self.principals is None:
             return command
         capability = _ADMISSION_CAPABILITY[command.kind]
@@ -345,10 +376,7 @@ class AgentSession:
         )
 
     def _degrade_unwired_dialogue(self, command: SessionCommand) -> SessionCommand:
-        """G1 vocabulary lands before its semantics (in-game-dialogue.md §6):
-        the kinds and admission rows exist now so P2 is a wiring flip, but an
-        admitted authority command becomes conversation — never a scheduler
-        error — until that flip."""
+        """Keep unsupported dialogue commands out of the scheduler."""
         if command.kind not in _UNWIRED_DIALOGUE_KINDS:
             return command
         self._trace(
@@ -401,7 +429,9 @@ class AgentSession:
             if quarantine is not None:
                 return quarantine
         self._queue_recovery_if_required()
-        intent = self.work_queue.lease_next()
+        # The queue's commits run off the loop: under disk load one held the
+        # Body loop and the Decision channel with it.
+        intent = await asyncio.to_thread(self.work_queue.lease_next)
         try:
             if intent is None:
                 if self.parts is None:
@@ -413,27 +443,49 @@ class AgentSession:
             if intent.source != HEARTBEAT_SOURCE:
                 self._heartbeat_streak = 0
             try:
-                result = await self._execute_intent(
-                    intent,
-                    admission_version=admission_version,
+                result = await self._execute_with_lease_renewal(
+                    intent, admission_version=admission_version,
                 )
             finally:
                 self._work_in_flight = False
                 self._last_work_monotonic = time.monotonic()
-                self._end_transient_skill_owner(intent)
+                await asyncio.to_thread(self._end_transient_skill_owner, intent)
         except Exception as exc:
-            self.work_queue.fail(
+            await asyncio.to_thread(
+                self.work_queue.fail,
                 intent,
                 {"error_type": type(exc).__name__, "message": str(exc)},
             )
             raise
         if result.status == "preempted":
-            self.work_queue.supersede_active(intent, reason=result.message or "work_preempted")
+            await asyncio.to_thread(self.work_queue.supersede_active, intent,
+                                    reason=result.message or "work_preempted")
         elif result.status == "failed":
-            self.work_queue.fail(intent, {"reason": result.message or "runtime_failed"})
+            await asyncio.to_thread(self.work_queue.fail, intent, {"reason": result.message or "runtime_failed"})
         else:
-            self.work_queue.complete(intent)
+            await asyncio.to_thread(self.work_queue.complete, intent)
         return result
+
+    async def _execute_with_lease_renewal(
+        self, intent: WorkIntent, *, admission_version: int,
+    ) -> SessionStep:
+        """Keep the admitted intent owned while a model turn runs longer than its lease."""
+        execution = asyncio.create_task(self._execute_intent(
+            intent, admission_version=admission_version,
+        ))
+        try:
+            while True:
+                done, _ = await asyncio.wait({execution}, timeout=WORK_LEASE_RENEW_INTERVAL_S)
+                if done:
+                    return execution.result()
+                assert self.work_queue is not None
+                await asyncio.to_thread(self.work_queue.renew, intent)
+        except BaseException:
+            if not execution.done():
+                execution.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await execution
+            raise
 
     async def _execute_intent(
         self,
@@ -461,6 +513,20 @@ class AgentSession:
         if (self.parts is not None and self._turn_pending
                 and intent.kind in _TELLS_WAITING_FACTS):
             self._deliver_waiting_reflex_facts()
+            # The queue leases a Body event before a player's follow-up. A
+            # message already waiting at admission sends no new notification
+            # during the turn, so include it before the first model request.
+            # Revocations still own recovery. Separate messages keep their turns.
+            if (intent.kind is WorkIntentKind.BODY_EVENT
+                    and wakes.attention(_attention_name(intent)) != wakes.REVOKE
+                    and self.parts.lifecycle.state is not LifecycleState.RECOVERING
+                    and self.work_queue.available.is_set()):
+                next_work = _queued_preemption(self.work_queue, "agent_turn")
+                if next_work is not None and next_work[2]:
+                    incoming = await asyncio.to_thread(self.work_queue.lease_next, kind=WorkIntentKind.MESSAGE)
+                    if incoming is not None:
+                        await self._apply_command(_command_from_intent(incoming))
+                        await asyncio.to_thread(self.work_queue.complete, incoming)
         self._begin_skill_owner(intent)
         if intent.kind is WorkIntentKind.RECOVERY_RECONCILE and intent.source == "startup_reconcile":
             reconciled = await self._run_supervised(
@@ -472,7 +538,7 @@ class AgentSession:
                 return SessionStep("preempted", self.parts.lifecycle.state, "superseded_during_reconciliation")
             if reconciled is not None:
                 return reconciled
-        runtime_terminal = self._runtime_intent_terminal_step(intent)
+        runtime_terminal = await asyncio.to_thread(self._runtime_intent_terminal_step, intent)
         if runtime_terminal is not None:
             return runtime_terminal
         if command is not None and command.kind is SessionCommandKind.QUIT:
@@ -523,7 +589,8 @@ class AgentSession:
             )
             if recovered is _WORK_PREEMPTED:
                 return SessionStep("preempted", self.parts.lifecycle.state, "superseded_during_recovery")
-            return self._finish_step(
+            return await asyncio.to_thread(
+                self._finish_step,
                 recovered,
                 intent=intent,
                 checkpoint_before=checkpoint_before,
@@ -537,13 +604,17 @@ class AgentSession:
                 )
                 if waited is _WORK_PREEMPTED:
                     return SessionStep("preempted", self.parts.lifecycle.state, "superseded_during_model_wait")
+            replies_before = self.parts.runtime.model_replies
             outcome = await self._run_supervised(
                 self.parts.runtime.run_turn(
                     extra_signals=signals,
                     wake=self._agent_wake(intent),
-                    body_actions_allowed=intent.kind is not WorkIntentKind.MAINTENANCE,
+                    body_actions_allowed=(intent.kind is not WorkIntentKind.MAINTENANCE
+                                           or intent.payload.get("action") == "review"),
                     continuation_evidence_cursor=evidence_cursor,
-                    intent_kind=intent.kind.value,
+                    intent_kind=("review" if intent.kind is WorkIntentKind.MAINTENANCE
+                                 and intent.payload.get("action") == "review"
+                                 else intent.kind.value),
                     has_durable_goal=self.has_active_goal,
                     continuation_budget=continuation_budget,
                 ),
@@ -570,13 +641,16 @@ class AgentSession:
             self._stand_down()
             self._turn_pending = False
             return SessionStep("failed", self.parts.lifecycle.state, f"runtime_error:{type(exc).__name__}")
-        if self._model_recovery_attempts:
+        # Recovered only when the model answered: a turn can return without
+        # asking it, and a reset then restarted the attempt keys already used.
+        if self._model_recovery_attempts and self.parts.runtime.model_replies > replies_before:
             self._trace(
                 "model_transport_recovered",
                 attempts=self._model_recovery_attempts,
             )
             self._model_recovery_attempts = 0
-        return self._finish_step(
+        return await asyncio.to_thread(
+            self._finish_step,
             SessionStep(outcome.status, outcome.lifecycle, outcome.message,
                         progress_stop_reason=outcome.progress_stop_reason),
             intent=intent,
@@ -594,20 +668,30 @@ class AgentSession:
             detail["name"] = name
             if name in {"death", "respawned", "world_disconnected", "world_ready"}:
                 reason = name
+        elif intent.kind is WorkIntentKind.MAINTENANCE and intent.payload.get("action") == "review":
+            reason = "review"
+            detail["trigger"] = intent.payload.get("trigger")
         elif intent.kind is WorkIntentKind.REFLEX_FACT:
             fact = intent.payload.get("fact") or {}
             detail.update({key: fact[key] for key in ("kind", "status", "reason", "activity_id", "call_id") if key in fact})
-            if fact.get("kind") in {"heartbeat", "habit", "life", "ladder_low", "deep_thought"}:
+            if fact.get("kind") in {"heartbeat", "habit", "life", "ladder_low", "player_wait_ended",
+                                    "last_call_started", "same_failure_repeated", FACT_KIND}:
                 reason = fact["kind"]
+                if isinstance(fact.get("kinds"), list):
+                    # The deviations that woke it: the turn's effort is routed by them.
+                    detail["kinds"] = [str(kind) for kind in fact["kinds"]]
                 if fact["kind"] == "ladder_low" and fact.get("reason"):
-                    # Items were offered and none started (s7-later-20261029.md §8 D3).
+                    # Items were offered and none started.
                     reason = f"ladder_low:{fact['reason']}"
             elif fact.get("status") == "handoff_requested" and fact.get("reason") == "decision_step_done":
                 # The Agent's own direct call ended and Decision judged it done:
-                # its result, not a hand-back (S6 live check 2026-10-28).
+                # its result, not a hand-back.
                 reason = "call_result"
+            elif fact.get("status") == "stalled":
+                # An item's work stalled.
+                reason = "work_stalled"
             elif fact.get("status") == "handoff_requested" or fact.get("wake") is True:
-                # Decision handed a call, a plan or a ladder item back (§7.4).
+                # Decision handed a call, a plan or a ladder item back.
                 reason = "decision_handback"
             else:
                 reason = "reflex_result"
@@ -644,8 +728,7 @@ class AgentSession:
         delay_s = self.model_recovery_cooldown_s if attempt > self.max_model_recovery_attempts else 0.0
         if getattr(exc, "rejected", False):
             # A rejected request used to stand the session down, and nothing
-            # woke the Agent again (eval-20261020-m1 run-1, a 400 from the
-            # provider). Ask again later, slower each time, and say so.
+            # woke the Agent again (a 400 from the provider). Ask again later, slower each time, and say so.
             delay_s = min(MODEL_REJECTED_MAX_DELAY_S, MODEL_REJECTED_BASE_DELAY_S * 2 ** min(attempt - 1, 8))
             print(f"model request rejected ({attempt} in a row): {exc.detail or exc.error_type}; "
                   f"asking the model again in {delay_s:.0f} s", flush=True)
@@ -700,6 +783,7 @@ class AgentSession:
         facts = await self.parts.runtime.cancel_active_execution_with_facts(
             command.reason,
             invalidate_generation=False,
+            revoke="user",
         )
         settled = bool(facts.get("settled"))
         if settled:
@@ -729,7 +813,7 @@ class AgentSession:
                 return self._yield_recovery_failure("progress_restore_stopped", {},
                     progress_stop_reason=abort.stop_reason)
             state = await self.parts.runtime.run_sync(self.parts.runtime.body.get_state)
-            self.work_queue.reconcile_recovery(intent, state=state)
+            await asyncio.to_thread(self.work_queue.reconcile_recovery, intent, state=state)
         except Exception as exc:
             self._turn_pending = False
             self._stand_down()
@@ -756,7 +840,11 @@ class AgentSession:
                     progress_stop_reason=restore_abort.stop_reason,
                 )
             assert self.work_queue is not None
-            reserved = self.work_queue.reserve_recovery_attempt(intent, max_attempts=self.max_recovery_attempts)
+            reserved = await asyncio.to_thread(
+                self.work_queue.reserve_recovery_attempt,
+                intent,
+                max_attempts=self.max_recovery_attempts,
+            )
             if reserved is None:
                 return self._yield_recovery_failure("recovery_attempt_budget_exhausted", {},
                     progress_stop_reason=ProgressStopReason.UNKNOWN)
@@ -792,6 +880,13 @@ class AgentSession:
                 attempt=self._recovery_attempts,
             )
             return self._yield_recovery_failure("recovery_driver_invalid_result", {"result_type": type(outcome).__name__})
+        settle = getattr(self.parts.runtime, "settle_unknown_control", None)
+        if outcome.success and callable(settle) and not await settle(reason="session_recovery"):
+            # A recovered Body is one control is settled on: a stop or unknown state left from the old life is
+            # settled here by native confirmation, else recovery has not happened and is tried again.
+            control = self.parts.runtime.body_control.snapshot().to_payload()
+            outcome = RecoveryOutcome(False, "body_control_unsettled", facts={**outcome.facts, "body_control": control},
+                                      can_retry=True)
 
         self._trace(
             "session_recovery_result",
@@ -836,7 +931,7 @@ class AgentSession:
             )
         if recovered.lifecycle in {LifecycleState.RESUMING, LifecycleState.ACTIVE} and recovered.progress_stop_reason is None:
             try:
-                self.work_queue.confirm_recovery(reserved)
+                await asyncio.to_thread(self.work_queue.confirm_recovery, reserved)
             except Exception as exc:
                 return self._yield_recovery_failure("recovery_confirmation_persistence_failed",
                     {"error_type": type(exc).__name__}, progress_stop_reason=ProgressStopReason.UNKNOWN)
@@ -1011,12 +1106,13 @@ class AgentSession:
                 self.parts = self.parts_factory(command.text)
                 self._bind_runtime_callbacks()
             else:
-                self.parts.context.set_goal(command.text)
+                self.parts.context.set_goal(command.text, fresh=True)
                 self.parts.runtime.weld_context.goal_text = command.text
                 self.parts.authority.invalidate_generation("goal_started")
                 self._resume_if_waiting()
             if self.task_workspace is not None:
-                task = self.task_workspace.start(
+                task = await asyncio.to_thread(
+                    self.task_workspace.start,
                     command.text,
                     source=command.reason or "user_start",
                     requested_by=command.sender,
@@ -1069,19 +1165,18 @@ class AgentSession:
                 self._resume_if_waiting()
             self._turn_pending = True
             # The player has spoken: a question the Agent's yield put to them
-            # waits no longer, and the goal is the Agent's again
-            # (s7-later-20261029.md §8 D1).
+            # waits no longer, and the goal is the Agent's again.
             waiting = None if self.task_workspace is None else self.task_workspace.waiting_for_player()
             if waiting is not None:
-                self.task_workspace.resume()
+                await asyncio.to_thread(self.task_workspace.resume)
                 self._trace("player_spoke_after_yield", asked_since=waiting["since"], sender=command.sender)
             # A yielded task still counts as an active goal, so the call above
             # is skipped; without this the message waits behind the yield
-            # forever (villa run 2026-10-15: "你压根一直在原地没动啊" got no turn).
+            # forever: a player's message got no turn.
             self._resume_if_waiting()
             self._active_turn_request = (command.text, command.sender)
             self._suspended_turn_request = None
-            self.parts.context.observe_user_message(command.text, sender=command.sender or None)
+            self.parts.context.observe_user_message(command.text, sender=command.sender or None, followup=True)
             if not had_parts and command.reason == "chat_session_started":
                 self._trace(
                     "chat_message",
@@ -1090,6 +1185,14 @@ class AgentSession:
                     content=command.text,
                     reason=command.reason,
                 )
+            # Conversation does not cancel a physical action. Only someone
+            # who can control this work may change the terms of its next step.
+            manager = getattr(self.parts.runtime, "reflex_manager", None)
+            note = getattr(manager, "note_work_message", None)
+            if callable(note) and not command.reason.startswith("admission_denied:"):
+                if self.principals is None or self.principals.evaluate(
+                        AdmissionCapability.CONTROL_WORK, command.sender, work_owner_id=self._goal_principal_id).allowed:
+                    note(command.text)
             self._trace("user_message", command="message", content=command.text, sender=command.sender)
             return []
 
@@ -1102,12 +1205,13 @@ class AgentSession:
                 self.parts = self.parts_factory(command.text)
                 self._bind_runtime_callbacks()
             else:
-                self.parts.context.set_goal(command.text)
+                self.parts.context.set_goal(command.text, fresh=True)
                 self.parts.runtime.weld_context.goal_text = command.text
                 self.parts.authority.invalidate_generation("goal_replaced")
                 self._resume_if_waiting()
             if self.task_workspace is not None:
-                task = self.task_workspace.replace(
+                task = await asyncio.to_thread(
+                    self.task_workspace.replace,
                     command.text,
                     source=command.reason or "user_replace",
                     requested_by=command.sender,
@@ -1116,7 +1220,7 @@ class AgentSession:
                 self.parts.runtime.weld_context.goal_text = task.goal_text
                 skills = self._skill_runtime()
                 if skills is not None and replaced_task is not None:
-                    skills.end_task(replaced_task.task_id)
+                    await asyncio.to_thread(skills.end_task, replaced_task.task_id)
             self.parts.context.observe_user_message(command.text, sender=command.sender or None)
             self._goal_active = True
             self._turn_pending = True
@@ -1139,7 +1243,7 @@ class AgentSession:
         if self.parts is None:
             if command.kind is SessionCommandKind.PAUSE:
                 if self.task_workspace is not None:
-                    self.task_workspace.pause()
+                    await asyncio.to_thread(self.task_workspace.pause)
                 self._turn_pending = False
                 return []
             if command.kind is SessionCommandKind.CANCEL:
@@ -1147,10 +1251,10 @@ class AgentSession:
                     None if self.task_workspace is None else self.task_workspace.current_task
                 )
                 if self.task_workspace is not None:
-                    self.task_workspace.cancel()
+                    await asyncio.to_thread(self.task_workspace.cancel)
                 skills = self._skill_runtime()
                 if skills is not None and cancelled_task is not None:
-                    skills.end_task(cancelled_task.task_id)
+                    await asyncio.to_thread(skills.end_task, cancelled_task.task_id)
                 self._goal_active = False
                 self._turn_pending = False
                 return []
@@ -1170,16 +1274,16 @@ class AgentSession:
             self._trace("user_message", command="pause", reason=command.reason, sender=command.sender)
             self._turn_pending = True
             if self.task_workspace is not None:
-                self.task_workspace.pause()
+                await asyncio.to_thread(self.task_workspace.pause)
                 self._sync_task_context()
             return [AgentSignal.user_interrupt(command.reason)]
 
         if command.kind is SessionCommandKind.CONTINUE:
             if command.text:
-                self.parts.context.observe_user_message(command.text, sender=command.sender or None)
+                self.parts.context.observe_user_message(command.text, sender=command.sender or None, followup=True)
             self._trace("user_message", command="continue", content=command.text, sender=command.sender)
             if self.task_workspace is not None and self.task_workspace.current_task is not None:
-                self.task_workspace.resume()
+                await asyncio.to_thread(self.task_workspace.resume)
                 self._sync_task_context()
             runtime = self.parts.runtime
             outcome = getattr(runtime, "native_task_outcome", None)
@@ -1229,11 +1333,11 @@ class AgentSession:
             self._active_turn_request = None
             self._suspended_turn_request = None
             if self.task_workspace is not None:
-                self.task_workspace.cancel()
+                await asyncio.to_thread(self.task_workspace.cancel)
                 self._sync_task_context()
             skills = self._skill_runtime()
             if skills is not None and cancelled_task is not None:
-                skills.end_task(cancelled_task.task_id)
+                await asyncio.to_thread(skills.end_task, cancelled_task.task_id)
             self._stand_down()
             return []
 
@@ -1248,7 +1352,26 @@ class AgentSession:
                 self._turn_pending = False
                 self._trace("reflex_fact_dropped", reason="invalid_payload")
                 return []
-            self._deliver_reflex_fact(fact)
+            context_seen = getattr(self.parts.runtime, "consume_finished_context_seen", None)
+            if callable(context_seen) and fact.get("kind") == "body_program" \
+                    and context_seen(str(fact.get("activity_id") or "")):
+                # The running turn already read this terminal result in its
+                # trailing live context, which the next request replaces. The
+                # full REFLEX_RESULT still goes into the conversation, so it
+                # stays readable later, but it starts no turn of its own.
+                self._deliver_reflex_fact(fact, intent.intent_id)
+                self._turn_pending = bool(self.work_queue.queued_intents())
+                self._trace("reflex_fact_suppressed_after_context", activity_id=fact.get("activity_id"))
+                return []
+            if fact.get("kind") == FACT_KIND:
+                unread = getattr(self.parts.runtime, "wake_unread", None)
+                if callable(unread) and not unread():
+                    # An earlier turn read these events already: the log has nothing new for this wake.
+                    self._turn_pending = False
+                    self._trace("reflex_fact_dropped", reason="deviations_already_read")
+                    return []
+            self._deliver_wake_input()
+            self._deliver_reflex_fact(fact, intent.intent_id)
             drained = self._deliver_waiting_reflex_facts()
             self._turn_pending = True
             self._resume_if_waiting()
@@ -1264,7 +1387,7 @@ class AgentSession:
             # Losing or regaining the world is a lifecycle edge like death:
             # a paused task still hears it. A pause is the player's word; a
             # yield hands one decision to the player, not the Agent's day, so
-            # the Body's events still reach it (s7-later-20261029.md §8 D1).
+            # the Body's events still reach it.
             native_lifecycle = (intent.payload.get("event") or {}).get("name") in {
                 "death", "respawned", "world_disconnected", "world_ready"}
             if task is not None and task.status is TaskStatus.PAUSED and not native_lifecycle:
@@ -1333,21 +1456,19 @@ class AgentSession:
                     return []
             self._ensure_parts_for_runtime_intent()
             assert self.parts is not None
+            if (task is not None and task.status is TaskStatus.WAITING_EVENT and not wait_checkpoint_id
+                    and wakes.attention(event.name) != wakes.REVOKE and self._wait_naming(event) is None):
+                # A wait ends only on the edge it names; the Agent reads this one when it does.
+                self._turn_pending = False
+                self._post_body_fact(event)
+                self._trace("body_event_intent_dropped", reason="wait_not_named", name=event.name,
+                            current_task_id=task.task_id)
+                return []
             if task is not None and task.status is TaskStatus.WAITING_EVENT:
-                task = self.task_workspace.resume()
+                task = await asyncio.to_thread(self.task_workspace.resume)
                 self._sync_task_context()
-            payload = json.dumps(
-                {
-                    "seq": event.seq,
-                    "tick": event.tick,
-                    "bot": event.bot,
-                    "name": event.name,
-                    "data": agent_event_data(event),
-                },
-                ensure_ascii=False,
-                sort_keys=True,
-            )
-            self.parts.context.observe_system_message(f"BODY_EVENT: {payload}")
+            self.parts.context.observe_system_message(
+                fact_message("BODY_EVENT", {"name": event.name, "data": agent_event_data(event)}))
             self._turn_pending = True
             self._resume_if_waiting()
             self._trace(
@@ -1457,8 +1578,7 @@ class AgentSession:
                 self.parts.context.observe_system_message(
                     "COMPLETION_NOT_CONFIRMED: An authoritative terminal verifier "
                     "did not confirm your completion request. The user goal remains "
-                    "active. Treat these facts as ground truth, reassess the task, and "
-                    "either take a justified next action or checkpoint wait/yield. FACTS: "
+                    "active. Review the observed result and decide how to proceed. FACTS: "
                     + frame
                 )
             elif (
@@ -1466,16 +1586,12 @@ class AgentSession:
                 and intent.payload.get("continuation_mode") == "reconsider"
             ):
                 self.parts.context.observe_system_message(
-                    "TASK_RECONSIDER: A newly observed gameplay failure invalidates an approach, "
-                    "not the user goal. Review the failure and prior plan, choose a different "
-                    "approach or explicitly yield/wait if none is justified. Repeating the "
-                    "same failure with different coordinates, counts, or wording is not new "
-                    "evidence. This run uses the existing remaining continuation budget; "
-                    "it does not reset safety, progress, or execution limits. FACTS: " + frame
+                    "TASK_RECONSIDER: The approach failed. The goal and remaining budget "
+                    "still apply. Reassess using the result. FACTS: " + frame
                 )
             else:
                 self.parts.context.observe_system_message(
-                    f"{intent.kind.value.upper()}: {frame}"
+                    fact_message(intent.kind.value.upper(), intent.payload)
                 )
             decision = str(intent.payload.get("decision") or "resume")
             if (
@@ -1484,7 +1600,7 @@ class AgentSession:
                 and task is not None
                 and task.status is TaskStatus.WAITING_EVENT
             ):
-                task = self.task_workspace.resume()
+                task = await asyncio.to_thread(self.task_workspace.resume)
                 self._sync_task_context()
             self._turn_pending = not (
                 intent.kind is WorkIntentKind.RECOVERY_RECONCILE
@@ -1502,6 +1618,19 @@ class AgentSession:
 
         if intent.kind is WorkIntentKind.MAINTENANCE:
             action = str(intent.payload.get("action") or "")
+            if action == "review":
+                self._ensure_parts_for_runtime_intent()
+                assert self.parts is not None
+                prompt = self._start_review(intent.payload.get("trigger"), intent.payload.get("detail"), intent.intent_id)
+                if prompt is None:
+                    return []
+                self.parts.context.observe_system_message(prompt)
+                self._review_change_start = len(self._review_history.tool_changes)
+                self._review_memory_start = self._review_history.memory_writes
+                self._review_program_start = self._review_history.program_starts
+                self._turn_pending = True
+                self._resume_if_waiting()
+                return []
             if action != "reflection":
                 self._trace("maintenance_intent_deferred", payload=intent.payload)
                 return []
@@ -1563,7 +1692,8 @@ class AgentSession:
         self._bind_runtime_callbacks()
         if task is not None:
             self._goal_active = True
-            self.parts.context.set_goal(task.goal_text)
+            # A restart reads the goal back from the task: it was given when the task began.
+            self.parts.context.set_goal(task.goal_text, given_at=_epoch(task.created_at))
             self.parts.runtime.weld_context.goal_text = task.goal_text
         self._sync_task_context()
 
@@ -1571,59 +1701,138 @@ class AgentSession:
         """Connect runtime-originated facts to this SDK session's queue."""
         if self.parts is None:
             return
+        trace = getattr(self.parts.runtime, "trace", None)
+        add_listener = getattr(trace, "add_listener", None)
+        if callable(add_listener) and not self._review_listener_bound:
+            add_listener(self._review_history.observe)
+            self._review_listener_bound = True
         setter = getattr(self.parts.runtime, "set_sdk_reflex_fact_listener", None)
         if callable(setter):
             setter(self._on_reflex_fact)
+        if hasattr(self.parts.runtime, "mid_turn_review"):
+            self.parts.runtime.mid_turn_review = self._mid_turn_review
+        setter = getattr(self.parts.runtime, "set_sdk_fact_taker", None)
+        if callable(setter):
+            setter(self._take_arrived_facts)
         setter = getattr(self.parts.runtime, "set_sdk_body_event_listener", None)
         if callable(setter):
             setter(self._on_body_lifecycle_event)
 
     def _on_body_lifecycle_event(self, event: Event) -> None:
-        """Native edges enter the existing material Body event path, even idle."""
+        """A native edge that revokes or needs a decision enters the material Body event path, even idle; one
+        that only informs goes to the wake log, where the next input reads it (wake_channel.attention)."""
         assert self.work_queue is not None
         if event.name == "death":
             self._body_lifecycle_pending = True
+        waiting = self._wait_naming(event)
+        if wakes.attention(event.name, subscribed=waiting is not None, reason=event.data.get("reason")) == wakes.FACT:
+            self._post_body_fact(event)
+            return
         self.work_queue.enqueue(
             WorkIntentKind.BODY_EVENT, source="body_event",
             payload={"event": {"seq": event.seq, "tick": event.tick, "bot": event.bot,
-                               "name": event.name, "data": dict(event.data)}},
+                               "name": event.name, "data": dict(event.data)},
+                     "wait_checkpoint_id": None if waiting is None else waiting.checkpoint_id},
             dedupe_key=f"lifecycle:{event.data.get('native_epoch', self._scheduler_id)}:{event.seq}",
             task_id=None,
         )
         self._trace("body_lifecycle_queued", name=event.name, body_seq=event.seq)
 
+    def _wait_naming(self, event: Event):
+        """The task's wait_event checkpoint when its wait_for names this event, else None."""
+        task = self.task_workspace.current_task if self.task_workspace is not None else None
+        if task is None or task.status is not TaskStatus.WAITING_EVENT:
+            return None
+        checkpoint = self.task_workspace.store.get_latest_checkpoint(task.task_id)
+        if (checkpoint is None or checkpoint.disposition is not CheckpointDisposition.WAIT_EVENT
+                or not event_matches_wait_conditions(event, checkpoint.wait_for)):
+            return None
+        return checkpoint
+
+    def _post_body_fact(self, event: Event) -> None:
+        """A Body edge the Agent is told without being woken: it rides on the next input, in a turn or after."""
+        data = agent_event_data(event)
+        message = data.get("message")
+        if event.name in wakes.NOTIFICATIONS:
+            fact, kind = (message if isinstance(message, str) else data), event.name
+        else:
+            fact, kind = {"name": event.name, "data": data}, wakes.BODY_EVENT_HELD
+        self.parts.runtime.post_wake(wakes.event(None, kind, fact))
+
     def _deliver_waiting_reflex_facts(self) -> int:
         """Tell the turn that is starting every fact still waiting in the queue.
 
-        One fact per turn put the Agent behind its own queue: the median fact
-        was read 17 minutes after it happened, and each turn re-sent the whole
-        history (villa run 2026-10-16). Any turn that takes a model request
+        One fact per turn put the Agent behind its own queue: facts were read many
+        minutes after they happened, and each turn re-sent the whole history.
+        Any turn that takes a model request
         reads them all, whatever woke it.
         """
         delivered = 0
+        if self._deliver_wake_input():
+            delivered += 1
         notices = getattr(self.parts.runtime, "ladder_notices", None)
-        taken = notices.take() if notices is not None else []
+        shown = []
+        taken = notices.take(shown=shown) if notices is not None else []
         if taken:
             self.parts.context.observe_system_message(notices_message(taken))
+            self._trace_delivery(shown, 'turn_start')
             delivered += len(taken)
         while (waiting := self.work_queue.lease_next(kind=WorkIntentKind.REFLEX_FACT)) is not None:
             fact = waiting.payload.get("fact")
             if isinstance(fact, dict):
-                self._deliver_reflex_fact(fact)
+                self._deliver_reflex_fact(fact, waiting.intent_id)
                 delivered += 1
             self.work_queue.complete(waiting)
         return delivered
 
-    def _deliver_reflex_fact(self, fact: dict[str, object]) -> None:
-        label = "HEARTBEAT" if fact.get("kind") == "heartbeat" else "REFLEX_RESULT"
-        fact = dict(fact)
+    def _deliver_wake_input(self) -> bool:
+        """The events since the Agent's cursor open the input of every turn that starts; the ledger itself is in
+        LADDER, which every model call reads."""
+        take = getattr(self.parts.runtime, "take_wake_input", None) if self.parts is not None else None
+        text = take() if callable(take) else None
+        if text:
+            self.parts.context.observe_system_message(text)
+        return bool(text)
+
+    def _trace_delivery(self, ids: list[str], where: str) -> None:
+        deliver = getattr(self.parts.runtime, 'trace_delivery', None) if self.parts is not None else None
+        if callable(deliver):
+            deliver(ids, where)
+
+    def _deliver_reflex_fact(self, fact: dict[str, object], intent_id: str | None = None) -> None:
+        said = self._reflex_fact_said(fact)
+        if said:
+            self.parts.context.observe_system_message(said)
+            if intent_id:
+                self._trace_delivery([intent_id], 'turn_start')
+
+    def _reflex_fact_said(self, fact: dict[str, object]) -> str:
+        """The message a fact is to the Agent, now delivered; empty for a wake whose events the log says."""
+        if fact.get("kind") == FACT_KIND:
+            # A wake for the log's events: they are read from the log (_deliver_wake_input), not from it.
+            self._reflex_fact_delivered(fact)
+            return ""
+        label = {"heartbeat": "HEARTBEAT", "player_wait_ended": "PLAYER_WAIT", FACT_KIND: "NEED_DEVIATION"}.get(
+            str(fact.get("kind")), "REFLEX_RESULT")
+        fact = reflex_fact_for_agent(dict(fact))
         missing = _missing_result_facts(fact.get("result"))
         if missing:
             fact["missing_facts"] = missing
-        self.parts.context.observe_system_message(
-            f"{label}: " + json.dumps(fact, ensure_ascii=False, sort_keys=True)
-        )
         self._reflex_fact_delivered(fact)
+        return fact_message(label, fact)
+
+    def _take_arrived_facts(self) -> list[str]:
+        """For a wait the Agent holds inside its turn: every fact queued to wake it, taken from the queue and
+        said as the next turn would read it. Taken, a fact is in the wait's answer and in no later turn."""
+        said = []
+        while (waiting := self.work_queue.lease_next(kind=WorkIntentKind.REFLEX_FACT)) is not None:
+            fact = waiting.payload.get("fact")
+            if isinstance(fact, dict):
+                said.append(self._reflex_fact_said(fact))
+                if said[-1]:
+                    self._trace_delivery([waiting.intent_id], 'wait')
+            self.work_queue.complete(waiting)
+        return said
 
     def _reflex_fact_delivered(self, fact: dict[str, object]) -> None:
         delivered = getattr(self.parts.runtime, "reflex_fact_delivered", None) if self.parts is not None else None
@@ -1632,6 +1841,99 @@ class AgentSession:
 
     def heartbeat_interval_s(self) -> float:
         return min(HEARTBEAT_MAX_S, HEARTBEAT_BASE_S * (2 ** self._heartbeat_streak))
+
+    def _review_view(self) -> Mapping:
+        view = getattr(getattr(self.parts.runtime, "fact_records", None), "latest_view", None)
+        return view if isinstance(view, Mapping) else {}
+
+    def _review_due(self, *, mid_turn: bool) -> str | None:
+        if self.parts is None or self.work_queue is None or not self.has_active_goal:
+            return None
+        window = sleep_window(self._review_view())
+        waiting = not mid_turn and self.parts.lifecycle.state in {LifecycleState.IDLE, LifecycleState.YIELDED}
+        trigger = self._review_history.due(time.time(), sleep_window_open=bool(window.get("open") or window.get("sleeping")),
+                                           agent_waiting=waiting)
+        if trigger is None or self.work_queue.queued_intents(WorkIntentKind.MESSAGE):
+            return None
+        if any(item.payload.get("action") == "review" for item in self.work_queue.queued_intents(WorkIntentKind.MAINTENANCE)):
+            return None
+        return trigger
+
+    def _start_review(self, trigger, detail, intent_id=None) -> str | None:
+        view = self._review_view()
+        instinct = view.get("instinct")
+        reason = None
+        if self._review_history.protection or self._review_history.encounters:
+            reason = "protection_or_encounter"
+        elif isinstance(instinct, Mapping) and instinct.get("active"):
+            reason = "instinct"
+        elif self.work_queue.queued_intents(WorkIntentKind.MESSAGE):
+            reason = "pending_user_message"
+        if reason:
+            self._trace("review_skipped", trigger=trigger, reason=reason, intent_id=intent_id)
+            return None
+        projects = []
+        store = getattr(self.parts.runtime, "life_store", None)
+        if store is not None:
+            try:
+                projects = list(store.profile().get("projects") or [])
+            except Exception:
+                projects = []
+        entries = getattr(getattr(self.parts.runtime, "fact_records", None), "entries", None)
+        now = time.time()
+        ledger = self._review_history.ledger(now, view=view, projects=projects, places=places_of(view, entries))
+        prompt = review_prompt(detail, ledger)
+        self._review_history.mark_review_started(now)
+        self._trace("review_started", trigger=trigger, intent_id=intent_id, mid_turn=intent_id is None)
+        return prompt
+
+    def _mid_turn_review(self) -> str | None:
+        # A single turn can run tools for hours without returning to the session loop.
+        trigger = self._review_due(mid_turn=True)
+        return self._start_review(trigger, self._review_history.due_detail) if trigger else None
+
+    def queue_review_if_due(self) -> bool:
+        """Queue a sparse review independently of heartbeat and need-ledger state."""
+        trigger = self._review_due(mid_turn=False)
+        if trigger is None:
+            return False
+        view = self._review_view()
+        task = self.task_workspace.current_task if self.task_workspace is not None else None
+        review = self.work_queue.enqueue(
+            WorkIntentKind.MAINTENANCE,
+            source="review_trigger",
+            payload={"action": "review", "trigger": trigger, "detail": dict(self._review_history.due_detail)},
+            dedupe_key=f"review:{trigger}:{int(time.time() // 60)}",
+            task_id=None if task is None else task.task_id,
+            generation=self.parts.authority.current_generation(),
+        )
+        self._trace("review_queued", intent_id=review.intent_id, trigger=trigger,
+                    facts_summary={"health": view.get("health"), "food": view.get("food")})
+        return True
+
+    def _recover_unanswered(self) -> bool:
+        """One fresh observation after a silent reply. Do not replay the preceding call."""
+        runtime = self.parts.runtime
+        if (runtime.unanswered_streak != 1 or self._work_in_flight or self._turn_pending
+                or self.parts.lifecycle.state not in {LifecycleState.ACTIVE, LifecycleState.IDLE}
+                or time.monotonic() - self._last_work_monotonic < 3
+                or getattr(runtime, "_review_asked", False)
+                or runtime.work_now() not in {fact_view.WAITING, fact_view.UNKNOWN}):
+            return False
+        task = self.task_workspace.current_task if self.task_workspace is not None else None
+        if task is not None and task.status is not TaskStatus.RUNNING:
+            return False
+        if self.work_queue.pending_count() or getattr(runtime, "_retried_reply", None) == runtime.model_replies:
+            return False
+        self.work_queue.enqueue(
+            WorkIntentKind.REFLEX_FACT, source=HEARTBEAT_SOURCE,
+            payload={"fact": {"kind": "unanswered", "activity_id": f"unanswered-{runtime.model_replies}",
+                              "note": "No answer arrived. Inspect current effects and give one short next step."}},
+            task_id=task.task_id if task else None, generation=self.parts.authority.current_generation())
+        runtime._retried_reply = runtime.model_replies
+        self._turn_pending = True
+        self._trace("unanswered_retry_queued", reply=runtime.model_replies)
+        return True
 
     def queue_heartbeat_if_due(self) -> bool:
         """Wake an Agent that has a goal and has heard nothing for a while.
@@ -1642,18 +1944,35 @@ class AgentSession:
         """
         if self.parts is None or self.work_queue is None or not self.has_active_goal:
             return False
+        if self.expire_player_wait_if_due():
+            return True
+        runtime = self.parts.runtime
+        if getattr(runtime, "unanswered_streak", 0):
+            return self._recover_unanswered()
+        if getattr(runtime, "_idle_review_pending", False):
+            return False
+        view = getattr(getattr(runtime, "fact_records", None), "latest_view", None)
+        if fact_view.need_rows(view) is not None:
+            # A job can end after its Agent turn. Use the same idle check as at turn end.
+            arm = getattr(runtime, "_arm_idle_review", None)
+            if (callable(arm) and self.parts.lifecycle.state is LifecycleState.IDLE
+                    and not self._turn_pending and not self._work_in_flight and not self._body_busy()):
+                task = self.task_workspace.current_task if self.task_workspace is not None else None
+                if task is None or task.status is TaskStatus.RUNNING:
+                    arm()
+            return False
         state = self.parts.lifecycle.state
         # An Agent that stood down to let the Body work its plan is checked on
         # too once the Body runs nothing: plan ends are notices now and wake
-        # nobody (plan-ladder-20261028.md §7.5, heartbeat as the backstop).
+        # nobody.
         # So is one that yielded, by itself or by the program: a yield hands
-        # one decision to the player, not the Agent's day (S7 slept 6.5 hours
-        # after one; s7-later-20261029.md §8 D2).
+        # one decision to the player, not the Agent's day (an Agent could sleep for
+        # hours after one).
         # Resting, it waits while anything works the Body, a ladder item
         # included: the reflex layer has it, and its end is a notice. On a
         # free Body the reflex layer speaks first (low water at once,
         # none_started after this long), so the heartbeat waits that long too
-        # and never rings in the moment between two items (§8 D3, §8.12).
+        # and never rings in the moment between two items.
         resting = state in {LifecycleState.IDLE, LifecycleState.YIELDED}
         if not (state is LifecycleState.ACTIVE or (resting and self._body_free_s() >= NONE_STARTED_AFTER_S)):
             return False
@@ -1688,7 +2007,7 @@ class AgentSession:
         waiting = None if self.task_workspace is None else self.task_workspace.waiting_for_player()
         if waiting is not None:
             fact["waiting_for_player"] = {**waiting, "waited_s": _seconds_since(waiting["since"])}
-        self.work_queue.enqueue(
+        queued = self.work_queue.enqueue(
             WorkIntentKind.REFLEX_FACT,
             source=HEARTBEAT_SOURCE,
             payload={"fact": fact},
@@ -1696,8 +2015,54 @@ class AgentSession:
             generation=self.parts.authority.current_generation(),
         )
         self._turn_pending = True
-        self._trace("heartbeat_queued", idle_s=fact["idle_s"], next_check_s=fact["next_check_s"],
-                    streak=self._heartbeat_streak)
+        self._trace("heartbeat_queued", notification_id=getattr(queued, 'intent_id', None),
+                    idle_s=fact["idle_s"], next_check_s=fact["next_check_s"], streak=self._heartbeat_streak)
+        return True
+
+    def expire_player_wait_if_due(self) -> bool:
+        """End the wait on a question to the player that nobody answered.
+
+        A yield puts one question to the player and the task waits on it
+        (waiting_for_player). Unattended, nobody ever answers, and the question
+        waits for days. After player_wait_limit_s the task goes on as it does when
+        the player speaks, and the Agent is told plainly when it asked what,
+        how long it waited and that nobody answered. What it does next is its
+        own call.
+        """
+        if self.parts is None or self.work_queue is None or self.task_workspace is None:
+            return False
+        if self.player_wait_limit_s <= 0:
+            return False
+        waiting = self.task_workspace.waiting_for_player()
+        if waiting is None:
+            return False
+        waited_s = _seconds_since(waiting["since"])
+        if waited_s is None or waited_s < self.player_wait_limit_s:
+            return False
+        task = self.task_workspace.resume()
+        fact = {
+            "kind": "player_wait_ended",
+            "activity_id": f"player-wait-{uuid4().hex[:8]}",
+            "status": "no_answer",
+            "asked_at": waiting["since"],
+            "question": waiting["question"],
+            "waited_s": waited_s,
+            "note": (
+                "You asked the player this question at asked_at. waited_s seconds have passed and nobody "
+                "answered. The task no longer waits for an answer."
+            ),
+        }
+        queued = self.work_queue.enqueue(
+            WorkIntentKind.REFLEX_FACT,
+            source=PLAYER_WAIT_SOURCE,
+            payload={"fact": fact},
+            task_id=None if task is None else task.task_id,
+            generation=self.parts.authority.current_generation(),
+        )
+        self._turn_pending = True
+        self._trace("player_wait_expired", notification_id=getattr(queued, 'intent_id', None),
+                    asked_since=waiting["since"], waited_s=waited_s,
+                    limit_s=self.player_wait_limit_s)
         return True
 
     def _on_reflex_fact(self, fact: dict[str, object]) -> None:
@@ -1707,21 +2072,20 @@ class AgentSession:
         status = str(fact.get("status") or "unknown")
         notices = getattr(self.parts.runtime, "ladder_notices", None) if self.parts is not None else None
         if fact.get("wake") is False and notices is not None:
-            # A plan end that only tells the Agent: it reads it on its next
-            # turn and in the LADDER section; the Body goes on meanwhile
-            # (plan-ladder-20261028.md §7.4).
+            # A quiet receipt goes in the next request, including one within this turn.
             fact = dict(fact)
             missing = _missing_result_facts(fact.get("result"))
             if missing:
                 fact["missing_facts"] = missing
-            notices.add(fact)
+            notification_id = notices.add(fact)
             self._reflex_fact_delivered(fact)
-            self._trace("notice_queued", activity_id=activity_id, status=status, item=fact.get("item"))
+            self._trace("notice_queued", notification_id=notification_id, caused_by=fact.get('program_id'),
+                        activity_id=activity_id, status=status, item=fact.get("item"))
             return
         task = self.task_workspace.current_task if self.task_workspace is not None else None
         # No goal is the Agent's own life, not a reason to stay asleep: idle
         # hand-offs, project results and direct-call results all wake it.
-        self.work_queue.enqueue(
+        queued = self.work_queue.enqueue(
             WorkIntentKind.REFLEX_FACT,
             source="reflex_activity",
             payload={"fact": dict(fact)},
@@ -1730,7 +2094,10 @@ class AgentSession:
             generation=(None if self.parts is None else self.parts.authority.current_generation()),
         )
         self._turn_pending = True
-        self._trace("reflex_fact_queued", activity_id=activity_id, status=status)
+        record = getattr(getattr(self.parts.runtime, "work_records", None), "current", None)
+        self._trace("reflex_fact_queued", record_id=getattr(record, "id", None), activity_id=activity_id, status=status,
+                    kind=fact.get('kind'), caused_by=fact.get('program_id'),
+                    notification_id=None if fact.get('kind') == FACT_KIND else getattr(queued, 'intent_id', None))
 
     def _queue_recovery_if_required(self) -> None:
         if self.parts is None or self.parts.lifecycle.state is not LifecycleState.RECOVERING:
@@ -1753,7 +2120,7 @@ class AgentSession:
             # That recovery already ran and ended, and a later turn asked for
             # recovery again: a new one. The same key returned the ended intent,
             # nothing was queued, and every step asked again without waiting
-            # (H5 2026-10-29: 99,785 times in 49 s, s7-later-20261029.md §8.15).
+            # (tens of thousands of times in a minute).
             self._recovery_round += 1
             dedupe_key = f"{dedupe_key}:r{self._recovery_round}"
         intent = self.work_queue.enqueue(
@@ -1907,12 +2274,28 @@ class AgentSession:
     ) -> SessionStep:
         if self.parts is None:
             return step
-        if step.status == "completed_turn":
+        if step.status in {"completed_turn", "incomplete_response"}:
+            unanswered = step.status == "incomplete_response"
             self._body_lifecycle_pending = False
             self._turn_pending = False
             self._active_turn_request = None
             self._suspended_turn_request = None
-            self._trace("session_turn_completed", reason="assistant_final_output")
+            if unanswered:
+                self._trace("session_turn_incomplete", reason="no_text_or_call")
+            else:
+                self._trace("session_turn_completed", reason="assistant_final_output")
+            if intent.kind is WorkIntentKind.MAINTENANCE and intent.payload.get("action") == "review":
+                conclusion = str(getattr(self.parts.runtime, "last_turn_final_text", "") or "").strip()
+                compactor = getattr(self.parts.runtime, "conversation_compactor", None)
+                if conclusion and callable(getattr(compactor, "set_review_conclusion", None)):
+                    compactor.set_review_conclusion(conclusion)
+                self._trace("review_finished", trigger=intent.payload.get("trigger"),
+                            status=step.status, changes=self._review_history.changes_since(
+                                self._review_change_start,
+                                memory_start=self._review_memory_start,
+                                programs_start=self._review_program_start,
+                            ),
+                            conclusion=conclusion[:600] if conclusion else None)
             native = getattr(self.parts.runtime, "native_responses", False)
             if native:
                 outcome = self.parts.runtime.native_task_outcome
@@ -1924,6 +2307,7 @@ class AgentSession:
                 self._apply_task_checkpoint_lifecycle(
                     intent=intent,
                     checkpoint_before=checkpoint_before,
+                    unanswered=unanswered,
                 )
             task = self.task_workspace.current_task if self.task_workspace is not None else None
             if task is not None and task.status in {
@@ -1934,8 +2318,7 @@ class AgentSession:
             elif (task is not None and task.status is TaskStatus.YIELDED
                   and self.parts.lifecycle.state is LifecycleState.ACTIVE):
                 # Woken while its question waits for the player, it rests again
-                # after its turn, so the heartbeat waits while the Body works
-                # (s7-later-20261029.md §8 D2).
+                # after its turn, so the heartbeat waits while the Body works.
                 self.parts.lifecycle.yield_()
             elif not self._goal_active:
                 self._stand_down()
@@ -1999,6 +2382,7 @@ class AgentSession:
         *,
         intent: WorkIntent,
         checkpoint_before: str | None,
+        unanswered: bool = False,
     ) -> None:
         if self.parts is None or self.task_workspace is None:
             return
@@ -2008,6 +2392,11 @@ class AgentSession:
         budget = self._continuation_budget(intent)
         checkpoint = self.task_workspace.store.get_latest_checkpoint(task.task_id)
         if checkpoint is None or checkpoint.checkpoint_id == checkpoint_before:
+            if unanswered:
+                # No final reply was produced. Preserve the task and any in-flight
+                # work. The normal event, idle and heartbeat wakes remain armed.
+                self._stand_down()
+                return
             # The turn ended without a disposition. A running task goes on:
             # the program records the continuation and the rest of this
             # method treats it as the Agent's own (rest while the Body works,
@@ -2023,9 +2412,8 @@ class AgentSession:
                     # rests. A result, a hand-back, a Body event, dusk or
                     # dawn, a ladder fact (none_started after a minute on a
                     # free Body) or the heartbeat wakes it. Starting the next
-                    # turn at once made it repeat the same line every six
-                    # seconds while it waited for dawn: 41 empty responses in
-                    # the first 35 minutes of easy run-21.
+                    # turn at once made it repeat the same line every few
+                    # seconds while it waited for dawn, in empty responses.
                     self._trace("task_continuation_rests", task_id=task.task_id,
                                 checkpoint_id=recorded.checkpoint_id)
                     self._stand_down()
@@ -2145,10 +2533,9 @@ class AgentSession:
         if checkpoint.disposition is CheckpointDisposition.CONTINUE and self._body_busy():
             # Something works the Body: the Agent's plan, a ladder item
             # Decision walks, or a backgrounded call. A continuation turn now
-            # would only ask how it is going (core idea §4.4): 26 such
-            # checkpoints in 40 minutes (2026-10-18), and 65 of 184 wakes in
-            # H5, where ladder items did not count (s7-later-20261029.md
-            # §8.12). The Agent rests; a result, a hand-back, low water,
+            # would only ask how it is going; when ladder items did
+            # not count, such wakes were a large share of all wakes.
+            # The Agent rests; a result, a hand-back, low water,
             # none_started or the heartbeat wakes it.
             self._trace("autonomy_continuation_waits_for_body_work",
                         task_id=task.task_id, checkpoint_id=checkpoint.checkpoint_id)
@@ -2294,7 +2681,8 @@ class AgentSession:
         task = asyncio.create_task(work)
         assert self.work_queue is not None
 
-        async def settle_preempted_work(cancellation_task: asyncio.Task[dict[str, object]] | None):
+        async def settle_preempted_work(cancellation_task: asyncio.Task[dict[str, object]] | None,
+                                        reason: str | None = None):
             idle = True
             settled = True
             if self.parts is not None:
@@ -2312,6 +2700,7 @@ class AgentSession:
                 self._trace(
                     "session_work_preempted",
                     work_kind=work_kind,
+                    reason=reason,
                     execution_idle=idle,
                     settled=settled,
                     pending_count=self.work_queue.pending_count(),
@@ -2325,20 +2714,23 @@ class AgentSession:
                     self.parts.runtime.cancel_active_execution_with_facts(
                         reason,
                         invalidate_generation=False,
+                        revoke="user",
                     )
                 )
+            # The turn's turn_cancelled names no cause; this line before it does.
+            self._trace("turn_cancel_requested", reason=reason, interrupt_body=interrupt_body, work_kind=work_kind)
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
-            return await settle_preempted_work(cancellation_task)
+            return await settle_preempted_work(cancellation_task, reason)
 
         try:
             while not task.done():
                 if self.work_queue.notification_version != admission_version:
                     preemption = _queued_preemption(self.work_queue, work_kind)
                     if preemption is not None:
-                        reason, interrupt_body = preemption
-                        if (not interrupt_body and self.parts is not None
+                        reason, interrupt_body, message = preemption
+                        if (message and self.parts is not None
                                 and getattr(self.parts.runtime, "native_responses", False)):
                             while (incoming := self.work_queue.lease_next(kind=WorkIntentKind.MESSAGE)) is not None:
                                 await self._apply_command(_command_from_intent(incoming))
@@ -2364,7 +2756,7 @@ class AgentSession:
             if self.work_queue.notification_version != admission_version:
                 preemption = _queued_preemption(self.work_queue, work_kind)
                 if preemption is not None:
-                    reason, interrupt_body = preemption
+                    reason, interrupt_body, _message = preemption
                     # A control command can cancel the active turn before this
                     # supervisor observes its queue notification. Explicit
                     # controls own Body interruption; ordinary messages only
@@ -2427,9 +2819,9 @@ def reflex_fact_dedupe_key(fact: Mapping[str, object]) -> str | None:
     A direct-call hand-off carries only its call id; keyed as "unknown" every
     later hand-off was absorbed by the first one and the Agent was never woken
     again. Keyed by activity and status alone, a plan the Agent resumed that
-    ended needs_agent a second time was absorbed the same way: in run-2 of
-    eval-20261020-m1 the Body stood at its diamond depth for 20 minutes while
-    the Agent waited. The activity numbers its reports; the same report
+    ended needs_agent a second time was absorbed the same way, and the Body
+    stood at its diamond depth for many minutes while the Agent waited. The
+    activity numbers its reports; the same report
     delivered twice still keeps one key.
     """
     identity = fact.get("activity_id") or fact.get("call_id")
@@ -2446,7 +2838,9 @@ def _queued_quarantine_control(queue: WorkIntentQueue | None) -> WorkIntent | No
     controls = [
         intent
         for intent in queue.queued_intents()
-        if intent.kind in {WorkIntentKind.QUIT, WorkIntentKind.CANCEL}
+        # A message from the user counts too: while a ladder project went on
+        # running in the lane, round messages waited minutes unheard.
+        if intent.kind in {WorkIntentKind.QUIT, WorkIntentKind.CANCEL, WorkIntentKind.MESSAGE}
     ]
     if not controls:
         return None
@@ -2462,32 +2856,34 @@ _TELLS_WAITING_FACTS = frozenset({
     WorkIntentKind.TASK_BOUNDARY,
 })
 
-_WAITS_FOR_RUNNING_TURN = frozenset({
-    WorkIntentKind.REFLEX_FACT,
-    WorkIntentKind.TASK_CONTINUE,
-    WorkIntentKind.TASK_BOUNDARY,
-    WorkIntentKind.MAINTENANCE,
-})
-
-
-def _queued_preemption(queue: WorkIntentQueue, work_kind: str) -> tuple[str, bool] | None:
+def _queued_preemption(queue: WorkIntentQueue, work_kind: str) -> tuple[str, bool, bool] | None:
+    """What cancels the running work now: its reason, whether it stops the Body too (a control command), and
+    whether it is a person's message (which a Responses turn takes in mid-turn instead)."""
     queued = queued_intents = queue.queued_intents()
     if work_kind == "recovery":
         queued = [intent for intent in queued if intent.kind in CONTROL_INTENT_KINDS]
     elif work_kind == "agent_turn":
         # A running turn is cancelled only for the intent the queue leases
-        # next, and only when that intent cannot wait for the turn to end.
-        # A reflex fact waits: cancelling dropped the turn's own tool call and
-        # result, so the next turn did not know it had tried (villa run
-        # 2026-10-15, the same ensure_tool_for three times in 36 s). A task
-        # continuation, a boundary and maintenance wait too. Judging only the
-        # intents that may preempt let a queued task continuation (priority 50)
-        # cancel every turn for 3 hours while reflex facts (75) kept being
-        # leased ahead of it (villa run 2026-10-16: 292 of 345 turns).
+        # next, and only when that intent revokes what the turn stands on
+        # (wake_channel.attention), or is a person speaking, heard at once:
+        # steered into a Responses turn, or by ending an SDK turn, which takes
+        # no input mid-turn. Everything else waits for the turn's end.
+        # Cancelling for a reflex fact dropped the turn's own tool call and
+        # result, so the next turn did not know it had tried and called the
+        # same ensure_tool_for again within seconds; a day phase cancelled
+        # turns that had nothing to change for it. Judging only the intents
+        # that may preempt let a queued task continuation (priority 50) cancel
+        # turn after turn for hours while reflex facts (75) kept being leased
+        # ahead of it.
+        # A Body event that revokes (a death) cancels wherever it is queued: an older Body event leased ahead
+        # of it at the same priority does not keep the turn reasoning on a life that ended.
         if not queued_intents:
             return None
         head = max(enumerate(queued_intents), key=lambda item: (item[1].priority, -item[0]))[1]
-        queued = [] if head.kind in _WAITS_FOR_RUNNING_TURN else [head]
+        revoking = [intent for intent in queued_intents
+                    if (intent is head or intent.kind is WorkIntentKind.BODY_EVENT)
+                    and wakes.attention(_attention_name(intent)) == wakes.REVOKE]
+        queued = revoking or ([head] if head.kind is WorkIntentKind.MESSAGE else [])
     if not queued:
         return None
     intent = max(
@@ -2498,7 +2894,16 @@ def _queued_preemption(queue: WorkIntentQueue, work_kind: str) -> tuple[str, boo
     return (
         reason if isinstance(reason, str) and reason else intent.source,
         intent.kind in CONTROL_INTENT_KINDS,
+        intent.kind is WorkIntentKind.MESSAGE,
     )
+
+
+def _attention_name(intent: WorkIntent) -> str:
+    """The name an intent is classed by: a Body event by its edge, any other intent by its kind."""
+    if intent.kind is WorkIntentKind.BODY_EVENT:
+        event = intent.payload.get("event")
+        return str(event.get("name") or "") if isinstance(event, Mapping) else ""
+    return intent.kind.value
 
 
 def _command_requires_body_interrupt(command: SessionCommand) -> bool:
@@ -2526,6 +2931,14 @@ def _command_from_intent(intent: WorkIntent) -> SessionCommand:
 
 def _is_command_intent(intent: WorkIntent) -> bool:
     return intent.kind.value in {kind.value for kind in SessionCommandKind}
+
+
+def _epoch(at: str) -> float | None:
+    """A record's ISO time as epoch seconds; None when it does not read as one."""
+    try:
+        return datetime.fromisoformat(str(at).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
 
 __all__ = [
     "AgentSession",

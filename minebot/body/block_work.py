@@ -1,39 +1,50 @@
-"""Body transaction block work wrappers with governance guards."""
+"""Body transaction block work wrappers."""
 
 from __future__ import annotations
 
-from dataclasses import asdict, replace
-from math import ceil, dist, floor
+from collections import Counter, deque
+from dataclasses import dataclass, field, replace
+from itertools import islice
+from math import ceil, dist, floor, isfinite
 import time
-from typing import Callable, Protocol
+from typing import Callable, NamedTuple, Protocol
 
+from minebot.contract.block_products import AIR_TYPES, BLOCK_PRODUCTS, block_products, cell_holds, wanted_block
 from minebot.contract import action_with_timeout, action_wait_timeout_s
+from minebot.contract.execution import (
+    budgeted_transaction, current_tool_observation, execution_checkpoint, remaining_s, run_with_deadline,
+)
+from minebot.contract.places import HURTING_BLOCKS
+from minebot.body.capacity import report
+from minebot.body.cluster_collection import collect_group, inside_box, resource_cluster, unreachable_words
 from minebot.body.interaction_support import (
+    SIDE_FACES as _SIDE_FACES, FACE_NORMALS as _FACE_NORMALS, offset_pos as _offset_pos, support_hint,
+    APPROACH_DIG_MOST,
+    block_reach,
+    block_search_radii,
     find_nearby_block_search,
     find_block_target,
     interaction_stand_points,
     merge_context,
     move_to_block_center,
+    navigate_to_stands,
 )
 from minebot.body.inventory_read import (
     inventory_counts as _inventory_counts,
     read_inventory_counts as _inventory_counts_from_body,
     read_inventory_slots as _read_inventory_slots,
 )
-from minebot.body.pickup import INVENTORY_FULL_SUGGESTION, PickupConfig, PickupTransactions
+from minebot.body.pickup import bag_takes_from_inventory, DROP_ON_HAZARD_SUGGESTION, INVENTORY_FULL_SUGGESTION, PickupConfig, PickupTransactions
 from minebot.body.navigation import (
     SERVER_GOAL_SET_LIMIT,
-    navigation_surface_egress_fallback_allowed,
 )
 from minebot.body.reach import ReachIntent, block_reach_domain, block_reach_geometry
 from minebot.body.world_read import read_block_facts, read_surface_columns
 from minebot.contract import (
     Action,
     Body,
-    BreakContext,
     InventorySlot,
     PerceptionResult,
-    PlaceContext,
     Position,
     Result,
     ToolResult,
@@ -44,8 +55,43 @@ from minebot.contract import (
     terminal_event_to_tool_result,
     tier_satisfies,
 )
-from minebot.game.governance import GovernancePolicy
 from minebot.game.navigation import GoalComposite, GoalLike, GoalNear
+from minebot.game.own_blocks import OwnBlocks
+
+MINE_TIMEOUT_S = 30.0
+
+
+def _gravity_block(block: str) -> bool:
+    return _normalize_item(block) in _FALLING_BLOCKS or block.endswith("_concrete_powder")
+
+
+def _missing_support(body: Body, pos: Position, block: str, *, reserved=(), face=None) -> str | None:
+    if _gravity_block(block):
+        below = [pos[0], pos[1] - 1, pos[2]]
+        return (f"To hold {block} at {list(pos)}, check for a floor at {below}. "
+                "A side face alone lets it fall. Build from stable footing or use a non-falling material.")
+    return support_hint(body, pos, reserved=reserved, face=face)
+
+
+def _held_blocks(body: Body) -> str:
+    """Report usable stock without declaring materials interchangeable."""
+    from minebot.contract.game_names import BLOCK_NAMES, ITEM_NAMES
+    stock = body.get_state().inventory_usable or {}
+    held = Counter({name: count for name, count in stock.items()
+                    if count > 0 and name in BLOCK_NAMES and name in ITEM_NAMES})
+    if not held:
+        return ""
+    examples = ", ".join(f"{n} {name}" for name, n in held.most_common(4))
+    return f" Blocks on hand: {examples}{', …' if len(held) > 4 else ''}."
+
+
+def _placement_change(reason: str, pos, block: str) -> str | None:
+    if reason == "placement_unstable_gravity":
+        return (f"{block} appeared at {list(pos)} without support below, then left that cell. "
+                "Gravity applies. Check below before spending more, or use a self-supporting block.")
+    if reason == "placement_changed":
+        return f"{block} appeared at {list(pos)}, then changed. Check the cell and remaining stock."
+    return None
 
 
 class SealFaceNavigator(Protocol):
@@ -53,11 +99,10 @@ class SealFaceNavigator(Protocol):
 
 
 class BlockWork:
-    """Guarded block work entrypoints used by Body transaction callers.
+    """Block work entrypoints used by Body transaction callers.
 
-    This is the first runtime weld between governance and Body actions.  It does
-    not implement physical mining/placing itself; it refuses illegal work before
-    any Body mutation is sent and turns Body terminal events into ToolResult.
+    It does not implement physical mining/placing itself; it sends the Body
+    action and turns the Body terminal event into a ToolResult.
     """
 
     LIQUID_TYPES = frozenset({"water", "lava"})
@@ -71,7 +116,6 @@ class BlockWork:
         "netherrack",
     )
     DEFAULT_PILLAR_BLOCKS = DEFAULT_SEAL_BLOCKS
-    DIRECT_MINE_REACH = 2.25
     MINE_INTERACTION_RANGE = 4.5
     MAX_SEAL_FACES = 2
     LIQUID_CONTACT_OFFSETS = (
@@ -91,63 +135,39 @@ class BlockWork:
         (0, 0, 1),
         (0, 0, -1),
     )
-    DEFAULT_DROP_MAP = {
-        "coal_ore": ("coal",),
-        "deepslate_coal_ore": ("coal",),
-        "copper_ore": ("raw_copper",),
-        "deepslate_copper_ore": ("raw_copper",),
-        "diamond_ore": ("diamond",),
-        "deepslate_diamond_ore": ("diamond",),
-        "emerald_ore": ("emerald",),
-        "deepslate_emerald_ore": ("emerald",),
-        "iron_ore": ("raw_iron",),
-        "deepslate_iron_ore": ("raw_iron",),
-        "gold_ore": ("raw_gold",),
-        "deepslate_gold_ore": ("raw_gold",),
-        "lapis_ore": ("lapis_lazuli",),
-        "deepslate_lapis_ore": ("lapis_lazuli",),
-        "redstone_ore": ("redstone",),
-        "deepslate_redstone_ore": ("redstone",),
-        "nether_quartz_ore": ("quartz",),
-        "nether_gold_ore": ("gold_nugget",),
-        "grass_block": ("dirt",),
-        "coarse_dirt": ("dirt",),
-        "rooted_dirt": ("dirt",),
-    }
-    MINE_APPROACH_MAX_BREAK_STEPS = 8
+    DEFAULT_DROP_MAP = BLOCK_PRODUCTS
     SURFACE_GOAL_LIMIT = 32
-    SURFACE_EGRESS_GOAL_LIMIT = 32
-    SURFACE_EGRESS_RADIUS = 12
-    SURFACE_EGRESS_Y_BELOW = 2
-    SURFACE_EGRESS_Y_ABOVE = 10
     SURFACE_LATERAL_RING_SPECS = ((16, 8), (24, 16), (32, 64))
     SURFACE_LATERAL_GOAL_LIMIT = 16
     PLACE_HERE_VERTICAL_RADIUS = 4
     PLACE_HERE_COLUMN_LIMIT = 32
     PLACE_HERE_CANDIDATE_LIMIT = 32
-    PLACE_STAND_CENTER_RADIUS = 0.12
     PLACE_STAND_Y_TOLERANCE = 0.08
+    # Deepslate dug by hand takes fifteen seconds.
+    NOTCH_DIG_TIMEOUT_S = 20.0
     SHAFT_ALIGNMENT_RADIUS = 0.1
     SHAFT_ALIGNMENT_TIMEOUT_S = 5.0
 
     def __init__(
         self,
         body: Body,
-        governance: GovernancePolicy,
         *,
         navigator: SealFaceNavigator | None = None,
         pickup: PickupTransactions | None = None,
         settle: Callable[[float], None] | None = None,
         mine_approach_settle_s: float = 0.3,
+        own_blocks: OwnBlocks | None = None,
     ):
         self.body = body
-        self.governance = governance
+        # The blocks the Body placed itself: a notch is never dug in one.
+        self.own_blocks = own_blocks
         self.navigator = navigator
         self.pickup = pickup or PickupTransactions(body, navigator, settle=settle)
         self._settle = settle
         self._mine_approach_settle_s = mine_approach_settle_s
 
     def _pause(self, seconds: float) -> None:
+        seconds = remaining_s(seconds)
         if seconds <= 0:
             return
         if self._settle is not None:
@@ -155,14 +175,14 @@ class BlockWork:
             return
         time.sleep(seconds)
 
+    @budgeted_transaction
     def mine_block(
         self,
         pos: Position,
         *,
-        context: BreakContext | str = BreakContext.DIRECT,
-        timeout_s: float = 30.0,
+        timeout_s: float = MINE_TIMEOUT_S,
         approach: bool = True,
-        explicit_target: bool = False,
+        _protect: tuple[Position, ...] = (),
     ) -> ToolResult:
         block = self.body.perceive("blockAt", {"x": pos[0], "y": pos[1], "z": pos[2]})
         failed = _perception_failure(block)
@@ -170,21 +190,19 @@ class BlockWork:
             return failed
 
         block_type = str(block.data.get("type") or "unknown")
-        decision = self.governance.can_break(
-            pos,
-            block_type,
-            context,
-            explicit_target=explicit_target,
-        )
-        if not decision.allowed:
-            return _denied_result("break_denied", pos, block_type, decision)
-
+        if _normalize_item(block_type) in _UNBREAKABLE:
+            return ToolResult(
+                success=False,
+                reason="unbreakable_block",
+                can_retry=False,
+                metrics={"target": list(pos), "block_type": block_type},
+            )
         approach_metrics = None
         if approach:
             approach_failed, approach_metrics = self._approach_mining_target(
                 pos,
-                context=context,
                 target_block_type=block_type,
+                protect=_protect,
                 timeout_s=timeout_s,
             )
             if approach_failed is not None:
@@ -192,7 +210,7 @@ class BlockWork:
         else:
             state = self.body.get_state()
             reach = _mining_reach_distance(state.pos, pos)
-            if reach > self._mine_reach_limit(context) and not _same_column(state.pos, pos):
+            if reach > self.MINE_INTERACTION_RANGE and not _same_column_in_reach(state.pos, pos, self.MINE_INTERACTION_RANGE):
                 return ToolResult(
                     success=False,
                     reason="mine_approach_out_of_range",
@@ -211,9 +229,7 @@ class BlockWork:
             {
                 "target": list(pos),
                 "block_type": block_type,
-                "context": BreakContext(context).value,
                 "timeout_ticks": _seconds_to_ticks(timeout_s),
-                "legality": _decision_payload(decision),
             },
         )
         action = action_with_timeout(action, timeout_s)
@@ -224,17 +240,59 @@ class BlockWork:
 
         terminal = self.body.await_action_terminal(action.id, timeout_s=action_wait_timeout_s(action))
         result = terminal_event_to_tool_result(terminal)
+        if (
+            not result.success
+            and approach
+            and approach_metrics is None
+            and result.reason in {"line_of_sight_obstructed", "target_out_of_range"}
+            and remaining_s(timeout_s) > 0
+        ):
+            retry_failed, retry_approach = self._approach_mining_target(
+                pos,
+                target_block_type=block_type,
+                protect=_protect,
+                timeout_s=remaining_s(timeout_s),
+                force=True,
+            )
+            if retry_failed is None:
+                approach_metrics = retry_approach
+                retry_timeout = remaining_s(timeout_s)
+                if retry_timeout > 0:
+                    retry_action = action_with_timeout(
+                        Action.create(
+                            "mineBlock",
+                            {
+                                "target": list(pos),
+                                "block_type": block_type,
+                                "timeout_ticks": _seconds_to_ticks(retry_timeout),
+                            },
+                        ),
+                        retry_timeout,
+                    )
+                    retry_accepted = self.body.execute(retry_action)
+                    retry_rejected = _acceptance_failure(retry_accepted, "mineBlock", pos)
+                    if retry_rejected is not None:
+                        return retry_rejected
+                    retry_terminal = self.body.await_action_terminal(
+                        retry_action.id, timeout_s=action_wait_timeout_s(retry_action)
+                    )
+                    result = terminal_event_to_tool_result(retry_terminal)
         metrics = dict(result.metrics or {})
         metrics.setdefault("target", list(pos))
         metrics.setdefault("block_type", block_type)
-        metrics["legality"] = _decision_payload(decision)
         if approach_metrics is not None:
             metrics["mine_approach"] = approach_metrics
+        advice = result.next_suggestion
+        if not advice and result.reason == "line_of_sight_obstructed":
+            hit = metrics.get("use_hit") or {}
+            cell = metrics.get("blocking_pos") or hit.get("pos")
+            obstacle = f" by {cell}" if cell else ""
+            advice = f"View of {list(pos)} blocked{obstacle}. Approach from another side or choose an exposed block."
         return ToolResult(
             success=result.success,
             reason=result.reason,
             can_retry=result.can_retry,
-            next_suggestion=result.next_suggestion,
+            next_suggestion=advice,
             metrics=metrics,
         )
 
@@ -242,13 +300,17 @@ class BlockWork:
         self,
         pos: Position,
         *,
-        context: BreakContext | str,
         target_block_type: str,
         timeout_s: float,
+        protect: tuple[Position, ...] = (),
+        force: bool = False,
     ) -> tuple[ToolResult | None, dict[str, object] | None]:
         state = self.body.get_state()
-        reach_limit = self._mine_reach_limit(context)
-        if _mining_reach_distance(state.pos, pos) <= reach_limit or _same_column(state.pos, pos):
+        reach_limit = self.MINE_INTERACTION_RANGE
+        if not force and (
+            _mining_reach_distance(state.pos, pos) <= reach_limit
+            or _same_column_in_reach(state.pos, pos, reach_limit)
+        ):
             return None, None
 
         if self.navigator is None:
@@ -260,7 +322,7 @@ class BlockWork:
                 metrics={"target": list(pos)},
             ), None
 
-        stand_candidates = _ranked_mining_stand_candidates(self.body, pos, state.pos)
+        stand_candidates = _ranked_mining_stand_candidates(self.body, pos, state.pos, retry=force)
         if isinstance(stand_candidates, ToolResult):
             return stand_candidates, None
         if not stand_candidates:
@@ -271,20 +333,10 @@ class BlockWork:
                 next_suggestion="choose another nearby target; no mining stand candidate was available",
                 metrics={"target": list(pos)},
             ), None
-        from minebot.body.navigation import NavigationRunConfig  # local import: navigation.py imports BlockWork at module top
-
-        navigation_config = NavigationRunConfig(
-            max_break_steps=self.MINE_APPROACH_MAX_BREAK_STEPS,
-        )
-        if timeout_s is not None:
-            navigation_config = replace(navigation_config, segment_timeout_s=timeout_s)
-
         goal = GoalComposite(tuple(GoalNear(candidate, radius=0) for candidate in stand_candidates))
-        nav = self.navigator.navigate_to(
-            goal,
-            break_context=BreakContext.COLLECT_APPROACH,
-            config=navigation_config,
-        )
+        nav = navigate_to_stands(self.body, self.navigator, stand_candidates,
+                                 start=state.pos, timeout_s=timeout_s,
+                                 max_dig=APPROACH_DIG_MOST, protect_blocks=(pos, *protect))
         selected_stand = _selected_mining_stand(nav, stand_candidates)
         navigation_metrics = {
             "target": list(pos),
@@ -293,31 +345,35 @@ class BlockWork:
             "navigation_goal": goal.payload(),
             "state_before": list(_state_block_pos(state.pos)),
             "navigation_result": nav.to_payload(),
-            "break_context": BreakContext.COLLECT_APPROACH.value,
-            "max_break_steps": self.MINE_APPROACH_MAX_BREAK_STEPS,
             "target_block_type": target_block_type,
         }
-        self._pause(self._mine_approach_settle_s)
+        settle_s = remaining_s(self._mine_approach_settle_s)
+        self._pause(settle_s)
         after = self.body.get_state()
         reach = _mining_reach_distance(after.pos, pos)
         navigation_metrics.update(
             {
                 "state_after": list(_state_block_pos(after.pos)),
                 "reach_distance": reach,
-                "approach_settle_s": self._mine_approach_settle_s,
+                "approach_settle_s": settle_s,
                 "navigation_terminal_reconciled": False,
             }
         )
+        if remaining_s() <= 0 or nav.reason == 'deadline_exceeded':
+            return ToolResult(False, 'deadline_exceeded', True, metrics=navigation_metrics), None
         terminal_reconcilable = _mining_approach_terminal_reconcilable(nav)
         if not after.missing and reach <= reach_limit and terminal_reconcilable:
             navigation_metrics["navigation_terminal_reconciled"] = not nav.success
             return None, navigation_metrics
         if not nav.success or not terminal_reconcilable:
+            where = "" if after.missing else f" Ended at {navigation_metrics['state_after']}."
             return ToolResult(
                 success=False,
                 reason=f"mine_approach_failed:{nav.reason}",
                 can_retry=nav.can_retry,
-                next_suggestion=nav.next_suggestion or "choose another target if this stand domain is exhausted",
+                next_suggestion=nav.next_suggestion or (
+                    f"Could not approach {list(pos)} with {len(stand_candidates)} candidate stands.{where} "
+                    "Try a different approach or exposed target."),
                 metrics=navigation_metrics,
             ), None
         if reach > reach_limit:
@@ -330,25 +386,18 @@ class BlockWork:
             ), None
         return None, navigation_metrics
 
-    def _mine_reach_limit(self, context: BreakContext | str) -> float:
-        if BreakContext(context) is BreakContext.COLLECT:
-            return self.MINE_INTERACTION_RANGE
-        return self.DIRECT_MINE_REACH
-
     def mine_block_dry(
         self,
         pos: Position,
         *,
-        context: BreakContext | str = BreakContext.COLLECT,
         seal_blocks: tuple[str, ...] | list[str] = DEFAULT_SEAL_BLOCKS,
         require_seal_inventory: bool = True,
         approach_seal_faces: bool = False,
         seal_approach_range: int = 4,
         max_seal_faces: int = MAX_SEAL_FACES,
         settle_s: float = 0.2,
-        timeout_s: float = 30.0,
+        timeout_s: float = MINE_TIMEOUT_S,
         prepositioned: bool = False,
-        explicit_target: bool = False,
     ) -> ToolResult:
         """Mine one target after preserving the old dry-mining liquid guard.
 
@@ -369,10 +418,8 @@ class BlockWork:
         if not _is_ore_block(block_type):
             result = self.mine_block(
                 pos,
-                context=context,
                 timeout_s=timeout_s,
                 approach=not prepositioned,
-                explicit_target=explicit_target,
             )
             return _with_metric(result, "dry_mining", {"required": False, "block_state": block_state})
 
@@ -381,7 +428,7 @@ class BlockWork:
             return liquid_touch.failed
 
         if not liquid_touch.positions:
-            result = self.mine_block(pos, context=context, timeout_s=timeout_s, approach=not prepositioned)
+            result = self.mine_block(pos, timeout_s=timeout_s, approach=not prepositioned)
             return _with_metric(
                 result,
                 "dry_mining",
@@ -518,10 +565,8 @@ class BlockWork:
 
         mined = self.mine_block(
             pos,
-            context=context,
             timeout_s=timeout_s,
             approach=not prepositioned,
-            explicit_target=explicit_target,
         )
         return _with_metric(
             mined,
@@ -536,25 +581,29 @@ class BlockWork:
             },
         )
 
+    @budgeted_transaction
     def mine_block_collect(
         self,
         pos: Position,
         *,
-        context: BreakContext | str = BreakContext.COLLECT,
         dry: bool = False,
         expected_drops: tuple[str, ...] | list[str] | None = None,
         target_block_types: tuple[str, ...] | list[str] | None = None,
         drop_map: dict[str, tuple[str, ...]] | None = None,
         settle_s: float = 0.2,
         pickup_timeout_s: float = 1.5,
-        timeout_s: float = 30.0,
+        timeout_s: float = MINE_TIMEOUT_S,
         prepositioned: bool = False,
         navigation_config: object | None = None,
+        group_limit: int = 1,
+        within: dict | None = None,
     ) -> ToolResult:
         """Mine one target and verify collection by inventory delta.
 
-        This is not agent-side collect-N orchestration. It owns one physical target and returns
-        whether expected drops appeared in inventory after the mining action.
+        This is not agent-side collect-N orchestration. With group_limit above one, an ore or a log takes its
+        connected group of the same kind along (group_kinds), at most group_limit blocks in one native action, as
+        a player clears a vein or a trunk once at it; any other block is mined alone. within (a scope's box) keeps
+        the group to the cells inside it; the target itself was admitted by the scope.
         """
 
         target = self.body.perceive("blockAt", _block_params(pos))
@@ -566,7 +615,7 @@ class BlockWork:
         if allowed_targets and block_type not in allowed_targets:
             return ToolResult(
                 success=False,
-                reason="break_denied:collect_target_required",
+                reason="target_block_mismatch",
                 can_retry=False,
                 next_suggestion="retry with a candidate whose observed block type matches the collect plan",
                 metrics={
@@ -575,23 +624,6 @@ class BlockWork:
                     "target_block_types": list(allowed_targets),
                 },
             )
-        # The target-type allow-list identifies the block we intend to collect;
-        # it must not change the governance context for the final mutation.
-        # ``COLLECT_APPROACH`` belongs only to the stand/obstruction search in
-        # ``mine_block``.  Using it here makes an ordinary natural target
-        # inherit the stricter approach policy and can reject the actual
-        # resource as ``structure_risk_unknown``.
-        break_context = BreakContext(context)
-
-        decision = self.governance.can_break(
-            pos,
-            block_type,
-            break_context,
-            explicit_target=bool(allowed_targets),
-        )
-        if not decision.allowed:
-            return _denied_result("break_denied", pos, block_type, decision)
-
         tool_gate = self._ensure_collect_pickaxe(pos, block_type, timeout_s=timeout_s)
         if not tool_gate.success:
             return tool_gate
@@ -600,27 +632,66 @@ class BlockWork:
         expected = tuple(_normalize_item(item) for item in (expected_drops or ()))
         if not expected:
             expected = _expected_drops_for_block(block_type, drop_map or self.DEFAULT_DROP_MAP)
+        accepted = expected if expected_drops or drop_map else block_products(block_type)
 
-        before = _inventory_counts_from_body(self.body)
-        if isinstance(before, ToolResult):
-            return _with_metric(before, "collect", {"target": list(pos), "block_type": block_type, "phase": "before"})
+        before_inv = _read_inventory_slots(self.body)
+        if not (before_inv.ok and before_inv.complete):
+            failed_before = ToolResult(
+                success=False,
+                reason="perception_failed",
+                can_retry=True,
+                next_suggestion="retry the authoritative inventory read before deciding whether pickup completed",
+                metrics={
+                    "scope": before_inv.scope,
+                    "ok": before_inv.ok,
+                    "complete": before_inv.complete,
+                    "error": before_inv.error,
+                    "uncertainty": before_inv.uncertainty,
+                },
+            )
+            return _with_metric(failed_before, "collect", {"target": list(pos), "block_type": block_type, "phase": "before"})
+        from minebot.body.inventory import InventorySlot
+        before = _inventory_counts([InventorySlot.from_payload(slot) for slot in before_inv.data.get("slots") or []])
+        if accepted and bag_takes_from_inventory(before_inv, set(accepted)) is False:
+            return ToolResult(
+                success=False,
+                reason="inventory_full",
+                can_retry=False,
+                next_suggestion=INVENTORY_FULL_SUGGESTION,
+                metrics={
+                    "target": list(pos),
+                    "block_type": block_type,
+                    "target_block_types": list(allowed_targets),
+                    "expected_drops": list(expected),
+                    "before": before,
+                    "tool_gate": tool_gate_metrics,
+                    "bag_checked_before_mine": True,
+                },
+            )
 
-        if dry:
+        kinds = group_kinds(block_type) if group_limit > 1 and not dry else None
+        group = [pos]
+        if kinds is not None:
+            group = resource_cluster(self.body, pos, kinds, group_limit, tree=True)
+            group = [cell for cell in group if cell == pos or inside_box(within, cell)] or [pos]
+        if len(group) > 1:
+            # The caller owns pickup. Leave time for one approach and a bag
+            # check on each side once there is something to collect.
+            pickup_budget = settle_s + PickupConfig().segment_timeout_s + 2 * pickup_timeout_s
+            mined = self._mine_group(group, kinds, accepted, timeout_s=timeout_s,
+                                     pickup_reserve_s=pickup_budget)
+        elif dry:
             mined = self.mine_block_dry(
                 pos,
-                context=break_context,
                 settle_s=settle_s,
                 timeout_s=timeout_s,
                 prepositioned=prepositioned,
-                explicit_target=bool(allowed_targets),
             )
         else:
             mined = self.mine_block(
                 pos,
-                context=break_context,
                 timeout_s=timeout_s,
                 approach=not prepositioned,
-                explicit_target=bool(allowed_targets),
             )
         if not mined.success:
             collect_metrics = {
@@ -637,48 +708,88 @@ class BlockWork:
                 collect_metrics,
             )
 
+        # Breaking and picking up are separate observations. Keep the first even if the bag read fails.
+        positions = (mined.metrics or {}).get("mined_positions", [list(pos)])
+        mining = {"mined_count": len(positions), "mined_positions": positions}
+        if adjacent := _adjacent_ore(block_type, positions, mined.metrics or {}):
+            mining["adjacent_ore_at_break"] = adjacent
         self._pause(settle_s)
         pickup = self._collect_inventory_delta(
             pos=pos,
             before=before,
-            expected=expected,
+            expected=accepted,
             pickup_timeout_s=pickup_timeout_s,
             navigation_config=navigation_config,
+            # A group's drops are followed until each block mined gave one, as far as the pickup reaches.
+            minimum_count=mining["mined_count"],
         )
         failed_after = pickup.get("failed")
         if isinstance(failed_after, ToolResult):
-            return _with_metric(
-                failed_after,
-                "collect",
-                {
-                    "target": list(pos),
-                    "block_type": block_type,
-                    "phase": "after",
-                    "pickup_assist": pickup.get("assist"),
-                },
-            )
+            details = {"target": list(pos), "block_type": block_type, "phase": "after",
+                       "pickup_assist": pickup.get("assist")}
+            return replace(failed_after, metrics={**(failed_after.metrics or {}), **mining, "collect": details})
         after = pickup["after"]
-        deltas = pickup["deltas"]
+        # Include a special product (e.g. silk touch) only if observed. Keep explicit goals narrow.
+        deltas = {k: v for k, v in pickup["deltas"].items() if k in expected or v > 0}
         collected_total = int(pickup["collected_total"])
         metrics = {
             "target": list(pos),
             "block_type": block_type,
+            **mining,
             "target_block_types": list(allowed_targets),
-            "expected_drops": list(expected),
+            "expected_drops": list(deltas),
             "before": before,
             "after": after,
             "deltas": deltas,
             "collected_total": collected_total,
+            **({"block_contact": mined.metrics["block_contact"]} if (mined.metrics or {}).get("block_contact") else {}),
             "mine_result": mined.to_payload(),
             "pickup_assist": pickup["assist"],
             "tool_gate": tool_gate_metrics,
         }
+        if collected_total <= 0:
+            other = {k: v - before.get(k, 0) for k, v in after.items() if v > before.get(k, 0)}
+            if other:
+                metrics["other_gains"] = other
         if collected_total <= 0 and pickup.get("reason") == "inventory_full":
             return ToolResult(
                 success=False,
                 reason="inventory_full",
                 can_retry=True,
                 next_suggestion=INVENTORY_FULL_SUGGESTION,
+                metrics=metrics,
+            )
+        if collected_total <= 0 and pickup.get("reason") == "no_drop_seen":
+            snapshot = getattr(self.body, "get_context_entities", None)
+            drop = _mined_drop_in_view((mined.metrics or {}).get("entities"), positions, accepted,
+                                       snapshot() if callable(snapshot) else ())
+            if drop is not None:
+                metrics["observed_drop"] = drop
+                location = ""
+                if last := drop.get("last_seen"):
+                    location = f"Same item last seen at {[round(c, 2) for c in last]}. "
+                return ToolResult(
+                    success=False,
+                    reason="drop_not_recovered",
+                    can_retry=False,
+                    next_suggestion=f"{drop['item']} was visible in a mined cell, then absent from the pickup scan. "
+                                    f"{location}No matching bag gain. Check the landing area and nearby fluids before mining more.",
+                    metrics=metrics,
+                )
+            return ToolResult(
+                success=False,
+                reason="mined_no_drop",
+                can_retry=False,
+                next_suggestion="The block broke. No expected item entered the bag or appeared in the pickup scan. "
+                                "Check the tool, expected drop and landing area.",
+                metrics=metrics,
+            )
+        if collected_total <= 0 and pickup.get("reason") == "pickup_drop_on_hazard":
+            return ToolResult(
+                success=False,
+                reason="collect_drop_on_hazard",
+                can_retry=False,
+                next_suggestion=DROP_ON_HAZARD_SUGGESTION,
                 metrics=metrics,
             )
         if collected_total <= 0:
@@ -690,6 +801,36 @@ class BlockWork:
                 metrics=metrics,
             )
         return ToolResult(success=True, reason="collected", can_retry=False, metrics=metrics)
+
+    def _mine_group(self, group: list[Position], kinds: tuple[str, ...], expected: tuple[str, ...], *,
+                    timeout_s: float, pickup_reserve_s: float = 0) -> ToolResult:
+        """One native collectBlocks over the group; succeeds when it broke any of it, and says how many."""
+        rejected, terminal, stalled = collect_group(
+            self.body, group, kinds, expected or kinds, remaining_s(timeout_s), pickup_reserve_s=pickup_reserve_s)
+        if rejected is not None:
+            return ToolResult(False, rejected, True, metrics={"targets": [list(cell) for cell in group]})
+        # A missing block at the same coordinates in another dimension is no evidence of mining.
+        if terminal.reason == "dimension_changed":
+            return terminal
+        try:
+            facts = read_block_facts(self.body, tuple(group), failure_label="mine_group")
+        except ValueError as exc:
+            return ToolResult(False, "perception_failed", True, metrics={**(terminal.metrics or {}), "error": str(exc)})
+        left = [cell for cell in group if _normalize_item(str(facts[cell].data.get("type") or "")) in kinds]
+        # The same post-read that establishes the count can retire stale targets from a scan.
+        removed = [list(cell) for cell in group if cell not in left]
+        metrics = {**(terminal.metrics or {}), "group_size": len(group), "mined_count": len(removed),
+                   "mined_positions": removed}
+        if left:
+            metrics["left"] = [list(cell) for cell in left]
+        if stalled:
+            metrics["stalled"] = stalled
+            if len(left) == len(group):
+                # The stop was ours, for the reason measured; the native terminal only says it was asked to stop.
+                return ToolResult(False, str(stalled["reason"]), True,
+                                  unreachable_words(stalled) or terminal.next_suggestion, metrics=metrics)
+        return ToolResult(len(left) < len(group), terminal.reason, terminal.can_retry, terminal.next_suggestion,
+                          metrics=metrics)
 
     def _ensure_collect_pickaxe(self, pos: Position, block_type: str, *, timeout_s: float) -> ToolResult:
         required = required_pickaxe_tier(block_type)
@@ -722,7 +863,8 @@ class BlockWork:
                 success=False,
                 reason="missing_required_tool",
                 can_retry=False,
-                next_suggestion=f"craft and equip a {PICKAXE_BY_TIER[required]} or better first",
+                next_suggestion=(f"Collecting {block_type} requires {PICKAXE_BY_TIER[required]} or better. "
+                                 f"Best in inventory: {best[0] if best else 'no pickaxe'}. No break attempted."),
                 metrics=metrics,
             )
 
@@ -750,11 +892,12 @@ class BlockWork:
         expected: tuple[str, ...],
         pickup_timeout_s: float,
         navigation_config: object | None = None,
+        minimum_count: int = 1,
     ) -> dict[str, object]:
         return self.pickup._collect_inventory_delta(
             before=before,
             expected=expected,
-            minimum_count=1,
+            minimum_count=minimum_count,
             fallback_positions=_pickup_fallback_positions(pos),
             # Item entities can settle one block lower between the first scan
             # and the approach.  Keep the bounded domain, but allow one extra
@@ -770,16 +913,14 @@ class BlockWork:
         self,
         *,
         current_pos: Position | None = None,
-        context: BreakContext | str = BreakContext.DIRECT,
         max_clear_fall: int = 2,
         timeout_s: float = 30.0,
     ) -> ToolResult:
         """Safely open one block below the bot for a downward shaft.
 
         This is the opt-in, single-step Body transaction under a future
-        cross-depth digDown wrapper. It refuses liquid starts, liquid landings,
-        excessive fall depth, and governance-denied floor blocks before sending
-        any mutation.
+        cross-depth digDown wrapper. It refuses liquid starts, liquid landings
+        and excessive fall depth before sending any mutation.
         """
 
         if max_clear_fall < 1:
@@ -873,19 +1014,14 @@ class BlockWork:
                 metrics={"dig_down": dig_metrics},
             )
 
-        decision = self.governance.can_break(target_pos, target_type, context)
-        if not decision.allowed:
-            return _denied_result("dig_down_denied", target_pos, target_type, decision)
-
-        mined = self.mine_block(target_pos, context=context, timeout_s=timeout_s)
-        return _with_metric(mined, "dig_down", {**dig_metrics, "legality": _decision_payload(decision)})
+        mined = self.mine_block(target_pos, timeout_s=timeout_s)
+        return _with_metric(mined, "dig_down", dig_metrics)
 
     def dig_down_to_y(
         self,
         target_y: int,
         *,
         current_pos: Position | None = None,
-        context: BreakContext | str = BreakContext.DIRECT,
         max_clear_fall: int = 2,
         move_timeout_s: float = 15.0,
         dig_timeout_s: float = 30.0,
@@ -899,7 +1035,10 @@ class BlockWork:
         """
 
         origin = current_pos or _state_block_pos(self.body.get_state().pos)
-        if origin[1] <= target_y:
+        if origin[1] < target_y:
+            return ToolResult(False, "vertical_target_wrong_direction", False,
+                              metrics={"start_y": origin[1], "target_y": target_y, "steps_completed": 0})
+        if origin[1] == target_y:
             return ToolResult(
                 success=True,
                 reason="dig_down_target_reached",
@@ -924,7 +1063,6 @@ class BlockWork:
         while current[1] > target_y and descents_completed < step_budget:
             open_result = self.dig_down_one(
                 current_pos=current,
-                context=context,
                 max_clear_fall=max_clear_fall,
                 timeout_s=dig_timeout_s,
             )
@@ -1192,7 +1330,6 @@ class BlockWork:
         self,
         *,
         current_pos: Position | None = None,
-        context: BreakContext | str = BreakContext.DIRECT,
         scaffold_blocks: tuple[str, ...] | list[str] = DEFAULT_PILLAR_BLOCKS,
         timeout_s: float = 30.0,
     ) -> ToolResult:
@@ -1249,7 +1386,7 @@ class BlockWork:
                 )
             if _is_clear_perception(perception):
                 continue
-            mined = self.mine_block(pos, context=context, timeout_s=timeout_s)
+            mined = self.mine_block(pos, timeout_s=timeout_s)
             cleared.append({"phase": label, "target": list(pos), "reason": mined.reason, "success": mined.success})
             if not mined.success:
                 return _with_metric(
@@ -1320,7 +1457,6 @@ class BlockWork:
         placed = self.place_block(
             origin,
             scaffold_block,
-            context=PlaceContext.WORK,
             purpose="pillar",
             timeout_s=timeout_s,
         )
@@ -1363,7 +1499,6 @@ class BlockWork:
         target_y: int,
         *,
         current_pos: Position | None = None,
-        context: BreakContext | str = BreakContext.DIRECT,
         scaffold_blocks: tuple[str, ...] | list[str] = DEFAULT_PILLAR_BLOCKS,
         timeout_s: float = 30.0,
         max_steps: int | None = None,
@@ -1371,7 +1506,10 @@ class BlockWork:
         """Ascend a vertical shaft to a target Y using guarded pillar-up steps."""
 
         origin = current_pos or _state_block_pos(self.body.get_state().pos)
-        if origin[1] >= target_y:
+        if origin[1] > target_y:
+            return ToolResult(False, "vertical_target_wrong_direction", False,
+                              metrics={"start_y": origin[1], "target_y": target_y, "steps_completed": 0})
+        if origin[1] == target_y:
             return ToolResult(
                 success=True,
                 reason="dig_up_target_reached",
@@ -1396,7 +1534,6 @@ class BlockWork:
         while current[1] < target_y and ascents_completed < step_budget:
             step_result = self.dig_up_one(
                 current_pos=current,
-                context=context,
                 scaffold_blocks=scaffold_blocks,
                 timeout_s=timeout_s,
             )
@@ -1474,141 +1611,12 @@ class BlockWork:
             },
         )
 
-    def egress_to_dry(
-        self,
-        *,
-        current_pos: Position | None = None,
-        timeout_s: float = 30.0,
-    ) -> ToolResult:
-        """Reach a nearby verified dry stand without altering terrain."""
-
-        if timeout_s <= 0:
-            raise ValueError("timeout_s must be positive")
-
-        origin = current_pos or _state_block_pos(self.body.get_state().pos)
-        initial_stand = self._standable_feet_at(origin)
-        if isinstance(initial_stand, ToolResult):
-            return _with_metric(initial_stand, "egress_to_dry", {"origin": list(origin)})
-        if initial_stand["standable"]:
-            return ToolResult(
-                success=True,
-                reason="dry_stand",
-                can_retry=False,
-                metrics={
-                    "origin": list(origin),
-                    "final_pos": list(origin),
-                    "initial_stand": initial_stand,
-                    "terminal_stand": initial_stand,
-                    "navigation": None,
-                },
-            )
-        if not _stand_has_liquid_contact(initial_stand):
-            # This is not an aquatic egress.  Yield the typed physical
-            # precondition so the caller can compose the existing bounded
-            # ASCEND objective; hiding that composition here selected a
-            # pure-aquatic profile even for unsupported underground shafts.
-            return ToolResult(
-                success=False,
-                reason="dry_egress_not_liquid",
-                can_retry=True,
-                next_suggestion="run one bounded vertical egress before resuming the same objective",
-                metrics={"origin": list(origin), "initial_stand": initial_stand},
-            )
-
-        egress_domain = self._find_surface_egress_domain(
-            origin,
-            radius=self.SURFACE_EGRESS_RADIUS,
-            y_below=self.SURFACE_EGRESS_Y_BELOW,
-            y_above=self.SURFACE_EGRESS_Y_ABOVE,
-            max_candidates=self.SURFACE_EGRESS_GOAL_LIMIT,
-        )
-        if isinstance(egress_domain, ToolResult):
-            return _with_metric(
-                egress_domain,
-                "egress_to_dry",
-                {"origin": list(origin), "initial_stand": initial_stand},
-            )
-        egress_candidates = tuple(tuple(entry["feet_pos"]) for entry in egress_domain["candidates"])
-        metrics: dict[str, object] = {
-            "origin": list(origin),
-            "initial_stand": initial_stand,
-            "domain": egress_domain,
-            "navigation": None,
-        }
-        if not egress_candidates:
-            return ToolResult(
-                success=False,
-                reason="dry_egress_unavailable",
-                can_retry=True,
-                next_suggestion="choose another resource domain after the bounded dry-shore read",
-                metrics=metrics,
-            )
-        if self.navigator is None:
-            return ToolResult(
-                success=False,
-                reason="dry_egress_navigation_missing",
-                can_retry=True,
-                next_suggestion="attach the shared navigation process before requesting a dry egress",
-                metrics=metrics,
-            )
-
-        from minebot.body.navigation import NavigationRunConfig, aquatic_navigation_config
-
-        egress_goal = GoalComposite(tuple(GoalNear(candidate, radius=0) for candidate in egress_candidates))
-        navigation = self.navigator.navigate_to(
-            egress_goal,
-            break_context=BreakContext.TRAVEL,
-            config=aquatic_navigation_config(
-                NavigationRunConfig(segment_timeout_s=timeout_s, survival_recovery=True)
-            ),
-            arrival_radius=0.25,
-        )
-        selected_goal = _selected_surface_goal(navigation, egress_candidates)
-        metrics.update(
-            {
-                "selected_goal": list(selected_goal),
-                "navigation_goal": egress_goal.payload(),
-                "navigation": navigation.to_payload(),
-            }
-        )
-        if not navigation.success:
-            return ToolResult(
-                success=False,
-                reason=f"dry_egress_failed:{navigation.reason}",
-                can_retry=navigation.can_retry,
-                next_suggestion=navigation.next_suggestion,
-                metrics=metrics,
-            )
-
-        final_pos = _state_block_pos(self.body.get_state().pos)
-        terminal_stand = self._standable_feet_at(final_pos)
-        metrics["final_pos"] = list(final_pos)
-        metrics["terminal_stand"] = (
-            terminal_stand.to_payload() if isinstance(terminal_stand, ToolResult) else terminal_stand
-        )
-        if isinstance(terminal_stand, ToolResult) or not terminal_stand["standable"]:
-            return ToolResult(
-                success=False,
-                reason="dry_egress_verification_failed",
-                can_retry=True,
-                next_suggestion="rescan a dry shore domain from authoritative world facts",
-                metrics=metrics,
-            )
-        return ToolResult(
-            success=True,
-            reason="dry_egress_reached",
-            can_retry=False,
-            metrics=metrics,
-        )
-
     def go_to_surface(
         self,
         *,
         current_pos: Position | None = None,
-        context: BreakContext | str = BreakContext.DIRECT,
         scaffold_blocks: tuple[str, ...] | list[str] = DEFAULT_PILLAR_BLOCKS,
         timeout_s: float = 30.0,
-        max_steps: int | None = None,
         surface_scan_height: int = 96,
         surface_scan_radius: int = 1,
         world_top_y: int = 320,
@@ -1630,73 +1638,37 @@ class BlockWork:
         if world_top_y < -64:
             raise ValueError("world_top_y must be realistic")
 
-        requested_origin = current_pos or _state_block_pos(self.body.get_state().pos)
+        body_state = self.body.get_state()
+        requested_origin = current_pos or _state_block_pos(body_state.pos)
         origin = requested_origin
-        surface_egress: dict[str, object] | None = None
-        surface_egress_needs_governed_mobility = False
-        initial = self._surface_candidate_at(origin, world_top_y=world_top_y)
-        if isinstance(initial, ToolResult):
-            return _with_metric(initial, "go_to_surface", {"origin": list(origin)})
-        if _surface_terminal_verified(initial) and not require_mobility_egress:
+        surface_fact = _client_surface_fact(body_state)
+        sky = surface_fact.get("sky")
+        if _terrain_reached(surface_fact) and not require_mobility_egress:
             return ToolResult(
-                success=True,
-                reason="surface_reached",
-                can_retry=False,
-                metrics={
-                    "origin": list(origin),
-                    "target_surface": list(origin),
-                    "selected_goal": list(origin),
-                    "final_pos": list(origin),
-                    "terminal_surface": initial,
-                    "terminal_surface_verified": True,
-                    "navigation": None,
-                },
+                success=True, reason="surface_reached", can_retry=False,
+                metrics={"origin": list(origin), "final_pos": list(origin),
+                         "surface": surface_fact, "verified_by": "client_surface_fact"},
             )
+        if sky == "none":
+            return ToolResult(
+                success=False, reason="dimension_has_no_sky", can_retry=False,
+                next_suggestion="use the reported ceiling and ground surface facts to choose a destination",
+                metrics={"origin": list(origin), "surface": surface_fact},
+            )
+        if sky not in {"open", "blocked"}:
+            return _surface_fact_unknown(surface_fact, {"origin": list(origin)})
+        surface_egress: dict[str, object] | None = None
+        surface_egress_needs_swim = False
+        stand = self._standable_feet_at(origin)
+        if isinstance(stand, ToolResult):
+            return _with_metric(stand, "go_to_surface", {"origin": list(origin)})
 
         from minebot.body.navigation import NavigationRunConfig
 
-        if _surface_requires_lateral_egress(initial):
-            egress = self.egress_to_dry(current_pos=origin, timeout_s=timeout_s)
-            surface_egress = {"required": True, **dict(egress.metrics or {})}
-            if not egress.success:
-                surface_egress_needs_governed_mobility = navigation_surface_egress_fallback_allowed(
-                    egress.reason
-                )
-                if not surface_egress_needs_governed_mobility:
-                    return ToolResult(
-                        success=False,
-                        reason=f"surface_egress_failed:{egress.reason}",
-                        can_retry=egress.can_retry,
-                        next_suggestion=egress.next_suggestion,
-                        metrics={"origin": list(requested_origin), "surface_egress": surface_egress},
-                    )
-                surface_egress["fallback"] = "surface_domain_governed_mobility"
-            else:
-                origin = _state_block_pos(self.body.get_state().pos)
-                initial = self._surface_candidate_at(origin, world_top_y=world_top_y)
-                if isinstance(initial, ToolResult):
-                    return _with_metric(
-                        initial,
-                        "go_to_surface",
-                        {"origin": list(requested_origin), "surface_egress": surface_egress},
-                    )
-                if _surface_terminal_verified(initial) and not require_mobility_egress:
-                    return ToolResult(
-                        success=True,
-                        reason="surface_reached",
-                        can_retry=False,
-                        metrics={
-                            "origin": list(requested_origin),
-                            "surface_origin": list(origin),
-                            "target_surface": list(origin),
-                            "selected_goal": list(origin),
-                            "final_pos": list(origin),
-                            "terminal_surface": initial,
-                            "terminal_surface_verified": True,
-                            "surface_egress": surface_egress,
-                            "navigation": None,
-                        },
-                    )
+        if _stand_has_liquid_contact(stand):
+            # In water the surface is swum to; no shore is climbed out onto first.
+            surface_egress = {"required": True, "fallback": "surface_domain_swim"}
+            surface_egress_needs_swim = True
 
         scaffold_counts = _inventory_counts_from_body(self.body)
         if isinstance(scaffold_counts, ToolResult):
@@ -1736,6 +1708,8 @@ class BlockWork:
                     "surface_capability": surface_capability,
                 },
             )
+        # The current cell has not established access to the surrounding terrain.
+        domain = {**domain, "candidates": [entry for entry in domain["candidates"] if tuple(entry["feet_pos"]) != origin]}
         lateral_domain: dict[str, object] | None = None
         if surface_egress is not None or require_mobility_egress:
             lateral = self._find_lateral_surface_domain(
@@ -1841,35 +1815,18 @@ class BlockWork:
                 },
             )
 
-        mutation_budget = max_steps if max_steps is not None else max(1, surface_scan_height)
         goal = GoalComposite(tuple(GoalNear(candidate, radius=0) for candidate in candidates))
-        if require_mobility_egress and not surface_egress_needs_governed_mobility:
+        navigation_config = NavigationRunConfig(
+            segment_timeout_s=timeout_s,
+            survival_recovery=True,
+            scaffold_blocks=tuple(scaffold_blocks),
+        )
+        if require_mobility_egress or surface_egress_needs_swim:
             from minebot.body.navigation import aquatic_navigation_config
 
-            navigation_config = aquatic_navigation_config(
-                NavigationRunConfig(segment_timeout_s=timeout_s, survival_recovery=True)
-            )
-        else:
-            navigation_config = NavigationRunConfig(
-                segment_timeout_s=timeout_s,
-                survival_recovery=True,
-                allow_break=True,
-                max_break_steps=mutation_budget,
-                allow_place=True,
-                max_place_steps=mutation_budget,
-                allow_pillar=True,
-                max_pillar_steps=mutation_budget,
-                allow_downward=False,
-                max_downward_steps=0,
-                scaffold_blocks=tuple(scaffold_blocks),
-            )
-            if surface_egress_needs_governed_mobility:
-                from minebot.body.navigation import governed_mobility_navigation_config
-
-                navigation_config = governed_mobility_navigation_config(navigation_config)
+            navigation_config = aquatic_navigation_config(navigation_config)
         navigation = self.navigator.navigate_to(
             goal,
-            break_context=BreakContext(context),
             config=navigation_config,
             arrival_radius=0.25,
         )
@@ -1894,73 +1851,43 @@ class BlockWork:
                 },
             )
 
-        final_pos = _state_block_pos(self.body.get_state().pos)
-        terminal = self._surface_candidate_at(final_pos, world_top_y=world_top_y)
-        if isinstance(terminal, ToolResult):
-            return _with_metric(
-                terminal,
-                "go_to_surface",
-                {
-                    "origin": list(requested_origin),
-                    "surface_origin": list(origin),
-                    "target_surface": list(selected_goal),
-                    "selected_goal": list(selected_goal),
-                    "surface_domain": domain,
-                    "surface_lateral_domain": lateral_domain,
-                    "navigation": navigation.to_payload(),
-                    "surface_egress": surface_egress,
-                    "surface_capability": surface_capability,
-                },
-            )
-        terminal_verified = final_pos in candidates and _surface_terminal_verified(terminal)
-        if not terminal_verified:
+        final_state = self.body.get_state()
+        final_pos = _state_block_pos(final_state.pos)
+        terminal_fact = _client_surface_fact(final_state)
+        metrics = {
+            "origin": list(requested_origin),
+            "surface_origin": list(origin),
+            "target_surface": list(selected_goal),
+            "selected_goal": list(selected_goal),
+            "final_pos": list(final_pos),
+            "surface_domain": domain,
+            "surface_lateral_domain": lateral_domain,
+            "surface": terminal_fact,
+            "verified_by": "client_surface_fact",
+            "navigation_goal": goal.payload(),
+            "navigation": navigation.to_payload(),
+            "surface_egress": surface_egress,
+            "surface_capability": surface_capability,
+        }
+        terminal_sky = terminal_fact.get("sky")
+        if _terrain_reached(terminal_fact):
+            return ToolResult(success=True, reason="surface_reached", can_retry=False, metrics=metrics)
+        if terminal_sky in {"open", "blocked", "none"}:
             return ToolResult(
                 success=False,
-                reason="surface_verification_failed",
+                reason="surface_not_reached",
                 can_retry=True,
-                next_suggestion="re-sync the body state or continue with a broader surface-search fallback",
-                metrics={
-                    "origin": list(requested_origin),
-                    "surface_origin": list(origin),
-                    "target_surface": list(selected_goal),
-                    "selected_goal": list(selected_goal),
-                    "final_pos": list(final_pos),
-                    "surface_domain": domain,
-                    "surface_lateral_domain": lateral_domain,
-                    "terminal_surface": terminal,
-                    "navigation_goal": goal.payload(),
-                    "navigation": navigation.to_payload(),
-                    "surface_egress": surface_egress,
-                    "surface_capability": surface_capability,
-                },
+                next_suggestion="the landing does not confirm access to surrounding ground; inspect surface and nearby stands",
+                metrics=metrics,
             )
-
-        return ToolResult(
-            success=True,
-            reason="surface_reached",
-            can_retry=False,
-            metrics={
-                "origin": list(requested_origin),
-                "surface_origin": list(origin),
-                "target_surface": list(selected_goal),
-                "selected_goal": list(selected_goal),
-                "final_pos": list(final_pos),
-                "surface_domain": domain,
-                "surface_lateral_domain": lateral_domain,
-                "terminal_surface": terminal,
-                "terminal_surface_verified": True,
-                "navigation_goal": goal.payload(),
-                "navigation": navigation.to_payload(),
-                "surface_egress": surface_egress,
-                "surface_capability": surface_capability,
-            },
-        )
+        return _surface_fact_unknown(terminal_fact, metrics)
 
     def search_for_block(
         self,
         *,
         block_types: tuple[str, ...],
         search_radius: int = 16,
+        y_radius: int | None = None,
         interaction_radius: float = 4.5,
         timeout_s: float = 15.0,
         find_limit: int = 32,
@@ -1999,6 +1926,7 @@ class BlockWork:
             limit=find_limit,
             max_pages=max(1, int(max_pages)),
             timeout_s=timeout_s,
+            y_radius=y_radius,
             not_found_reason="search_block_not_found",
         )
         if isinstance(search, ToolResult):
@@ -2009,24 +1937,25 @@ class BlockWork:
         target_center = (target.pos[0] + 0.5, target.pos[1] + 0.5, target.pos[2] + 0.5)
         state = self.body.get_state()
         initial_distance = dist(state.pos, target_center)
+        candidate_facts = [
+            {"pos": list(candidate.pos), "type": candidate.block_type, "distance": candidate.distance,
+             **candidate.cell_facts}
+            for candidate in targets
+        ]
+        search_radius, y_radius = block_search_radii(search_radius, y_radius)
         context = {
             "block_types": list(block_types),
             "search_radius": search_radius,
+            "y_radius": y_radius,
             "interaction_radius": interaction_radius,
             "find_limit": find_limit,
             "max_pages": max(1, int(max_pages)),
-            "target": {
-                "pos": list(target.pos),
-                "type": target.block_type,
-                "distance": target.distance,
-            },
-            "candidates": [
-                {"pos": list(candidate.pos), "type": candidate.block_type, "distance": candidate.distance}
-                for candidate in targets
-            ],
+            "target": candidate_facts[0],
+            "candidates": candidate_facts,
             "truncated": search.truncated,
             "uncertainty": list(search.uncertainty),
             "pages_read": search.pages_read,
+            **({'coverage': search.coverage} if search.coverage else {}),
             "total_matches": search.total_matches,
             "budget_exhausted": search.budget_exhausted,
             "line_of_sight_verified": False,
@@ -2135,100 +2064,6 @@ class BlockWork:
             "constructible_allowed": allow_constructible,
         }
 
-    def _find_surface_egress_domain(
-        self,
-        origin: Position,
-        *,
-        radius: int,
-        y_below: int,
-        y_above: int,
-        max_candidates: int,
-    ) -> dict[str, object] | ToolResult:
-        y_min = origin[1] - y_below
-        y_max = origin[1] + y_above
-        columns = tuple(
-            (origin[0] + dx, origin[2] + dz)
-            for dx in range(-radius, radius + 1)
-            for dz in range(-radius, radius + 1)
-            if dx * dx + dz * dz <= radius * radius
-        )
-        scan_positions = tuple(
-            (x, y, z)
-            for x, z in columns
-            for y in range(y_min - 1, y_max + 2)
-        )
-        try:
-            facts = read_block_facts(self.body, scan_positions, failure_label="surface_egress")
-        except ValueError as exc:
-            return ToolResult(
-                success=False,
-                reason="surface_egress_world_read_failed",
-                can_retry=True,
-                next_suggestion="retry the bounded shore-domain read before surface navigation",
-                metrics={"origin": list(origin), "error": str(exc)},
-            )
-
-        def fact_at(pos: Position) -> PerceptionResult | None:
-            return facts.get(pos)
-
-        candidates: list[dict[str, object]] = []
-        for x, z in columns:
-            for y in range(y_min, y_max + 1):
-                feet_pos = (x, y, z)
-                head_pos = (x, y + 1, z)
-                support_pos = (x, y - 1, z)
-                feet = fact_at(feet_pos)
-                head = fact_at(head_pos)
-                support = fact_at(support_pos)
-                if feet is None or head is None or support is None:
-                    continue
-                if not (
-                    _is_clear_perception(feet)
-                    and _is_clear_perception(head)
-                    and _is_solid_support_perception(support)
-                ):
-                    continue
-                water_adjacent = any(
-                    self._is_liquid_perception(fact)
-                    for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1))
-                    for fact in (
-                        fact_at((x + dx, y, z + dz)),
-                        fact_at((x + dx, y - 1, z + dz)),
-                    )
-                    if fact is not None
-                )
-                if not water_adjacent:
-                    continue
-                candidates.append(
-                    {
-                        "feet_pos": list(feet_pos),
-                        "head_pos": list(head_pos),
-                        "support_pos": list(support_pos),
-                        "support_block": _normalize_item(str(support.data.get("type") or "unknown")),
-                        "distance": dist(origin, feet_pos),
-                    }
-                )
-
-        candidates.sort(
-            key=lambda entry: (
-                float(entry["distance"]),
-                abs(int(entry["feet_pos"][1]) - origin[1]),
-                tuple(entry["feet_pos"]),
-            )
-        )
-        complete = len(candidates) <= max_candidates
-        return {
-            "candidates": candidates[:max_candidates],
-            "candidate_count": len(candidates),
-            "complete": complete,
-            "exhaustion_reason": None if complete else "surface_egress_goal_limit",
-            "radius": radius,
-            "y_min": y_min,
-            "y_max": y_max,
-            "scanned_cells": len(scan_positions),
-            "max_candidates": max_candidates,
-        }
-
     def _find_lateral_surface_domain(
         self,
         origin: Position,
@@ -2254,7 +2089,7 @@ class BlockWork:
             "feet_not_clear": 0,
             "head_not_clear": 0,
             "support_not_solid": 0,
-            "support_governance": 0,
+            "support_hurts": 0,
         }
         for sample in sampled:
             fact = facts[(sample["x"], sample["z"])]
@@ -2305,14 +2140,11 @@ class BlockWork:
             for entry in tier:
                 evaluated += 1
                 tier_evaluated += 1
-                support_pos = tuple(entry["support_pos"])
-                decision = self.governance.can_stand(support_pos, str(entry["support_block"]))
-                entry["support_legality"] = _decision_payload(decision)
                 entry["sky_exposure"] = {"exposed": True, "source": "surface_heightmap"}
                 entry["support_mode"] = "natural"
-                entry["candidate"] = decision.allowed
+                entry["candidate"] = str(entry["support_block"]) not in HURTING_BLOCKS
                 if not entry["candidate"]:
-                    rejection_counts["support_governance"] += 1
+                    rejection_counts["support_hurts"] += 1
                     continue
                 tier_candidates.append(entry)
                 if len(tier_candidates) >= max_candidates:
@@ -2453,17 +2285,10 @@ class BlockWork:
                 check["reason"] = "already_clear"
                 checks.append(check)
                 continue
-            decision = self.governance.can_break(pos, block_type, BreakContext.DIRECT)
-            check["legality"] = _decision_payload(decision)
-            check["clearable"] = decision.allowed
+            check["clearable"] = block_type not in _UNBREAKABLE
             checks.append(check)
-            if not decision.allowed:
-                return {
-                    "constructible": False,
-                    "reason": f"blocked:{decision.reason}",
-                    "stand": stand,
-                    "checks": checks,
-                }
+            if not check["clearable"]:
+                return {"constructible": False, "reason": "unbreakable_in_column", "stand": stand, "checks": checks}
 
         sky = self.sky_exposed((ascent_origin[0], target_y, ascent_origin[2]), world_top_y=world_top_y)
         if isinstance(sky, ToolResult):
@@ -2504,17 +2329,10 @@ class BlockWork:
                 check["reason"] = "already_clear"
                 checks.append(check)
                 continue
-            decision = self.governance.can_break(pos, block_type, BreakContext.DIRECT)
-            check["legality"] = _decision_payload(decision)
-            check["clearable"] = decision.allowed
+            check["clearable"] = block_type not in _UNBREAKABLE
             checks.append(check)
-            if not decision.allowed:
-                return {
-                    "constructible": False,
-                    "reason": f"blocked:{decision.reason}",
-                    "stand": stand,
-                    "checks": checks,
-                }
+            if not check["clearable"]:
+                return {"constructible": False, "reason": "unbreakable_in_column", "stand": stand, "checks": checks}
 
         sky = self.sky_exposed((ascent_origin[0], target_y, ascent_origin[2]), world_top_y=world_top_y)
         if isinstance(sky, ToolResult):
@@ -2554,13 +2372,11 @@ class BlockWork:
         if failed is not None:
             return failed
 
-        support_type = str(below.data.get("type") or "unknown")
-        support_legality = self.governance.can_stand(below_pos, support_type)
         sky = self.sky_exposed(feet_pos, world_top_y=world_top_y)
         if isinstance(sky, ToolResult):
             return sky
 
-        return self._surface_candidate_payload(feet_pos, head_pos, below_pos, feet, head, below, support_legality, sky)
+        return self._surface_candidate_payload(feet_pos, head_pos, below_pos, feet, head, below, sky)
 
     def _surface_candidate_at_fallback(
         self,
@@ -2583,13 +2399,11 @@ class BlockWork:
         if failed is not None:
             return failed
 
-        support_type = str(below.data.get("type") or "unknown")
-        support_legality = self.governance.can_stand(below_pos, support_type)
         sky = self.sky_exposed(feet_pos, world_top_y=world_top_y)
         if isinstance(sky, ToolResult):
             return sky
 
-        return self._surface_candidate_payload(feet_pos, head_pos, below_pos, feet, head, below, support_legality, sky)
+        return self._surface_candidate_payload(feet_pos, head_pos, below_pos, feet, head, below, sky)
 
     def _surface_candidate_payload(
         self,
@@ -2599,7 +2413,6 @@ class BlockWork:
         feet: PerceptionResult,
         head: PerceptionResult,
         below: PerceptionResult,
-        support_legality,
         sky: dict[str, object],
     ) -> dict[str, object]:
         support_type = str(below.data.get("type") or "unknown")
@@ -2608,7 +2421,7 @@ class BlockWork:
                 _is_clear_perception(feet)
                 and _is_clear_perception(head)
                 and _is_solid_support_perception(below)
-                and support_legality.allowed
+                and _normalize_item(support_type) not in HURTING_BLOCKS
                 and sky["exposed"]
             ),
             "feet_pos": list(feet_pos),
@@ -2618,14 +2431,13 @@ class BlockWork:
             "feet_state": str(feet.data.get("state") or "UNKNOWN"),
             "head_state": str(head.data.get("state") or "UNKNOWN"),
             "support_state": str(below.data.get("state") or "UNKNOWN"),
-            "support_legality": _decision_payload(support_legality),
             "sky_exposure": sky,
         }
 
     def sky_exposed(self, feet_pos: Position, *, world_top_y: int) -> dict[str, object] | ToolResult:
         """Return whether the column above ``feet_pos`` is truly sky exposed.
 
-        This is the public P1.3 primitive: one bounded authoritative batch read
+        One bounded authoritative batch read
         replaces the old per-cell upward walk. The returned payload is reused by
         `go_to_surface` and other surface-search helpers.
         """
@@ -2692,7 +2504,7 @@ class BlockWork:
             )
         result = self.navigator.navigate_to(
             pos,
-            break_context=BreakContext.TRAVEL,
+            timeout_s=remaining_s(timeout_s),
         )
         if result.success:
             return None
@@ -2704,31 +2516,60 @@ class BlockWork:
             metrics={"target": list(pos), "navigation": result.to_payload()},
         )
 
+    def _placement_site(self, pos: Position) -> tuple[PerceptionResult, bool, dict[Position, PerceptionResult]]:
+        # One native snapshot replaces the single-cell read. Only proven empty
+        # neighbours let us defer a placement until a touching block lands.
+        if getattr(self.body, "max_block_cells_per_snapshot", 0):
+            x, y, z = pos
+            neighbours = ((x - 1, y, z), (x + 1, y, z), (x, y - 1, z), (x, y + 1, z), (x, y, z - 1), (x, y, z + 1))
+            try:
+                facts = read_block_facts(self.body, (pos, *neighbours))
+            except ValueError:
+                pass
+            else:
+                before = facts[pos]
+                if all(_normalize_item(str(f.data.get("type"))) in AIR_TYPES
+                       for f in facts.values()):
+                    return before, True, facts
+                return before, False, facts
+        before = self.body.perceive("blockAt", {"x": pos[0], "y": pos[1], "z": pos[2]})
+        return before, False, {}
+
     def place_block(
         self,
         pos: Position,
         block_type: str,
         *,
         face: str | None = None,
-        context: PlaceContext | str = PlaceContext.WORK,
         purpose: str = "scaffold",
         allow_replace_liquid: bool = False,
         timeout_s: float = 30.0,
+        _just_read: PerceptionResult | None = None,
+        _protect: tuple[Position, ...] = (),
     ) -> ToolResult:
-        target_block = self.body.perceive("blockAt", {"x": pos[0], "y": pos[1], "z": pos[2]})
+        if _just_read is None:
+            target_block, unsupported, site = self._placement_site(pos)
+            if unsupported:
+                return ToolResult(False, "placement_support_missing", can_retry=True,
+                                  next_suggestion=_missing_support(self.body, pos, block_type, face=face) or
+                                  "All six neighbours are air. Place a touching support first.",
+                                  metrics={"target": list(pos), "block_type": block_type,
+                                           "block_before": target_block.data["type"], "dispatched": False})
+        else:
+            target_block, site = _just_read, {}
         failed = _perception_failure(target_block)
         if failed is not None:
             return failed
 
         target_state = str(target_block.data.get("state") or "UNKNOWN")
         target_type = str(target_block.data.get("type") or "unknown")
-        replacing_liquid = allow_replace_liquid and self._is_liquid_perception(target_block)
+        replacing_liquid = allow_replace_liquid and _is_liquid_type(target_block)
         if target_state != "CLEAR" and not replacing_liquid:
             return ToolResult(
                 success=False,
                 reason="place_denied:target_occupied",
                 can_retry=False,
-                next_suggestion="choose an empty target position or mine the target first if governance allows it",
+                next_suggestion=f"{list(pos)} contains {target_type} ({target_state}). Choose another cell or explicitly clear it first.",
                 metrics={
                     "target": list(pos),
                     "block_type": block_type,
@@ -2737,18 +2578,16 @@ class BlockWork:
                 },
             )
 
-        collision = _placement_collision(self.body.get_state().pos, pos, purpose=purpose)
+        # A torch or a sign has nothing to collide with: it goes into the Body's own cell.
+        collision = None if hangs_in_cell(block_type) else _placement_collision(
+            self.body.get_state().pos, pos, purpose=purpose)
         if collision is not None:
             # A player standing where the block goes steps aside first. The
-            # Agent was handed this three times in one evening (2026-10-18).
-            stepped = self._step_aside(pos, timeout_s=timeout_s)
+            # Agent was otherwise handed this again and again.
+            stepped = self._step_aside(pos, timeout_s=timeout_s, protect=_protect)
             collision = _placement_collision(self.body.get_state().pos, pos, purpose=purpose)
             if collision is not None:
                 return replace(collision, metrics={**(collision.metrics or {}), "step_aside": stepped})
-
-        decision = self.governance.can_place(pos, block_type, context, self.body.bot_name)
-        if not decision.allowed:
-            return _denied_result("place_denied", pos, block_type, decision)
 
         action = Action.create(
             "placeBlock",
@@ -2756,11 +2595,9 @@ class BlockWork:
                 "target": list(pos),
                 "block_type": block_type,
                 "face": face or "auto",
-                "context": PlaceContext(context).value,
                 "purpose": purpose,
                 "replace_liquid": replacing_liquid,
                 "timeout_ticks": _seconds_to_ticks(timeout_s),
-                "legality": _decision_payload(decision),
             },
         )
         action = action_with_timeout(action, timeout_s)
@@ -2771,56 +2608,333 @@ class BlockWork:
 
         terminal = self.body.await_action_terminal(action.id, timeout_s=action_wait_timeout_s(action))
         result = terminal_event_to_tool_result(terminal)
-        if result.success:
-            self.governance.record_bot_placement(pos, block_type, purpose, self.body.bot_name)
         metrics = dict(result.metrics or {})
-        if result.reason == "placement_target_missed":
-            recorded: list[list[int]] = []
-            for raw in metrics.get("observed_placements") or []:
-                if not isinstance(raw, (list, tuple)) or len(raw) < 3:
-                    continue
-                actual = (int(raw[0]), int(raw[1]), int(raw[2]))
-                if actual == pos:
-                    continue
-                self.governance.record_bot_placement(actual, block_type, purpose, self.body.bot_name)
-                recorded.append(list(actual))
-            metrics["recorded_unintended_placements"] = recorded
+        # The placement's receipt: known only on the client's own terminal; landed when it placed the block, or its
+        # confirmed edits name the target cell.
+        lost = metrics.get("terminal_source") == "python_transport" or bool(metrics.get("control_unknown"))
+        edits = (metrics.get("world_edit_receipt") or {}).get("edits") or ()
+        landed = result.success or any(
+            isinstance(edit, dict) and list(edit.get("pos") or [edit.get(axis) for axis in "xyz"]) == list(pos)
+            for edit in edits)
+        report("place_settled", target=list(pos), block_type=block_type, complete=not lost,
+               landed=None if lost else landed, reason=result.reason)
         metrics.setdefault("target", list(pos))
         metrics.setdefault("block_type", block_type)
         # The ownership ledger keeps the purpose with the block (scaffold may go).
         metrics.setdefault("purpose", purpose)
         metrics.setdefault("block_before", target_type)
-        metrics["legality"] = _decision_payload(decision)
+        advice = _placement_change(result.reason, pos, block_type) or {
+            "placement_top_above_eyes": (
+                f"Top face at Y={pos[1]} is above eye level. Gain elevation beside X={pos[0]}, Z={pos[2]} "
+                f"(feet Y={pos[1] - 1} or higher, within reach), or supply a side support."),
+            "placement_support_missing": "No support for this face. Place a touching support first or change the requested face.",
+            "placement_face_obstructed": "No reachable view of the requested face. Check the obstruction or choose another support.",
+        }.get(result.reason)
+        if result.reason == "not_in_inventory" and (held := _held_blocks(self.body)):
+            advice = f"Unavailable during placement: {block_type}.{held}"
+        if result.reason in {"placement_support_missing", "placement_face_obstructed"}:
+            if face in _FACE_NORMALS:
+                support = [v - delta for v, delta in zip(pos, _FACE_NORMALS[face])]
+                metrics["requested_support"] = support
+                advice = (f"face={face} needs a clear view of support at {support}. "
+                          "Omit face to try any visible support.")
+            # A solid neighbour in the original snapshot does not prove click access.
+            sides = []
+            for side, normal in _FACE_NORMALS.items():
+                cell = tuple(v - d for v, d in zip(pos, normal))
+                if cell in site and site[cell].data.get("state") == "SOLID" and side != face:
+                    sides.append(f"{side} on {list(cell)}")
+            if sides:
+                advice += " Solid neighbours before placement: " + ", ".join(sides[:3]) + "."
         return ToolResult(
             success=result.success,
             reason=result.reason,
             can_retry=result.can_retry,
-            next_suggestion=result.next_suggestion,
+            next_suggestion=advice or result.next_suggestion,
             metrics=metrics,
         )
 
-    def _step_aside(self, pos: Position, *, timeout_s: float) -> dict[str, object]:
+    BUILD_CELLS_MAX = 4096
+    BUILD_BATCH = 128
+
+    def build_cells(
+        self,
+        cells: list[tuple[Position, str]] | tuple[tuple[Position, str], ...],
+        *,
+        purpose: str = "structure",
+        timeout_s: float = 120.0,
+    ) -> ToolResult:
+        """Bring each listed cell to its wanted block, air included, and say per cell what it took.
+
+        A cell already holding its block is done. A cell holding another block
+        is mined, then placed. A cell wanted empty is mined. Cells wanted empty
+        go first, so the work has room, then the blocks in the listed order, so
+        a block's support can come before it. If we later place a neighbour
+        of a missing or inaccessible face, try that placement once more. A failed cell
+        keeps its reason and work continues. The result is ok only when
+        a read of the world after the work finds every cell in its wanted state.
+        """
+        wanted = [((int(pos[0]), int(pos[1]), int(pos[2])), wanted_block(block)) for pos, block in cells]
+        if not wanted:
+            return ToolResult(False, "no_cells", can_retry=False, metrics={"cells": []})
+        if len(wanted) > self.BUILD_CELLS_MAX:
+            return ToolResult(
+                False, "too_many_cells", can_retry=False,
+                next_suggestion=f"split the list into calls of at most {self.BUILD_CELLS_MAX} cells",
+                metrics={"requested_cells": len(wanted), "max_cells": self.BUILD_CELLS_MAX})
+        # Walls, floors and beams naturally share corners. A blueprint
+        # describes final states, so only incompatible overlaps are errors.
+        design = {}
+        for pos, block in wanted:
+            first = design.setdefault(pos, block)
+            if first != block:
+                return ToolResult(False, "cell_listed_twice", can_retry=False,
+                                  next_suggestion=f"Choose one block for {list(pos)}: {first} or {block}. Nothing ran.",
+                                  metrics={"conflict": {"pos": list(pos), "blocks": [first, block]}})
+        wanted = list(design.items())
+        # A route between cells must not dismantle this design. Deliberate
+        # clearing/replacement still goes through mine_block on its target.
+        protect = tuple(design)  # Empty cells are part of the design too.
+        order = [cell for cell in wanted if cell[1] == "air"] + [cell for cell in wanted if cell[1] != "air"]
+        records: dict[Position, dict[str, object]] = {
+            pos: {"pos": list(pos), "wanted": block, "outcome": "failed", "reason": "not_reached_before_the_deadline"}
+            for pos, block in wanted}
+
+        def work() -> ToolResult:
+            # Stream the ordered design under one deadline. A later batch can
+            # supply support for a cell in any earlier batch.
+            pending = iter(order)
+            queue = deque()
+            waiting: dict[Position, str] = {}
+            observation = current_tool_observation()
+            totals = Counter()
+            failures: dict[Position, None] = {}
+            while True:
+                if not queue:
+                    queue.extend(islice(pending, self.BUILD_BATCH))
+                    if not queue:
+                        break
+                execution_checkpoint()
+                if remaining_s() <= 0:
+                    break
+                pos, block = queue.popleft()
+                record = records[pos]
+                if "new_neighbor" in record and record.get("reason") != "replacement_would_fall":
+                    # A later placement supplied a possible face. Recheck the
+                    # target through place_block. Never repeat the clearing.
+                    placed = self.place_block(pos, block, purpose=purpose, allow_replace_liquid=True, _protect=protect,
+                                              timeout_s=max(1.0, min(30.0, remaining_s())))
+                    if not placed.success:
+                        record["reason"] = f"place_failed:{placed.reason}"
+                    else:
+                        record["outcome"] = "replaced" if record.get("cleared_first") else "placed"
+                        record.pop("reason", None)
+                else:
+                    step = self._bring_cell(pos, block, purpose=purpose, protect=protect, design=design)
+                    record.pop("reason", None)
+                    record.update({k: v for k, v in step.items() if v is not None})
+                    if step.get("reason") in {
+                        "replacement_would_fall",
+                        "place_failed:placement_support_missing",
+                        "place_failed:placement_top_above_eyes",
+                        "place_failed:placement_face_obstructed",
+                    }:
+                        waiting[pos] = block
+                if observation:
+                    # Latest step per cell, distinct from final world verification.
+                    if pos in failures:
+                        totals["failed"] -= 1
+                        del failures[pos]
+                    totals[record["outcome"]] += 1
+                    if record["outcome"] == "failed":
+                        failures[pos] = None
+                    failed = next(reversed(failures), None)
+                    observation[1]({"construction_progress": {
+                        "expected_cells": len(wanted), "step_outcomes": dict(+totals),
+                        "last_cell": list(pos), "last_outcome": record["outcome"],
+                        **({"failed_cell": list(failed), "failure": str(records[failed]["reason"])[:80]}
+                           if failed is not None else {}),
+                    }})
+                if record["outcome"] in ("placed", "replaced"):
+                    for cell in tuple(waiting):
+                        if records[cell].get("reason") == "replacement_would_fall" and pos != _offset_pos(cell, (0, -1, 0)):
+                            continue
+                        if dist(pos, cell) == 1:
+                            records[cell]["new_neighbor"] = list(pos)
+                            queue.append((cell, waiting.pop(cell)))
+            return ToolResult(True, "cells_worked", False)
+
+        dimension = self.own_blocks.current_dimension() if self.own_blocks else None
+        run_with_deadline(float(timeout_s), work)
+        try:
+            facts = read_block_facts(self.body, tuple(pos for pos, _ in wanted), failure_label="build_cells")
+        except ValueError as exc:
+            return ToolResult(False, "world_verification_unavailable", can_retry=True,
+                              metrics={"cells": [records[pos] for pos, _ in wanted], "error": str(exc)[:200]})
+        for pos, block in wanted:
+            record = records[pos]
+            now = facts.get(pos)
+            now_type = _normalize_item(str(now.data.get("type") or "unknown")) if now is not None else "unknown"
+            record["now"] = now_type
+            holds = now is not None and _cell_holds(now, block)
+            record["holds"] = holds
+            if holds and record["outcome"] == "failed":
+                # The world says the cell is right though the step said otherwise.
+                record["outcome"] = ("already" if record.get("reason") == "not_reached_before_the_deadline"
+                                     else "cleared" if block == "air" else "placed")
+                record.pop("reason", None)
+            elif not holds and record["outcome"] != "failed":
+                record["reason"] = f"{record['outcome']}_but_cell_now_holds:{now_type}"
+                record["outcome"] = "failed"
+        if self.own_blocks and dimension and dimension == self.own_blocks.current_dimension():
+            for pos, block in wanted:
+                record = records[pos]
+                if record["holds"]:
+                    existing = record["outcome"] == "already" and block != "air" and purpose != "scaffold"
+                    self.own_blocks.confirm_existing(pos, block if existing else None, dimension=dimension)
+        listed = [records[pos] for pos, _ in wanted]
+        counts: dict[str, int] = {}
+        for record in listed:
+            counts[str(record["outcome"])] = counts.get(str(record["outcome"]), 0) + 1
+        not_held = [record for record in listed if not record["holds"]]
+        ok = not not_held
+        hint = "each failed cell names its reason; the other cells are as wanted"
+        if paired := next((row for row in not_held if "break_companion" in row), None):
+            hint = (f"Changing {paired['pos']} would also remove {paired['before']} at "
+                    f"{paired['break_companion']} in this design. Resolve the overlapping cells.")
+        elif falling := next((row for row in not_held if row.get("reason") == "replacement_would_fall"), None):
+            hint = (f"Left {falling['before']} at {falling['pos']} intact. {falling['wanted']} would fall. "
+                    "Support it from below or use a stable block. For a deliberate drop, clear the cell explicitly first.")
+        elif collision := next((row for row in not_held if row.get("body_head") is not None), None):
+            hint = (f"Target {collision['pos']} intersects the player. Feet {collision['body_feet']}, "
+                    f"head {collision['body_head']}. The first cell above the head is "
+                    f"{list(_offset_pos(tuple(collision['body_head']), (0, 1, 0)))}. Check the design or move clear.")
+        elif change := next((text for r in not_held if (text := _placement_change(
+                str(r.get("reason")).removeprefix("place_failed:"), r["pos"], r["wanted"]))), None):
+            hint = change
+        elif any(row.get("reason") == "place_failed:placement_top_above_eyes" for row in not_held):
+            hint = ("Some top faces were above eye level. Gain elevation beside the work with pillar_up or stairs, "
+                    "or extend from a visible side face. Check footing after interruptions.")
+        elif missing := next((row for row in not_held
+                              if row.get("reason") == "place_failed:placement_support_missing"), None):
+            hint = _missing_support(self.body, tuple(missing["pos"]), missing["wanted"],
+                                    reserved=design) or hint
+        # Missing stock on the first course can leave later cells without faces.
+        # Count unfinished design cells, never infer an item deficit from them.
+        absent = {r["wanted"] for r in not_held if r.get("reason") == "place_failed:not_in_inventory"}
+        if absent:
+            pending = Counter(r["wanted"] for r in not_held if r["wanted"] in absent)
+            names = ", ".join(f"{name} ({n} unfinished cell{'s' if n != 1 else ''})"
+                              for name, n in pending.most_common(4))
+            more = f" and {len(pending) - 4} more types" if len(pending) > 4 else ""
+            hint = f"Unavailable during placement: {names}{more}.{_held_blocks(self.body)} {hint}"
+        return ToolResult(
+            ok, "cells_hold" if ok else "cells_not_held", can_retry=not ok,
+            next_suggestion=None if ok else hint,
+            metrics={"cells": listed, "outcomes": counts, "not_held": [
+                {"pos": record["pos"], "wanted": record["wanted"], "now": record["now"],
+                 "reason": record.get("reason")} for record in not_held]},
+        )
+
+    def _bring_cell(self, pos: Position, block: str, *, purpose: str, design: dict[Position, str],
+                    protect: tuple[Position, ...]) -> dict[str, object]:
+        """One cell to its wanted block: already, placed, replaced, cleared or failed with the reason."""
+        # A slow but valid break must finish in one hold. The enclosing
+        # build deadline already bounds mining and includes interruption.
+        step_s = remaining_s()
+        if block == "air":
+            before = self.body.perceive("blockAt", {"x": pos[0], "y": pos[1], "z": pos[2]})
+        else:
+            before, unsupported, _ = self._placement_site(pos)
+            if unsupported:
+                return {"before": _normalize_item(str(before.data["type"])), "outcome": "failed",
+                        "reason": "place_failed:placement_support_missing"}
+        failed = _perception_failure(before)
+        if failed is not None:
+            return {"outcome": "failed", "reason": failed.reason}
+        before_type = _normalize_item(str(before.data.get("type") or "unknown"))
+        fact: dict[str, object] = {"before": before_type}
+        if _cell_holds(before, block):
+            return {**fact, "outcome": "already", "reason": None}
+        # Either half can remove the other. Keep a matching design cell
+        # intact while allowing explicit removal of the entire pair.
+        other = before.data.get("break_companion")
+        if isinstance(other, (list, tuple)) and design.get(tuple(other)) == before_type:
+            return {**fact, "outcome": "failed", "reason": f"would_break_paired_{before_type}",
+                    "break_companion": list(other)}
+        liquid = self._is_liquid_perception(before)
+        if block == "air":
+            if liquid:
+                return {**fact, "outcome": "failed", "reason": f"liquid_in_cell:{before_type}"}
+            mined = self.mine_block(pos, timeout_s=step_s, _protect=protect)
+            if not mined.success:
+                return {**fact, "outcome": "failed", "reason": f"mine_failed:{mined.reason}"}
+            return {**fact, "outcome": "cleared", "reason": None}
+        # Never dismantle a cell for a known missing replacement. Re-read
+        # after each handoff or pickup, without carrying a shortage across cells.
+        stock = self.body.get_state().inventory_usable
+        if stock is not None and stock.get(block, 0) <= 0:
+            return {**fact, "outcome": "failed", "reason": "place_failed:not_in_inventory"}
+        outcome = "placed"
+        if not liquid and not _is_clear_perception(before):
+            # A design asks for a block to stay here. A side face enables
+            # clicking but cannot hold a falling replacement over a void.
+            if _gravity_block(block):
+                floor_cell = _offset_pos(pos, (0, -1, 0))
+                below = self.body.perceive("blockAt", _block_params(floor_cell))
+                if (failed := _perception_failure(below)) is not None:
+                    return {**fact, "outcome": "failed", "reason": failed.reason}
+                if _normalize_item(str(below.data.get("type"))) in AIR_TYPES:
+                    return {**fact, "outcome": "failed", "reason": "replacement_would_fall"}
+            mined = self.mine_block(pos, timeout_s=step_s, _protect=protect)
+            if not mined.success:
+                return {**fact, "outcome": "failed", "reason": f"could_not_clear_{before_type}:{mined.reason}"}
+            outcome = "replaced"
+        # Use the read immediately above when no action intervened. A mine,
+        # a later retry and final verification all need fresh observations.
+        placed = self.place_block(pos, block, purpose=purpose, allow_replace_liquid=True, _protect=protect,
+                                  _just_read=before if outcome == "placed" else None,
+                                  timeout_s=max(1.0, min(30.0, remaining_s())))
+        if not placed.success:
+            if placed.reason == "place_denied:body_collision":
+                fact.update({k: placed.metrics[k] for k in ("body_feet", "body_head")})
+            return {**fact, "outcome": "failed", "reason": f"place_failed:{placed.reason}",
+                    **({"cleared_first": True} if outcome == "replaced" else {})}
+        return {**fact, "outcome": outcome, "reason": None}
+
+    def _step_aside(self, pos: Position, *, timeout_s: float, protect: tuple[Position, ...]) -> dict[str, object]:
         """Walk to a nearby stand point that leaves ``pos`` outside the Body."""
         if self.navigator is None:
             return {"moved": False, "reason": "navigation_missing"}
-        stands = interaction_stand_points(self.body, pos)
-        if isinstance(stands, ToolResult):
-            return {"moved": False, "reason": stands.reason}
         here = self.body.get_state().pos
-        free = sorted(
-            (stand for stand in stands
-             if not _body_intersects_block((stand[0] + 0.5, float(stand[1]), stand[2] + 0.5), pos)),
-            key=lambda stand: dist((stand[0] + 0.5, float(stand[1]), stand[2] + 0.5), here),
-        )[:8]
-        if not free:
-            return {"moved": False, "reason": "no_stand_point"}
-        from minebot.body.navigation import NavigationRunConfig  # local import: navigation.py imports BlockWork at module top
+        stand = _state_block_pos(here)
+        if (stand[0], stand[2]) != (pos[0], pos[2]):
+            # Only our edge overlaps. A torch or the stand search's height
+            # band can hide the cell we already occupy. Stepping across the
+            # wall to a different stand would put us on the other side of it.
+            free = [stand]
+            nav = move_to_block_center(self.body, stand, arrival_radius=0.1, timeout_s=timeout_s, stabilize=False)
+        else:
+            from minebot.body.navigation import NavigationRunConfig  # navigation.py imports BlockWork
 
-        nav = self.navigator.navigate_to(
-            GoalComposite(tuple(GoalNear(stand, radius=0) for stand in free)),
-            config=replace(NavigationRunConfig(), segment_timeout_s=min(float(timeout_s), 15.0)),
-        )
-        return {"moved": nav.success, "stand_candidates": [list(stand) for stand in free],
+            stands = interaction_stand_points(self.body, pos)
+            if isinstance(stands, ToolResult):
+                return {"moved": False, "reason": stands.reason}
+            free = sorted(
+                (s for s in stands if not _body_intersects_block((s[0] + 0.5, float(s[1]), s[2] + 0.5), pos)),
+                key=lambda s: dist((s[0] + 0.5, float(s[1]), s[2] + 0.5), here),
+            )[:8]
+            if not free:
+                return {"moved": False, "reason": "no_stand_point"}
+            nav = self.navigator.navigate_to(
+                GoalComposite(tuple(GoalNear(s, radius=0) for s in free)),
+                # Stepping aside cannot silently pillar out of a shelter or dig a
+                # hole through it. Building access is a separate construction step.
+                config=NavigationRunConfig(segment_timeout_s=min(float(timeout_s), 15.0),
+                                           protect_blocks=protect, walk_only=True),
+            )
+        after = self.body.get_state().pos
+        return {"moved": dist(here, after) > 1e-6, "stand_candidates": [list(stand) for stand in free],
                 "navigation_result": nav.to_payload()}
 
     def place_here(
@@ -2828,29 +2942,34 @@ class BlockWork:
         block_type: str,
         *,
         radius: int = 1,
-        context: PlaceContext | str = PlaceContext.WORK,
         purpose: str = "scaffold",
         timeout_s: float = 30.0,
     ) -> ToolResult:
-        """Place one block at a nearby supported top-face candidate.
+        """Place one block beside the Body, as a player puts a block down where it stands.
 
-        This is a bounded Body transaction for the old `!placeHere` family:
-        scan a small local neighborhood around the bot, find a clear target with
-        solid support directly below, and try candidates in order without asking
-        the Brain to micro-pick exact coordinates. Same-level surfaces remain the
-        preferred domain; when that level has no supported target, a bounded
-        vertical band discovers nearby natural banks and ledges.
-
-        It now includes two narrow work-position recoveries before giving up:
-        clear one recoverable adjacent head block, or carve one recoverable
-        adjacent stand block. It intentionally does not yet claim broader side
-        pockets, richer face recovery, or general work-position planning.
+        First where the Body reaches without a walk: a supported clear cell
+        next to the feet, the head or one below; a clear cell against the side
+        of the block underfoot, as on top of a pillar; a notch dug in the wall
+        beside the feet, as at the bottom of a shaft one wide. Only then a
+        supported cell further off, scanned in a small neighbourhood and a
+        bounded vertical band, walked to, with two narrow recoveries of its
+        stand: one head block cleared, or one stand block carved.
         """
 
         state = self.body.get_state()
         origin = _state_block_pos(state.pos)
         if radius < 1:
             raise ValueError("radius must be >= 1")
+
+        own_cell: dict[str, object] | None = None
+        if hangs_in_cell(block_type) and abs(state.pos[1] - origin[1]) <= self.PLACE_STAND_Y_TOLERANCE:
+            # A player hangs a torch in the cell it stands in: on a side wall or the floor, one click, nothing
+            # scanned, walked to or dug. Any other cell only when no face there holds it.
+            placed = self.place_block(origin, block_type, face="hang", purpose=purpose, timeout_s=timeout_s)
+            if placed.success:
+                return _with_metric(placed, "place_here", {"origin": list(origin), "radius": radius,
+                                                           "chosen_target": list(origin), "own_cell": True})
+            own_cell = {"target": list(origin), "face": "hang", "result": placed.to_payload()}
 
         scan_result = _scan_place_here_candidates(
             self.body,
@@ -2866,11 +2985,32 @@ class BlockWork:
         scan_diagnostics = scan_result.diagnostics
 
         supported = [candidate for candidate in scan if candidate["candidate"]]
-        attempts: list[dict[str, object]] = []
+        beside = self._place_beside_body(block_type, supported, purpose=purpose, timeout_s=timeout_s)
+        attempts: list[dict[str, object]] = ([own_cell] if own_cell else []) + list(beside.attempts)
+        beside_context = {"attempts": attempts, "walls_beside_feet": beside.walls}
+        if beside.result is not None:
+            site = beside.site
+            return _with_metric(
+                beside.result,
+                "place_here",
+                {
+                    "origin": list(origin),
+                    "radius": radius,
+                    **({"chosen_target": list(site.target)} if site and beside.result.success else {}),
+                    **({"dug_for_it": list(site.target)} if site and site.dig else {}),
+                    **({"clear_under_it": True} if site and site.clear_under else {}),
+                    "candidates": scan,
+                    "scan": scan_diagnostics,
+                    **beside_context,
+                },
+            )
+        # What is left needs a walk: a cell further off, or one the Body
+        # overlaps and has to step back from.
+        supported = [candidate for candidate in supported if tuple(candidate["target"]) not in beside.tried]
         if not supported:
             return ToolResult(
                 success=False,
-                reason="place_here_no_supported_spot",
+                reason="place_here_no_placeable_spot" if attempts else "place_here_no_supported_spot",
                 can_retry=True,
                 next_suggestion="move to a clearer nearby area or extend the local search radius before retrying placement",
                 metrics={
@@ -2880,6 +3020,7 @@ class BlockWork:
                     "purpose": purpose,
                     "candidates": scan,
                     "scan": scan_diagnostics,
+                    **beside_context,
                 },
             )
 
@@ -2977,7 +3118,6 @@ class BlockWork:
                 pos,
                 block_type,
                 face="up",
-                context=context,
                 purpose=purpose,
                 timeout_s=timeout_s,
             )
@@ -3077,6 +3217,88 @@ class BlockWork:
             },
         )
 
+    def _place_beside_body(
+        self,
+        block_type: str,
+        supported: list[dict[str, object]],
+        *,
+        purpose: str,
+        timeout_s: float,
+    ) -> "_BesideOutcome":
+        outcome = _BesideOutcome()
+        body_pos = self.body.get_state().pos
+        feet = _state_block_pos(body_pos)
+        floor = (feet[0], feet[1] - 1, feet[2])
+        # Placing needs a Body standing on its floor, as a player's click does.
+        if abs(body_pos[1] - feet[1]) > self.PLACE_STAND_Y_TOLERANCE:
+            return outcome
+        walls = [(feet[0] + dx, feet[1], feet[2] + dz) for dx, dz in _SIDE_FACES]
+        # Beside the floor block, and under each such cell: what catches the block's drop.
+        # The feet cell too: a torch hung there on a wall keeps that wall from being notched.
+        wanted = {floor, feet, *((x, y - 1, z) for x, y, z in walls), *((x, y - 2, z) for x, y, z in walls)}
+        for wall in walls:
+            below, above, sides = _notch_neighbours(wall, feet)
+            wanted.update((wall, below, above, *sides))
+        try:
+            facts = read_block_facts(self.body, tuple(sorted(wanted)), failure_label="place_beside")
+        except ValueError as exc:
+            outcome.result = ToolResult(
+                success=False,
+                reason="perception_failed",
+                can_retry=True,
+                next_suggestion="refresh nearby terrain facts before retrying placement",
+                metrics={"scope": "blockCells", "ok": False, "complete": False, "error": str(exc), "uncertainty": None},
+            )
+            return outcome
+        if not _is_solid_support_perception(facts[floor]):
+            return outcome
+
+        sites: list[_BesideSite] = []
+        for candidate in supported:
+            target = tuple(candidate["target"])
+            if max(abs(target[0] - feet[0]), abs(target[2] - feet[2])) == 1 and abs(target[1] - feet[1]) <= 1:
+                sites.append(_BesideSite(target, "up"))
+        for (dx, dz), face in _SIDE_FACES.items():
+            target = (feet[0] + dx, feet[1] - 1, feet[2] + dz)
+            if _is_clear_perception(facts[target]) and all(target != site.target for site in sites):
+                under = (target[0], target[1] - 1, target[2])
+                sites.append(_BesideSite(target, face, clear_under=not _is_solid_support_perception(facts[under])))
+        cells = {pos: fact.data for pos, fact in facts.items()}
+        own = set(self.own_blocks.bot_placements) if self.own_blocks is not None else set()
+        for wall in walls:
+            refused = _notch_refusal(cells, wall, feet, own)
+            outcome.walls.append({
+                "target": list(wall),
+                "block": _normalize_item(str(facts[wall].data.get("type") or "unknown")),
+                **({"refused": refused} if refused else {}),
+            })
+            if refused is None:
+                sites.append(_BesideSite(wall, "up", dig=True))
+
+        for site in sites:
+            target, face = site.target, site.face
+            entry: dict[str, object] = {"target": list(target), "face": face}
+            if site.dig:
+                mined = self.mine_block(target, timeout_s=self.NOTCH_DIG_TIMEOUT_S, approach=False)
+                entry["dug"] = mined.to_payload()
+                if not mined.success:
+                    outcome.attempts.append(entry)
+                    continue
+            outcome.tried.add(target)
+            approach = self._approach_place_candidate([feet], target, timeout_s=timeout_s)
+            if isinstance(approach, ToolResult):
+                entry["result"] = approach.to_payload()
+                outcome.attempts.append(entry)
+                continue
+            entry["approach"] = approach
+            result = self.place_block(target, block_type, face=face, purpose=purpose, timeout_s=timeout_s)
+            entry["result"] = result.to_payload()
+            outcome.attempts.append(entry)
+            if result.success or not _place_here_retryable_reason(result.reason):
+                outcome.result, outcome.site = result, site
+                return outcome
+        return outcome
+
     def _liquid_contact_positions(self, pos: Position) -> "_LiquidScan":
         return self._scan_liquid_offsets(pos, self.LIQUID_CONTACT_OFFSETS)
 
@@ -3124,7 +3346,6 @@ class BlockWork:
                 initial_pos,
                 stand,
                 target,
-                center_radius=self.PLACE_STAND_CENTER_RADIUS,
                 y_tolerance=self.PLACE_STAND_Y_TOLERANCE,
             ):
                 return {
@@ -3146,19 +3367,23 @@ class BlockWork:
             nav_result = self.navigator.navigate_to(
                 stand,
                 timeout_s=timeout_s,
-                break_context=BreakContext.TRAVEL,
                 arrival_radius=0.1,
             )
             if not nav_result.success:
                 attempts.append({"goal": list(stand), "result": nav_result.to_payload()})
                 continue
             final_state_pos = self.body.get_state().pos
+            if _state_block_pos(final_state_pos) == stand and _body_intersects_block(final_state_pos, target):
+                centered = move_to_block_center(self.body, stand, arrival_radius=0.1, timeout_s=timeout_s, stabilize=False)
+                if not centered.success:
+                    attempts.append({"goal": list(stand), "result": centered.to_payload()})
+                    continue
+                final_state_pos = self.body.get_state().pos
             final_pos = _state_block_pos(final_state_pos)
             if _place_stance_ready(
                 final_state_pos,
                 stand,
                 target,
-                center_radius=self.PLACE_STAND_CENTER_RADIUS,
                 y_tolerance=self.PLACE_STAND_Y_TOLERANCE,
             ):
                 attempts.append(
@@ -3223,7 +3448,7 @@ class BlockWork:
                 return recoverable
             for option in recoverable:
                 head_pos = tuple(option["head_pos"])
-                clear = self.mine_block(head_pos, context=BreakContext.DIRECT, timeout_s=timeout_s)
+                clear = self.mine_block(head_pos, timeout_s=timeout_s)
                 attempts.append(
                     {
                         "target": list(target),
@@ -3257,7 +3482,7 @@ class BlockWork:
                 return recoverable
             for option in recoverable:
                 stand_pos = tuple(option["stand_pos"])
-                clear = self.mine_block(stand_pos, context=BreakContext.DIRECT, timeout_s=timeout_s)
+                clear = self.mine_block(stand_pos, timeout_s=timeout_s)
                 attempts.append(
                     {
                         "target": list(target),
@@ -3307,14 +3532,12 @@ class BlockWork:
                 continue
 
             head_type = str(head.data.get("type") or "unknown")
-            decision = self.governance.can_break(head_pos, head_type, BreakContext.DIRECT)
-            if not decision.allowed:
+            if _normalize_item(head_type) in _UNBREAKABLE:
                 continue
             payload = {
                 "stand_pos": list(stand_pos),
                 "head_pos": list(head_pos),
                 "head_block": _normalize_item(head_type),
-                "legality": _decision_payload(decision),
             }
             candidates.append((_distance_to_block_center(state.pos, stand_pos), payload))
         candidates.sort(key=lambda item: (item[0], item[1]["stand_pos"]))
@@ -3347,22 +3570,16 @@ class BlockWork:
                 continue
 
             head_type = str(head.data.get("type") or "unknown")
-            if not _is_clear_perception(head):
-                head_decision = self.governance.can_break(head_pos, head_type, BreakContext.DIRECT)
-                if not head_decision.allowed:
-                    continue
-
             stand_type = str(stand.data.get("type") or "unknown")
-            decision = self.governance.can_break(stand_pos, stand_type, BreakContext.DIRECT)
-            if not decision.allowed:
+            if _normalize_item(stand_type) in _UNBREAKABLE or (
+                not _is_clear_perception(head) and _normalize_item(head_type) in _UNBREAKABLE
+            ):
                 continue
-
             payload = {
                 "stand_pos": list(stand_pos),
                 "stand_block": _normalize_item(stand_type),
                 "head_pos": list(head_pos),
                 "head_block": _normalize_item(head_type),
-                "legality": _decision_payload(decision),
             }
             candidates.append((_distance_to_block_center(state.pos, stand_pos), payload))
         candidates.sort(key=lambda item: (item[0], item[1]["stand_pos"]))
@@ -3451,7 +3668,6 @@ class BlockWork:
             result = self.place_block(
                 pos,
                 block_type,
-                context=PlaceContext.WORK,
                 purpose="seal",
                 allow_replace_liquid=True,
                 timeout_s=timeout_s,
@@ -3505,6 +3721,104 @@ class _PlaceHereScan:
         self.diagnostics = diagnostics
 
 
+class _BesideSite(NamedTuple):
+    """A cell beside the Body a block goes in, the face it is clicked on, whether it is dug out first,
+    and whether nothing under it would catch its drop."""
+
+    target: Position
+    face: str
+    dig: bool = False
+    clear_under: bool = False
+
+
+@dataclass
+class _BesideOutcome:
+    """What placing beside the Body did: a result ends place_here, tried cells are not walked to again."""
+
+    result: ToolResult | None = None
+    site: "_BesideSite | None" = None
+    attempts: list[dict[str, object]] = field(default_factory=list)
+    walls: list[dict[str, object]] = field(default_factory=list)
+    tried: set[Position] = field(default_factory=set)
+
+
+# Blocks that fall into a cell dug out below them.
+_FALLING_BLOCKS = frozenset({"sand", "red_sand", "gravel", "suspicious_sand", "suspicious_gravel"})
+
+
+def _notch_neighbours(wall: Position, feet: Position) -> tuple[Position, Position, tuple[Position, ...]]:
+    """The floor under a wall block beside the feet, the block over it, and its other three sides."""
+    sides = tuple(
+        (wall[0] + dx, wall[1], wall[2] + dz)
+        for dx, dz in _SIDE_FACES
+        if (wall[0] + dx, wall[2] + dz) != (feet[0], feet[2])
+    )
+    return (wall[0], wall[1] - 1, wall[2]), (wall[0], wall[1] + 1, wall[2]), sides
+
+
+def _notch_refusal(facts: dict[Position, dict[str, object]], wall: Position, feet: Position,
+                   own: set[Position] | frozenset[Position] = frozenset()) -> str | None:
+    """Why the wall block beside the feet is not dug out to put a block in, or None.
+
+    A player notches a wall when the floor under the notch stays, no water or
+    lava is beside it, nothing above falls in, the block is not a chest,
+    a furnace or another block that holds things, and it is not one of the
+    Body's own blocks (a seal, a torch) nor holds up one (a torch hung on it).
+    """
+    below, above, sides = _notch_neighbours(wall, feet)
+    fact = facts[wall]
+    if wall in own:
+        return "own_block"
+    if any(cell in own and _hangs_on(facts.get(cell), cell, wall) for cell in (feet, above, *sides)):
+        return "holds_up_own_block"
+    if fact.get("state") != "SOLID":
+        return "not_a_wall"
+    if fact.get("block_entity"):
+        return "holds_a_block_entity"
+    if _normalize_item(str(fact.get("type") or "")) in _UNBREAKABLE:
+        return "unbreakable"
+    if facts[below].get("state") != "SOLID":
+        return "no_floor_under_it"
+    for pos in (above, *sides):
+        properties = facts[pos].get("properties")
+        if (_normalize_item(str(facts[pos].get("type") or "")) in BlockWork.LIQUID_TYPES
+                or (isinstance(properties, dict) and properties.get("waterlogged") == "true")):
+            return "water_or_lava_beside"
+    over = _normalize_item(str(facts[above].get("type") or ""))
+    if _gravity_block(over):
+        return "falls_in_from_above"
+    return None
+
+
+def hangs_in_cell(block_type: str) -> bool:
+    """A block with nothing to collide with that hangs on a wall or stands on a floor: torches, signs,
+    banners, buttons and levers. It can go into the cell the Body stands in."""
+    block = _normalize_item(block_type)
+    return (block.endswith(("torch", "_sign", "_banner", "_button")) and not block.endswith("hanging_sign")
+            or block == "lever")
+
+
+def _hangs_on(fact: dict[str, object] | None, cell: Position, support: Position) -> bool:
+    """Whether the block read in cell is held up by support: one on a wall faces away from the block it hangs on,
+    one standing on a floor rests on the block under it."""
+    if not fact:
+        return False
+    block = _normalize_item(str(fact.get("type") or ""))
+    properties = fact.get("properties") if isinstance(fact.get("properties"), dict) else {}
+    away = {"north": (0, 0, -1), "south": (0, 0, 1), "east": (1, 0, 0), "west": (-1, 0, 0)}.get(
+        str(properties.get("facing") or ""))
+    if "wall_" in block and away is not None:
+        return tuple(cell[i] - away[i] for i in range(3)) == support
+    return hangs_in_cell(block) and (cell[0], cell[1] - 1, cell[2]) == support
+
+
+# Blocks no survival player can break: a plan never counts on clearing one.
+_UNBREAKABLE = frozenset({
+    "barrier", "bedrock", "chain_command_block", "command_block", "end_gateway", "end_portal",
+    "end_portal_frame", "jigsaw", "light", "nether_portal", "repeating_command_block", "structure_block",
+})
+
+
 def _perception_failure(perception: PerceptionResult) -> ToolResult | None:
     if perception.ok and perception.complete:
         return None
@@ -3535,74 +3849,6 @@ def _acceptance_failure(result: Result, action_name: str, pos: Position) -> Tool
             "data": result.data,
         },
     )
-
-
-_INSPECTION_DECISION_REASONS = frozenset(
-    {
-        "structure_risk_unknown",
-        "structure_assessment_required",
-    }
-)
-
-_CONFIRMATION_DECISION_REASONS = frozenset(
-    {
-        "governance_confirmation_required",
-    }
-)
-
-
-def _governance_needs_inspection(reason: str | None) -> bool:
-    """Identify an action-local uncertainty that needs more evidence."""
-
-    if not reason:
-        return False
-    normalized = str(reason)
-    return normalized.removeprefix("break_denied:").removeprefix("dig_down_denied:") in _INSPECTION_DECISION_REASONS
-
-
-def _governance_confirmation_required(reason: str | None) -> bool:
-    if not reason:
-        return False
-    normalized = str(reason)
-    return normalized.removeprefix("break_denied:").removeprefix("dig_down_denied:") in _CONFIRMATION_DECISION_REASONS
-
-
-def _denied_result(prefix: str, pos: Position, block_type: str, decision) -> ToolResult:
-    needs_inspection = _governance_needs_inspection(decision.reason)
-    confirmation_required = _governance_confirmation_required(decision.reason)
-    details = dict(getattr(decision, "details", {}) or {})
-    evidence_state = (
-        "confirmation_required"
-        if confirmation_required
-        else "needs_inspection" if needs_inspection else "denied"
-    )
-    metrics = {
-        "target": list(pos),
-        "block_type": block_type,
-        "legality": _decision_payload(decision),
-        "evidence_state": evidence_state,
-    }
-    if confirmation_required and isinstance(details.get("governance_confirmation"), dict):
-        metrics["governance_confirmation"] = details["governance_confirmation"]
-    return ToolResult(
-        success=False,
-        reason=f"{prefix}:{decision.reason}",
-        can_retry=needs_inspection or confirmation_required,
-        next_suggestion=(
-            "review and confirm the bounded natural-work scope once, or choose another candidate"
-            if confirmation_required
-            else "inspect the bounded structure context or choose another candidate before retrying this mutation"
-            if needs_inspection
-            else "choose another target or register a safe work region/provenance before mutating this block"
-        ),
-        metrics=metrics,
-    )
-
-
-def _decision_payload(decision) -> dict[str, object]:
-    payload = asdict(decision)
-    payload["allowed"] = bool(decision.allowed)
-    return payload
 
 
 def _dispatch_select_item(body: Body, item: str, *, timeout_s: float) -> ToolResult:
@@ -3636,6 +3882,36 @@ def _normalize_item(item: str) -> str:
     return item.removeprefix("minecraft:")
 
 
+def _mined_drop_in_view(entities, positions, expected: tuple[str, ...], latest=()) -> dict | None:
+    """One matching item in a broken cell at the mining sample, without attributing its origin or fate."""
+    def valid(point):
+        return (isinstance(point, (tuple, list)) and len(point) == 3
+                and all(type(c) in (int, float) and isfinite(c) for c in point))
+
+    for entity in entities or ():
+        if not isinstance(entity, dict) or entity.get("type") != "item":
+            continue
+        item = _normalize_item(str(entity.get("item") or "").lower())
+        point = entity.get("pos")
+        if item not in expected or not valid(point):
+            continue
+        # EntityType.ITEM is .25 wide and high. The client reports its bottom centre.
+        x, y, z = point
+        if any(a - .125 < x < a + 1.125 and b - .25 < y < b + 1 and c - .125 < z < c + 1.125
+               for a, b, c in positions):
+            drop = {"item": item, "pos": list(point)}
+            # The pickup radius may miss a falling item still tracked by the client.
+            if uid := entity.get("id"):
+                for row in latest or ():
+                    if (isinstance(row, dict) and row.get("id") == uid and row.get("type") == "item"
+                            and _normalize_item(str(row.get("item") or "").lower()) == item
+                            and valid(row.get("pos")) and list(row["pos"]) != drop["pos"]):
+                        drop["last_seen"] = list(row["pos"])
+                        break
+            return drop
+    return None
+
+
 def _body_fits_shaft(
     pos: tuple[float, float, float],
     shaft: Position,
@@ -3650,6 +3926,12 @@ def _body_fits_shaft(
     )
 
 
+def _cell_holds(perception: PerceptionResult, wanted: str) -> bool:
+    return cell_holds(str(perception.data.get("type") or ""), str(perception.data.get("state")), wanted)
+
+
+def _is_liquid_type(perception: PerceptionResult) -> bool:
+    return _normalize_item(str(perception.data.get("type") or "")) in BlockWork.LIQUID_TYPES
 
 
 def _is_clear_perception(perception: PerceptionResult) -> bool:
@@ -3673,7 +3955,9 @@ def _placement_collision(
         success=False,
         reason="place_denied:body_collision",
         can_retry=True,
-        next_suggestion="move to a centered stand point that leaves the target outside the player's collision box",
+        next_suggestion=("To rise on blocks underfoot use pillar_up, which times the jump and click. "
+                         "Otherwise move clear of the target." if collision_part == "feet" else
+                         "move to a centered stand point that leaves the target outside the player's collision box"),
         metrics={
             "target": list(target),
             "body_pos": list(body_pos),
@@ -3714,14 +3998,14 @@ def _place_stance_ready(
     stand: Position,
     target: Position,
     *,
-    center_radius: float,
     y_tolerance: float,
 ) -> bool:
+    # In the stand cell, on its floor, clear of the target cell. Off the
+    # cell's middle is no matter: a walk ends where it enters the cell, and a
+    # Body pressed against a tunnel's end wall was refused its only stand.
     if _state_block_pos(body_pos) != stand:
         return False
     if abs(body_pos[1] - stand[1]) > y_tolerance:
-        return False
-    if dist((body_pos[0], body_pos[2]), (stand[0] + 0.5, stand[2] + 0.5)) > center_radius:
         return False
     return not _body_intersects_block(body_pos, target)
 
@@ -3978,6 +4262,8 @@ def _place_here_retryable_reason(reason: str) -> bool:
         "place_timeout",
         "body_collision",
         "placement_support_missing",
+        "placement_face_obstructed",
+        "placement_top_above_eyes",
         "target_changed_during_place",
     } or reason.startswith("place_denied:")
 
@@ -4002,19 +4288,13 @@ def _server_terminal_timeout(seconds: float) -> float:
     return seconds + 2.0
 
 
-def _offset_pos(pos: Position, offset: Position) -> Position:
-    return (pos[0] + offset[0], pos[1] + offset[1], pos[2] + offset[2])
-
-
 def _mining_approach_stand_candidates(pos: Position) -> tuple[Position, ...]:
     return block_reach_geometry(
         ReachIntent(
             target=pos,
             interaction_radius=BlockWork.MINE_INTERACTION_RANGE,
             vertical_offsets=(1, 0, -1),
-            movement_profile="collect_approach",
-            mutation_profile="governed_break",
-            clearance_profile="governed",
+            clearance_profile="dig_through",
             terminal_predicate="mining_reach",
         )
     )
@@ -4026,31 +4306,37 @@ def _mining_interaction_stand_candidates(pos: Position) -> tuple[Position, ...]:
             target=pos,
             interaction_radius=BlockWork.MINE_INTERACTION_RANGE,
             vertical_offsets=None,
-            movement_profile="collect_approach",
-            mutation_profile="governed_break",
-            clearance_profile="governed",
+            clearance_profile="dig_through",
             terminal_predicate="mining_interaction_reach",
         )
     )
 
 
-def _ranked_mining_stand_candidates(body: Body, pos: Position, current: tuple[float, float, float]) -> list[Position] | ToolResult:
-    domain = block_reach_domain(
-        body,
-        ReachIntent(
-            target=pos,
-            interaction_radius=BlockWork.MINE_INTERACTION_RANGE,
-            vertical_offsets=(1, 0, -1),
-            movement_profile="collect_approach",
-            mutation_profile="governed_break",
-            clearance_profile="governed",
-            terminal_predicate="mining_stand",
-        ),
-    )
+def _ranked_mining_stand_candidates(body: Body, pos: Position, current: tuple[float, float, float],
+                                    *, retry: bool = False) -> list[Position] | ToolResult:
+    intent = ReachIntent(target=pos, interaction_radius=BlockWork.MINE_INTERACTION_RANGE,
+                         vertical_offsets=(1, 0, -1), clearance_profile="dig_through",
+                         terminal_predicate="mining_stand", require_line_of_sight=True)
+    domain = block_reach_domain(body, intent)
     if isinstance(domain, ToolResult):
         return domain
-    candidates = domain.candidates or domain.geometric_candidates
-    return sorted(candidates, key=lambda candidate: _mining_stand_sort_key(current, pos, candidate))
+    excluded = {_state_block_pos(current)} if retry else set()
+    candidates = set(domain.candidates) - excluded
+    clearance = {tuple(row["candidate"]) for row in domain.clearance}
+    # A flooded edge or an obstructed seam can still be worked from the next ring.
+    # Only sample it when no immediately usable neighbour remains.
+    if not candidates - clearance:
+        outer = block_reach_domain(body, replace(intent, ring=2, clearance_profile="none"))
+        if not isinstance(outer, ToolResult):
+            candidates.update(set(outer.candidates) - excluded)
+    if candidates - clearance:
+        candidates -= clearance
+    if not candidates and not getattr(body, "max_block_cells_per_snapshot", None):
+        # Legacy providers can lack standing proof. Never restore a known hazard or blocked ray.
+        excluded.update(tuple(row["candidate"]) for row in domain.rejected
+                        if row["reason"] in {"target_occluded", "hurting_place", "liquid_contact"})
+        candidates = set(domain.geometric_candidates) - excluded
+    return sorted(candidates, key=lambda p: (_mining_stand_sort_key(current, pos, p), p))
 
 
 def _best_mining_stand_candidate(body: Body, pos: Position, current: tuple[float, float, float]) -> Position | ToolResult:
@@ -4106,12 +4392,31 @@ def _selected_surface_goal(result: ToolResult, candidates: tuple[Position, ...])
     return candidates[0]
 
 
-def _surface_terminal_verified(surface: dict[str, object]) -> bool:
-    return bool(surface.get("candidate"))
+def _terrain_reached(fact: dict[str, object]) -> bool:
+    if "terrain_access" in fact:
+        return fact["terrain_access"] is True
+    # Older clients provide only a relative height and an enclosure check.
+    height = fact.get("height_from_ground")
+    return (fact.get("sky") == "open" and not fact.get("walled")
+            and isinstance(height, (int, float)) and abs(height) <= 1)
 
 
-def _surface_requires_lateral_egress(surface: dict[str, object]) -> bool:
-    return _stand_has_liquid_contact(surface)
+def _client_surface_fact(state: object) -> dict[str, object]:
+    """The client's surface observation; surface reached is judged from this fact alone."""
+    fact = getattr(state, "surface", None)
+    if isinstance(fact, dict):
+        return dict(fact)
+    return {"sky": "unknown", "reason": "surface_fact_unavailable"}
+
+
+def _surface_fact_unknown(fact: dict[str, object], metrics: dict[str, object]) -> ToolResult:
+    return ToolResult(
+        success=False,
+        reason="surface_fact_unknown",
+        can_retry=True,
+        next_suggestion=str(fact.get("reason") or "refresh the client surface observation"),
+        metrics={**metrics, "surface": fact},
+    )
 
 
 def _stand_has_liquid_contact(stand: dict[str, object]) -> bool:
@@ -4134,7 +4439,7 @@ def _mining_stand_sort_key(current: tuple[float, float, float], target: Position
 
 
 def _mining_reach_distance(pos: tuple[float, float, float], target: Position) -> float:
-    return dist(pos, (target[0] + 0.5, target[1] + 0.5, target[2] + 0.5))
+    return block_reach(pos, target)
 
 
 def _block_center_target(pos: Position) -> tuple[float, float, float]:
@@ -4156,8 +4461,48 @@ def _same_column(pos: tuple[float, float, float], target: Position) -> bool:
     return floor(pos[0]) == target[0] and floor(pos[2]) == target[2]
 
 
+def _same_column_in_reach(pos: tuple[float, float, float], target: Position, reach_limit: float) -> bool:
+    return _same_column(pos, target) and block_reach(pos, target) <= reach_limit
+
+
 def _is_ore_block(block_type: str) -> bool:
     return "ore" in block_type.removeprefix("minecraft:").split("/")[-1]
+
+
+# The most blocks one mine_block_collect takes along as a connected group.
+MINE_GROUP_LIMIT = 24
+
+
+def group_kinds(block_type: str) -> tuple[str, ...] | None:
+    """The kinds mined together as block_type's connected group: an ore with its deepslate twin, a log, stem or
+    wood with its own kind. None for any other block (stone, dirt, cobblestone, planks...), which is mined alone."""
+    block = _normalize_item(block_type)
+    if (block.endswith(("_log", "_stem", "_wood", "_hyphae")) or block == "ancient_debris"
+            or block.startswith("nether_") and block.endswith("_ore")):
+        return (block,)
+    if block.endswith("_ore"):
+        base = block.removeprefix("deepslate_")
+        return (base, f"deepslate_{base}")
+    return None
+
+
+def _adjacent_ore(block: str, removed: list, terminal: dict) -> dict | None:
+    """One observed neighbour at break time. Pickup can move the player afterwards."""
+    if terminal.get("missing") or terminal.get("stale") or not terminal.get("exposed_ores"):
+        return None
+    kinds = group_kinds(block)
+    if not kinds:
+        return None
+    # Same diagonal connectivity as resource_cluster. Exposure says nothing
+    # about safe footing, reach or permission to break this block.
+    for ore in terminal["exposed_ores"]:
+        if not isinstance(ore, dict) or _normalize_item(str(ore.get("block"))) not in kinds:
+            continue
+        pos = ore.get("pos")
+        if (isinstance(pos, list) and len(pos) == 3 and all(type(v) is int for v in pos)
+                and pos not in removed and any(max(abs(a - b) for a, b in zip(pos, cell)) == 1 for cell in removed)):
+            return {k: ore[k] for k in ("block", "pos", "dist") if k in ore}
+    return None
 
 
 def _expected_drops_for_block(block_type: str, drop_map: dict[str, tuple[str, ...]]) -> tuple[str, ...]:

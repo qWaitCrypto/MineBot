@@ -104,30 +104,44 @@ class AgentObservabilityTests(unittest.TestCase):
         self.assertEqual(len(trace.events), 300)
         self.assertEqual(len(trace.events_since(100)), 200)
 
-    def test_decision_outage_reaches_the_session_as_a_lifecycle_event(self):
-        async def fake_runner(*args, **kwargs):
-            return {"ok": True}
+    def test_decision_silence_wakes_the_agent_once_per_outage_and_answers_returning_wake_nobody(self):
+        from unittest import mock
 
-        runtime = AgentRuntime(
-            body=FakeBody(),
-            registry=ToolRegistry(),
-            agent_context=AgentContext(system_prompt="sys", goal_text="collect"),
-            lifecycle=LifecycleController(),
-            mode_runtime=ModeRuntime(),
-            authority=ProgressAuthority(),
-            runner_run=fake_runner,
-            trace=RuntimeTrace(),
-        )
-        seen = []
-        runtime.set_sdk_body_event_listener(seen.append)
-        runtime.decision_client.on_link("unavailable", {"unanswered": 30, "down_for_s": 31.0, "error": "TimeoutError"})
-        runtime.decision_client.on_link("available", {"unanswered": 64, "down_for_s": 70.2})
+        from minebot.app import decision_client as module
+        from tests.unit.test_decision_client import Switched, _ask
 
-        self.assertEqual([event.name for event in seen], ["decision_unavailable", "decision_available"])
-        self.assertEqual({event.data["native_epoch"] for event in seen}, {"decision-link"})
-        self.assertNotEqual(seen[0].seq, seen[1].seq)
-        self.assertEqual(seen[0].data["down_for_s"], 31.0)
-        self.assertIn("cannot choose their next step", seen[0].data["meaning"])
+        scorer = Switched()
+        with mock.patch.object(module.httpx, "AsyncClient", lambda **_kwargs: scorer):
+            runtime = AgentRuntime(
+                body=FakeBody(), registry=ToolRegistry(),
+                agent_context=AgentContext(system_prompt="sys", goal_text="collect"),
+                lifecycle=LifecycleController(), mode_runtime=ModeRuntime(), authority=ProgressAuthority(),
+                runner_run=lambda *args, **kwargs: None, trace=RuntimeTrace(),
+            )
+            woken = []
+            runtime.set_sdk_reflex_fact_listener(woken.append)
+            client = runtime.decision_client
+
+            async def scenario():
+                await _ask(client, scorer, up=False)
+                await _ask(client, scorer, up=True)
+                self.assertEqual(woken, [])
+                await _ask(client, scorer, up=False, times=module.DOWN_AFTER_FAILURES + 2)
+                self.assertEqual(woken, [])
+                silent = runtime.take_wake_input()
+                await _ask(client, scorer, up=True)
+                self.assertEqual(woken, [])
+                back = runtime.take_wake_input()
+                await _ask(client, scorer, up=False, times=module.DOWN_AFTER_FAILURES)
+                await client.close()
+                return silent, back
+
+            silent, back = asyncio.run(scenario())
+
+        self.assertEqual(woken, [])
+        self.assertRegex(silent, r"decision_silent: Decision has not answered the last 3 requests over [0-9.]+ "
+                                 r"seconds; the Body is on its fallback choices\.")
+        self.assertRegex(back, r"decision_answers: Decision answers again after 5 unanswered requests")
 
     def test_runtime_trace_records_body_state_events_and_turn_profile_to_jsonl(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -190,6 +204,20 @@ class AgentObservabilityTests(unittest.TestCase):
         self.assertEqual(safe["usage"], {"input_tokens": 72_858, "output_tokens": 38,
                          "input_tokens_details": {"cached_tokens": 100, "access_token": "<redacted>"},
                          "output_tokens_details": {"reasoning_tokens": 12}, "total_tokens": "<redacted>"})
+
+    def test_sanitize_observation_keeps_token_counts_and_redacts_token_values(self):
+        safe = sanitize_observation({
+            "internal_chat_message_metadata_passthrough": {"content_token_count": 82, "turn_id": "t1"},
+            "prompt_tokens": 10,
+            "auth_token": 12345,
+            "refresh_token_count": "credential-shaped-value",
+        })
+
+        self.assertEqual(safe["internal_chat_message_metadata_passthrough"],
+                         {"content_token_count": 82, "turn_id": "t1"})
+        self.assertEqual(safe["prompt_tokens"], 10)
+        self.assertEqual(safe["auth_token"], "<redacted>")
+        self.assertEqual(safe["refresh_token_count"], "<redacted>")
 
     def test_sanitize_observation_redacts_secret_values_embedded_in_text(self):
         raw_key = "sk-exampletokenvalue1234567890"
@@ -264,3 +292,17 @@ class AgentObservabilityTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_live_trace_keeps_turn_provenance_and_still_delivers_every_fact_to_sink_and_listeners(tmp_path):
+    from minebot.app.runner import RUN_OBSERVATION_EVENTS
+    path = tmp_path / "trace.jsonl"
+    trace = RuntimeTrace(sink=JsonlObservationSink(path), retain_only=RUN_OBSERVATION_EVENTS)
+    streamed = []
+    trace.add_listener(lambda row: streamed.append(row["seq"]))
+    for kind in ("body_progress", "model_tool_call", "work_record", "body_action_started", "model_tool_output"):
+        trace.emit(kind, content="sample")
+    trace.close()
+    assert [e["seq"] for e in trace.events_since(0)] == [2, 5]
+    assert streamed == [1, 2, 3, 4, 5]
+    assert [json.loads(line)["seq"] for line in path.read_text().splitlines()] == streamed

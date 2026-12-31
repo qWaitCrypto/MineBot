@@ -7,10 +7,9 @@ import os
 import sys
 import time
 
-from rich.cells import cell_len
 
 from minebot.shell.accounts import CLIENT_ID_VAR, AccountError, AccountStore
-from minebot.shell.profiles import WORLD_MODES, ProfileError, ServerBook, ServerProfile
+from minebot.shell.profiles import ProfileError, ServerBook, ServerProfile
 
 
 def _announce(url: str, code: str, expires_in_s: int) -> None:
@@ -78,7 +77,6 @@ def servers(argv: list[str]) -> int:
     add.add_argument("name")
     add.add_argument("address", help="HOST:PORT")
     add.add_argument("--account", default="", help="bot account name")
-    add.add_argument("--world", choices=WORLD_MODES, default="protected")
     add.add_argument("--goal", default="")
     add.add_argument("--port", type=int, help="client IPC port")
     add.add_argument("--default", action="store_true", help="make it the default profile")
@@ -90,7 +88,7 @@ def servers(argv: list[str]) -> int:
     try:
         book = ServerBook()
         if args.command == "add":
-            book.put(ServerProfile(args.name, args.address, account=args.account, world=args.world, goal=args.goal,
+            book.put(ServerProfile(args.name, args.address, account=args.account, goal=args.goal,
                                    port=args.port), make_default=args.default)
             book.save()
             print(f"✓ 已保存 {args.name}（{book.path}）")
@@ -109,9 +107,8 @@ def servers(argv: list[str]) -> int:
                 print(f"还没有服务器档案（{book.path}）；用 minebot servers add NAME HOST:PORT 添加")
             for profile in book.profiles.values():
                 mark = "*" if profile.name == book.default else " "
-                world = "可改动" if profile.disposable else "保护"
                 account = profile.account or "（运行配置）"
-                print(f" {mark} {profile.name:<12} {profile.address:<24} {account}{' ' * max(1, 18 - cell_len(account))}世界:{world}")
+                print(f" {mark} {profile.name:<12} {profile.address:<24} {account}")
     except ProfileError as exc:
         print(f"minebot servers: {exc}", file=sys.stderr)
         return 2

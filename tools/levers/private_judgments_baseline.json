@@ -1,0 +1,76 @@
+{
+ "minebot/app/act_frame.py": [
+  "minebot/app/act_frame.py::a::THREAT_RADIUS",
+  "minebot/app/act_frame.py::b::mobs:dist vs THREAT_RADIUS",
+  "minebot/app/act_frame.py::b::mobs:dist vs THREAT_RADIUS"
+ ],
+ "minebot/app/body_loop.py": [
+  "minebot/app/body_loop.py::b::BodyLoop._continues_running:dist vs rq.FIGHT_RADIUS"
+ ],
+ "minebot/app/reflex_question.py": [
+  "minebot/app/reflex_question.py::a::CLOSE_ANY_BLOCKS",
+  "minebot/app/reflex_question.py::a::CLOSE_IN_SIGHT_BLOCKS",
+  "minebot/app/reflex_question.py::a::FIGHT_RADIUS",
+  "minebot/app/reflex_question.py::a::FLEE_CAP",
+  "minebot/app/reflex_question.py::a::SAFE_FALL_BLOCKS",
+  "minebot/app/reflex_question.py::b::close_threat:dist vs CLOSE_ANY_BLOCKS",
+  "minebot/app/reflex_question.py::b::close_threat:dist vs CLOSE_IN_SIGHT_BLOCKS",
+  "minebot/app/reflex_question.py::b::melee_chasing:dist vs MELEE_CHASE_BLOCKS",
+  "minebot/app/reflex_question.py::b::melee_target:dist vs MELEE_OFFER",
+  "minebot/app/reflex_question.py::b::protective_options:dist vs FIGHT_RADIUS",
+  "minebot/app/reflex_question.py::b::protective_options:dist vs FLEE_CAP",
+  "minebot/app/reflex_question.py::b::protective_options:reach vs 2 * DODGE_STEP_REACH",
+  "minebot/app/reflex_question.py::c::CREEPER_MEMORY_S"
+ ],
+ "minebot/body/navigation.py": [
+  "minebot/body/navigation.py::a::NavigationRunConfig:max_safe_fall_depth",
+  "minebot/body/navigation.py::a::NavigationTransactions.move_away:hostile_radius",
+  "minebot/body/navigation.py::a::NavigationTransactions.move_away:min_distance",
+  "minebot/body/navigation.py::b::NavigationTransactions.move_away:required_distance vs 8",
+  "minebot/body/navigation.py::b::_dodge_place_clear:dist vs DODGE_MARGIN"
+ ],
+ "minebot/body/threat_reach.py": [
+  "minebot/body/threat_reach.py::a::DODGE_STEP_REACH"
+ ],
+ "minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java": [
+  "minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::a::BACK_ROOM",
+  "minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::a::BLAST_KEEP",
+  "minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::a::BLOW_REACH",
+  "minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::a::DANGER_ROOM",
+  "minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::a::FIGHT_RADIUS",
+  "minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::a::KEEP_DROP_MARGIN",
+  "minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::a::KEEP_MAX_DROP",
+  "minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::a::KEEP_ROOM",
+  "minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::a::KNOCK_REACH",
+  "minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::a::LAVA_EXIT_REACH",
+  "minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::a::SPRINT_PACE",
+  "minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::a::STRIKE_MARGIN",
+  "minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::a::SWEEP_RADIUS",
+  "minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::a::WALKER_PACE",
+  "minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::areasOver:inflate 12.0",
+  "minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::cloudsNear:inflate 10.0",
+  "minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::finishable:inflate 8.0",
+  "minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::firmUnder:call GoalRunAway",
+  "minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::incomingShot:inflate 16.0",
+  "minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::leavePush:call runFrom",
+  "minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::nextAtHand:distance vs SWEEP_RADIUS",
+  "minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::noteShots:inflate 24.0",
+  "minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::outrunsBlast:at against 7.5",
+  "minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::runFrom:inflate 9.0",
+  "minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::shooterFirst:distance vs AT_HAND",
+  "minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::shotsOnTheWay:inflate 16.0",
+  "minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::strikerBeforeBlow:inflate 8.0",
+  "minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::tickEngage:distanceTo() vs AT_HAND",
+  "minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::tickFight:call kiteFrom",
+  "minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::tickFight:call runFrom",
+  "minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::tickFight:hissingAt vs 2.5",
+  "minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::tickFight:hissingAt vs 3.0",
+  "minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::tickFight:hissingAt vs 3.0",
+  "minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::tickFight:hissingAt vs BLAST_KEEP",
+  "minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::tickFight:inflate 24.0",
+  "minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::tickFight:strikerAt vs BACK_ROOM",
+  "minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::tickFight:strikerAt vs BACK_ROOM",
+  "minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::tickFight:strikerAt vs DANGER_ROOM",
+  "minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::tickFight:strikerAt vs DANGER_ROOM"
+ ]
+}

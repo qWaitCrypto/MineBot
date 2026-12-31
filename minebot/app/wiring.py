@@ -1,4 +1,4 @@
-"""Composition helpers for the Agent Phase-1 runtime."""
+"""Composition helpers for the Agent runtime."""
 
 from __future__ import annotations
 

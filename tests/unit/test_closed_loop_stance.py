@@ -1,5 +1,4 @@
-"""The Agent's stance in frames, staying put under it, and the stance check
-(closed-loop-architecture-20261107.md §3 A/B)."""
+"""Check the Agent's stance in frames, stationary actions and stance reviews."""
 import asyncio
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -29,7 +28,7 @@ def stance(age_s=45.0, text=POCKET):
 
 
 def bench_line(seconds, text=POCKET):
-    # The wording replayed on the run-3 night (bench.py on desktop2).
+    # The wording replayed on a recorded night.
     age = f"{seconds} seconds" if seconds < 120 else f"{seconds // 60} minutes"
     return f"The Agent's reading of the situation, written {age} ago: “{text}”"
 
@@ -46,8 +45,8 @@ def test_stance_is_kept_with_when_it_was_written_and_cleared_with_null(tmp_path)
     assert life_summary(record)["stance"] == written
     record = store.update({"stance": None}, expected_revision=record["revision"], reason="day")
     assert "stance" not in record["profile"]
-    with pytest.raises(LifeProfileError, match="stance is 501 characters; the limit is 500"):
-        store.update({"stance": "x" * 501}, expected_revision=record["revision"], reason="r")
+    with pytest.raises(LifeProfileError, match="stance is 1001 characters; the limit is 1000"):
+        store.update({"stance": "x" * 1001}, expected_revision=record["revision"], reason="r")
 
 
 def test_stance_line_is_the_replayed_wording_and_comes_first():
@@ -57,39 +56,43 @@ def test_stance_line_is_the_replayed_wording_and_comes_first():
     work = rq.frame_state(goal="dig", intent="", tool="dig_down", params={}, facts={**body(), **stance()},
                           running=True)
     assert next(iter(work)) == "agent_stance" and work["agent_stance"] == bench_line(45)
-    idle = rq.idle_question({**body(), **stance()}, rq.idle_options({**body(), **stance()}))
-    assert next(iter(idle["state"])) == "agent_stance"
+    idle = rq.idle_state({**body(), **stance()}, rq.idle_options({**body(), **stance()}))
+    assert next(iter(idle)) == "agent_stance"
     # Without a stance the frames are as before.
     assert "agent_stance" not in rq.frame_state(goal="dig", intent="", tool="dig_down", params={},
                                                 facts=body(), running=True)
-    assert "agent_stance" not in rq.idle_question(body(), rq.idle_options(body()))["state"]
+    assert "agent_stance" not in rq.idle_state(body(), rq.idle_options(body()))
 
 
-def test_staying_put_is_offered_last_in_danger_only_under_a_stance():
+def test_staying_put_under_a_stance_says_what_staying_costs():
     facts = {**body(), **stance()}
-    questions = rq.idle_question(facts, rq.idle_options(facts))["questions"]
-    assert list(questions["p"]["criteria"])[-1] == "stay_put"
-    assert questions["p"]["criteria"]["stay_put"] == rq.STAY_PUT
-    assert "stay_put" not in questions["q"]["criteria"]
-    plain = rq.idle_question(body(), rq.idle_options(body()))["questions"]
-    assert "stay_put" not in plain["p"]["criteria"]
     hurting = {**facts, "hurt_here": {"times": 2, "seconds": 3}}
-    assert rq.hold_option(hurting) == rq.STAY_PUT + " Doing it, the Body stays where it is losing health."
+    assert rq.hold_option(hurting) == (rq.STAY_PUT + " Doing it, the Body stays where it is losing health."
+                                       + rq.HOLD_STOPS_WORK)
+    buried = {**hurting, "inside_block": [{"part": "head", "block": "sand", "pos": [0, 65, 0], "tool": None}]}
+    assert rq.hold_option(buried) == (rq.STAY_PUT + " Doing it, the Body stays with a block in its head,"
+                                      " losing health every half second." + rq.HOLD_STOPS_WORK)
 
 
-def test_staying_put_in_danger_does_the_work_choice_of_the_same_answer():
+def test_staying_put_is_not_offered_with_a_melee_mob_on_the_body():
     facts = {**body(), **stance()}
-    questions = rq.idle_question(facts, rq.idle_options(facts))["questions"]
-    raw = {"answers": {"d": {"choice": "in_danger"}, "p": {"choice": "stay_put"}, "q": {"choice": "stay"}}}
-    assert rq.frame_choice(raw, questions) == "stay"
-    raw["answers"]["q"] = {"choice": "not_offered"}
-    assert rq.frame_choice(raw, questions) == "unknown"
-    raw["answers"]["p"] = {"choice": "move_away"}
-    assert rq.frame_choice(raw, questions) == "move_away"
+    enderman = {"id": "e1", "type": "minecraft:enderman", "name": "Enderman", "hostile": True,
+                "dist": 6.0, "strikes_within": 3.0, "in_sight": True, "aggressive": True,
+                "approaching": True, "pos": [6.0, 64.0, 0.0]}
+    assert rq.melee_chasing({**facts, "hostiles": [enderman]}) is True
+    assert rq.hold_option({**facts, "hostiles": [enderman]}) == ""
+    assert rq.hold_option({**facts, "hostiles": [enderman], "hurt_here": {"times": 2, "seconds": 3}}) == ""
+    for changed in ({"in_sight": False}, {"approaching": False}, {"aggressive": False}):
+        assert rq.hold_option({**facts, "hostiles": [{**enderman, **changed}]})
+    # An aggressive shooter behind cover is no melee chase: staying behind cover is still offered.
+    skeleton = {"id": "s1", "type": "minecraft:skeleton", "name": "Skeleton", "hostile": True,
+                "dist": 6.0, "strikes_within": 0.0, "in_sight": True, "aggressive": True,
+                "approaching": True, "pos": [6.0, 64.0, 0.0]}
+    assert rq.melee_chasing({**facts, "hostiles": [skeleton]}) is False
+    assert rq.hold_option({**facts, "hostiles": [skeleton]}) != ""
 
 
-def test_the_frame_says_the_agent_holds_the_body_when_it_does():
-    assert rq.agent_state_sentence({"ladder_held": True, "agent_thinking": True}) == rq.HELD_WORDS
+def test_the_frame_says_the_body_acts_on_its_own_when_the_agent_does_not_direct_it():
     assert rq.agent_state_sentence({}) == "The Agent is not directing the Body right now; the Body acts on its own."
 
 
@@ -101,7 +104,7 @@ def test_stance_check_question_says_the_stance_the_body_now_and_how_far_it_has_m
     assert state["movement_since_chosen"] == ("Since the current action was chosen 8 seconds ago, the Body has "
                                               "moved 3 blocks: 2 blocks up and 2 blocks across.")
     assert state["position"] == "now at [53.0, 116.0, -86.0]."
-    # The replayed wording (bench5, run-3 12:15:00).
+    # The replayed wording.
     assert rq.moved_since_sentence([42.6, 77.4, 4.5], [41.4, 88.2, 4.5], 9) == (
         "Since the current action was chosen 9 seconds ago, the Body has moved 11 blocks: 11 blocks up and "
         "1 block across.")
@@ -124,9 +127,8 @@ def test_falling_air_asks_a_running_protection_again_once():
     assert not due(under, {"facts": {"health": 20, "oxygen": 120}})
 
 
-
 def test_a_fall_asks_a_running_protection_again_once_per_fall():
-    # end run-33 19:47: thrown off a tower during engage, nothing asked until 2.7 blocks were left.
+    # Thrown off a tower during engage, nothing asked until a few blocks were left.
     due = BodyLoop._protection_frame_due
     record = {"supervision_context": {"is_reflex_action": True, "reflex_action_choice": "engage"}}
     fall = {"fallen": 2.1, "ground_below": 27.0, "lands_on": "end_stone"}
@@ -184,7 +186,7 @@ class _Client:
 def test_the_stance_check_wakes_the_agent_only_when_the_reading_breaks(choice):
     told = []
     loop = _loop({})
-    loop.runtime.notify_reflex_fact = told.append
+    loop.runtime.post_wake = told.append
     loop._client = _Client(choice)
     record = {"call_id": "reflex-idle-7", "tool": "engage_entity", "cancel_requested": False,
               "supervision_context": {"is_reflex_action": True, "reflex_action_choice": "engage",
@@ -208,12 +210,12 @@ def test_the_stance_check_wakes_the_agent_only_when_the_reading_breaks(choice):
         assert not told and not wake.is_set() and "stance_due" not in record
         return
     assert record["stance_broken"] and record["stance_due"] and wake.is_set()
-    assert told[0]["kind"] == "stance" and told[0]["status"] == "stance_left" and told[0]["stance"] == POCKET
+    assert told[0]["kind"] == "stance_left" and POCKET in told[0]["fact"]
     assert loop._stance_left == (POCKET, datetime(2026, 11, 7, 13, 17, 9, tzinfo=timezone.utc))
 
 
 def test_the_stance_check_takes_the_position_from_the_latest_facts_when_the_frame_lacks_it():
-    """easy run-5, 17:44:51 and 17:44:56: running frames without a position."""
+    """Running frames without a position."""
     loop = _loop({})
     loop._client = _Client("holds")
     seen = body()
@@ -235,7 +237,7 @@ def test_the_stance_check_takes_the_position_from_the_latest_facts_when_the_fram
 
 
 def test_the_stance_follows_what_the_body_has_done(tmp_path):
-    """ladder-item-consolidation-20261108 §3: an item's stance is set by the item's
+    """An item's stance is set by the item's
     first successful Body result and stays after the run; an item without one
     leaves the stance as it is; the Agent's later update_life stance replaces
     it; a death, a broken reading or the Agent clearing it ends whichever is current."""
@@ -313,7 +315,7 @@ def test_the_stance_follows_what_the_body_has_done(tmp_path):
 
 
 def test_a_running_protective_action_offers_staying_only_under_a_stance():
-    """easy run-5, 17:44:51: a flight under a stance that still held went on 22 s."""
+    """A flight under a stance that still held went on and on."""
     from minebot.app.direct_call_supervision import CallSupervisor
     record = {"tool": "move_away", "params": {},
               "supervision_context": {"is_reflex_action": True, "reflex_action_choice": "move_away"}}
@@ -324,10 +326,21 @@ def test_a_running_protective_action_offers_staying_only_under_a_stance():
     bare = CallSupervisor._options_for(SimpleNamespace(name="move_away"), record,
                                        execution={"state": "running", "facts": body()})
     assert "stay_put" not in bare
-    question = rq.frame_questions(under, protecting=True, running_protection=True)
-    assert set(question) == {"q"} and "stay_put" in question["q"]["criteria"]
-    assert rq.frame_choice({"answers": {"q": {"choice": "stay_put"}}}, question) == "stay_put"
     falling = {**body(), **stance(), "fall": {"fallen": 3.0, "ground_below": 9, "lands_on": "end_stone"}}
     assert rq.hold_option(falling) == ""
     assert "stay_put" not in CallSupervisor._options_for(SimpleNamespace(name="move_away"), record,
                                                          execution={"state": "running", "facts": falling})
+
+
+
+@pytest.mark.parametrize("distance,closing,seconds", [(6, False, 1), (5, True, .5), (6, False, 2)])
+def test_short_verified_melee_route_around_cover_rules_out_standing(distance, closing, seconds):
+    threat = {"id": "e", "type": "mob", "hostile": True, "dist": distance, "aggressive": True,
+              "approaching": closing, "in_sight": False, "strikes_within": 3}
+    source = {"id": "e", "way": "melee", "via": "walk", "earliest_s": seconds, "health": 4}
+    facts = {**body(), **stance(), "hostiles": [threat], "exposure_cost": {"age_ticks": 1},
+             "exposure_here": {"sources": [source]}}
+    assert not rq.hold_option(facts, blocked_line=True)
+    for changed in ({"via": "unwalked"}, {"earliest_s": None}, {"earliest_s": 2.1}, {"way": "shot"}):
+        assert rq.hold_option({**facts, "exposure_here": {"sources": [{**source, **changed}]}})
+    assert rq.hold_option({**facts, "exposure_cost": {"age_ticks": 100}})

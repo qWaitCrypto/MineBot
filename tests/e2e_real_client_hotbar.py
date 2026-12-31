@@ -1,6 +1,6 @@
 """Held-item check with a full hotbar, in a disposable client world.
 
-Track P of eval-20261019 lost every bucket and fire use and 114 meals: the
+Bucket and fire uses and meals were lost when the
 item was brought into hotbar slot 0 and Baritone put the pickaxe back there
 before the use. This puts a pickaxe in slot 0, fills the rest of the hotbar,
 keeps the items to use in the main inventory and calls the production tools.
@@ -13,8 +13,6 @@ import time
 from pathlib import Path
 
 from minebot.app.phase1_runtime import Phase1RuntimeConfig, build_phase1_registry
-from minebot.contract import Region
-from minebot.game.governance import GovernancePolicy
 from minebot.game.rcon import RconClient, RconConfig
 from minebot.game.real_client_body import RealClientBody
 from minebot.game.real_client_ipc import RealClientIpc
@@ -35,9 +33,7 @@ def main() -> int:
                  if "=" in line and not line.startswith("#"))
     rcon = RconClient(RconConfig(port=args.rcon_port, password=props["rcon.password"]))
     body = RealClientBody(args.bot, RealClientIpc(port=args.ipc_port, timeout_s=30))
-    region = Region("hotbar-fixture", (X - 32, Y - 16, Z - 32), (X + 32, Y + 16, Z + 32))
-    registry = build_phase1_registry(body, Phase1RuntimeConfig(region, body_provider="real_client",
-        governance_policy=GovernancePolicy(natural_regions=[region], bot_name=args.bot)))
+    registry = build_phase1_registry(body, Phase1RuntimeConfig(body_provider="real_client"))
     report: dict = {"records": [], "model_calls": 0,
                     "conditions": "disposable local world; RCON-built platform and inventory; production tool calls"}
     bot = args.bot

@@ -50,7 +50,7 @@ def test_anthropic_env_defaults_to_messages_sdk_and_standard_key() -> None:
     assert provider.model_settings_for("primary").reasoning.effort == "high"
     asyncio.run(provider.aclose())
 
-    with pytest.raises(AppConfigError, match="Responses kernel"):
+    with pytest.raises(AppConfigError, match="SDK kernel"):
         provider_registry_from_env(
             {
                 "MINEBOT_AGENT_KERNEL": "responses",
@@ -341,6 +341,22 @@ def test_anthropic_history_breakpoint_sits_in_front_of_the_volatile_context() ->
     assert first["system"] == second["system"] and first["tools"] == second["tools"]
     assert first["messages"][:-1] == second["messages"][:-1]
     assert first["messages"][-1]["content"][:-1] == second["messages"][-1]["content"][:-1]
+
+
+def test_anthropic_tool_result_marks_explicit_minebot_failures() -> None:
+    model = AnthropicMessagesModel(model="claude", api_key="test-key", prompt_cache=False)
+    try:
+        for outcome, is_error in (({"success": False, "reason": "program_invalid"}, True),
+                                  ({"success": True, "reason": "loaded"}, False),
+                                  ({"inventory": {}}, False)):
+            history = _history_with_context("STATE: x")
+            history[-2]["output"] = json.dumps(outcome)
+            payload = model._payload("sys", history, ModelSettings(), [_tool()], [], stream=False)
+            block = payload["messages"][-1]["content"][0]
+            assert json.loads(block["content"]) == outcome
+            assert block.get("is_error", False) is is_error
+    finally:
+        asyncio.run(model.close())
 
 
 def test_anthropic_history_breakpoint_without_context_marks_the_last_block() -> None:

@@ -1,4 +1,4 @@
-"""Unit tests for find_hostiles perception (S3)."""
+"""Detection and classification of nearby hostile entities."""
 
 import unittest
 

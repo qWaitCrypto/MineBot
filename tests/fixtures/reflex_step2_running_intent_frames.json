@@ -1,5 +1,5 @@
 {
-  "source": "logs/reflex-always-on-20261013-step2-resume-b/trace.jsonl",
+  "source": "Recorded active Body calls with original timing, vital signs and Decision answers.",
   "scope": "Raw frame, actual clock and vital samples; argument/slot order restored from SDK and prior hotbar. Original content and answers reproduced before offline wording trial. Two boundary frames are unscored.",
   "cases": [
     {

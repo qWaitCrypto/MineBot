@@ -8,6 +8,7 @@ silently falling back between execution kernels.
 from __future__ import annotations
 
 import os
+import uuid
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -19,7 +20,6 @@ from agents import (
     ModelRetryBackoffSettings,
     ModelRetrySettings,
     ModelSettings,
-    OpenAIResponsesModel,
     RetryDecision,
     RetryPolicyContext,
     retry_policies,
@@ -29,6 +29,7 @@ from httpx import AsyncClient, Limits, Timeout, TransportError
 from openai import APIConnectionError, APIError, APIStatusError, APITimeoutError, AsyncOpenAI
 
 from minebot.app.chat_usage import CacheUsageChatCompletionsModel
+from minebot.app.prompt_cache import instructions_after_input
 from minebot.app.request_layout import LayoutReportingResponsesModel, RequestLayoutTracker
 from minebot.brain.provider import ApiShape, Capabilities, ProviderConfig, ProviderKind
 
@@ -170,6 +171,9 @@ class ModelProviderRegistry(ModelProvider):
         self._responses_clients: dict[str, AsyncOpenAI] = {}
         self._models: dict[str, Model] = {}
         self._clients: list[AsyncOpenAI] = []
+        # One id per Agent session. ChatGPT uses the Responses session-id header
+        # for cache affinity independently of the prompt_cache_key in the body.
+        self.session_id = self._env.get("MINEBOT_LLM_SESSION_ID") or "minebot-" + uuid.uuid4().hex
         if install_tracing_policy:
             self.install_tracing_policy()
 
@@ -200,17 +204,20 @@ class ModelProviderRegistry(ModelProvider):
         if "max_tokens" in cfg.settings:
             settings["max_output_tokens"] = cfg.settings["max_tokens"]
         if cfg.auth == "chatgpt":
+            settings["prompt_cache_key"] = self.session_id
+            # Only request comparisons on the plan model verified to accept
+            # prompt_cache_options. Some plan models reject the field.
+            settings["_compare_cache"] = cfg.model == "gpt-6.2-sol"
             # Subscription route excludes sampling and explicit output caps.
             for key in ("temperature", "top_p", "max_output_tokens"):
                 settings.pop(key, None)
-        threshold = cfg.settings.get("compact_threshold", 128_000)
+        threshold = cfg.settings.get("compact_threshold", 150_000)
         mode = cfg.settings.get("context_mode", "native" if cfg.auth == "chatgpt" else "summary")
         settings["_context_mode"], settings["_compact_threshold"] = mode, threshold
         if threshold and mode == "native":
             settings["context_management"] = [{"type": "compaction", "compact_threshold": threshold}]
-        # Cache hints are opt-in: the current official plan endpoint and the
-        # user's third-party endpoint reject newer prompt_cache_options /
-        # prompt_cache_breakpoint controls even for response.model=6.1-sol.
+        # Preserve explicit accounting keys. Compatible endpoints may reject
+        # retention and breakpoint controls, so never add these by default.
         for key in ("prompt_cache_key", "prompt_cache_retention", "extra_body"):
             if key in cfg.settings:
                 if key == "extra_body":
@@ -221,14 +228,34 @@ class ModelProviderRegistry(ModelProvider):
 
     def compact_threshold_for(self, logical_name: str | None = None) -> int:
         """Request size, in tokens, at which the conversation is summarized once."""
-        value = self._require(logical_name or self._default).settings.get("compact_threshold", 128_000)
+        value = self._require(logical_name or self._default).settings.get("compact_threshold", 150_000)
         return max(0, int(value))
+
+    def context_role_for(self, logical_name: str) -> str:
+        """Role of the trailing CURRENT_CONTEXT item on this route (prompt_cache.py).
+
+        A Responses route reads a developer item as program context, and an
+        endpoint that caches only through the last user message then reuses
+        the whole conversation before the turn's user message. Chat
+        Completions, Messages and LiteLLM routes keep a user item: not every
+        compatible server accepts the developer role. ``context_role`` in
+        the settings (MINEBOT_LLM_CONTEXT_ROLE) overrides either default.
+        """
+        cfg = self._require(logical_name)
+        role = cfg.settings.get("context_role")
+        if role:
+            return str(role)
+        return "developer" if cfg.kind == "openai_responses" else "user"
 
     def capabilities_for(self, logical_name: str) -> Capabilities:
         return self._require(logical_name).capabilities
 
     def model_settings_for(self, logical_name: str) -> ModelSettings:
-        return _model_settings(self._require(logical_name))
+        cfg = self._require(logical_name)
+        settings = _model_settings(cfg)
+        if cfg.kind == "openai_responses" and "prompt_cache_key" not in (settings.extra_args or {}):
+            settings = settings.resolve(ModelSettings(extra_args={"prompt_cache_key": self.session_id}))
+        return settings
 
     def logical_names(self) -> list[str]:
         return list(self._configs)
@@ -313,7 +340,8 @@ class ModelProviderRegistry(ModelProvider):
         if cfg.kind == "openai_responses":
             client = self._client(cfg)
             return LayoutReportingResponsesModel(
-                model=cfg.model, openai_client=client, tracker=client.minebot_layout)
+                model=cfg.model, openai_client=client, tracker=client.minebot_layout,
+                inline_instructions=instructions_after_input(cfg.model))
         if cfg.kind == "anthropic_messages":
             from minebot.app.anthropic_model import AnthropicMessagesModel
 
@@ -360,8 +388,14 @@ class ModelProviderRegistry(ModelProvider):
         async def note_layout(request):
             layout.observe(request)
 
+        headers = {}
+        if cfg.kind == "openai_responses":
+            headers["session-id"] = self.session_id
+            if cfg.auth != "chatgpt":
+                headers["x-client-request-id"] = self.session_id
         client = AsyncOpenAI(
             api_key=credential,
+            default_headers=headers,
             base_url="https://api.openai.com/v1" if cfg.auth == "chatgpt" else cfg.base_url,
             max_retries=0,
             # A stalled TLS handshake must not consume the entire SSE idle
@@ -511,8 +545,8 @@ def is_rejected_model_request(exc: BaseException) -> bool:
     request may not meet: not transient, not the account (billing, quota,
     authentication), which no retry mends.
 
-    eval-20261020-m1 run-1: a 400 "rejected by an internal MaaS component"
-    stood the session down, and nothing woke the Agent again.
+    A 400 such as "rejected by an internal MaaS component" used to stand the
+    session down, and nothing woke the Agent again.
     """
     if is_retryable_model_error(exc) or _is_permanent_model_error(exc):
         return False

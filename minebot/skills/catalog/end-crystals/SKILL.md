@@ -1,7 +1,8 @@
 ---
 name: end-crystals
-description: Read this while End crystals still stand on the obsidian pillars, the first stage of the dragon fight - open ones shot with arrows from the ground, caged ones by pillaring up and breaking the iron bars. Mount it on the ladder item that clears crystals.
+description: Read this while End crystals still stand on the obsidian pillars, the first stage of the dragon fight - how open and walled-in crystals are reached and destroyed.
 tools:
+  - read_nearby_entities
   - read_state
   - move_to
   - ranged_attack
@@ -16,65 +17,60 @@ tools:
 
 ## Purpose
 
-Remove every End crystal so the dragon cannot heal. Use it for the ladder item
-"clear the crystals", usually the first stage of `end-dragon-fight`.
+Remove every End crystal so the dragon cannot heal. Usually the first stage
+of `end-dragon-fight`.
 
 ## Done When
 
-- No crystal remains in a fresh entity read.
-- A shot that "completed", or an explosion you heard, is not enough: read the
-  entities.
+- Confirm the pillars are clear from fresh observations. An empty read only
+  covers what the client tracks. A hit or explosion can clear one pillar
+  while the dragon still heals from another.
 
 ## Approach
 
-1. Read the crystal entities. Each has a position (on top of a pillar) and
-   `caged` (iron bars around it).
-2. Do all the open ones first, from the ground; they are fast and safe.
-3. Then the caged ones, one pillar at a time.
-4. After each crystal, read the entities again and move on to the next one.
+- `read_nearby_entities(match="end_crystal", radius=160)` includes crystals
+  tracked beyond bow range. Check coverage. `in_sight` is eye contact with
+  the target. An arrow follows a curve and may pass above a rim.
+- `ranged_attack(target="end_crystal", near=pos, max_range=64)` handles aim,
+  arrow drop and lobs. With a pickaxe in the hotbar it can open a firing
+  gap through reachable bars. Let it try with the cage intact. One arrow
+  can pass through a much smaller opening than the Body can walk through.
+- The blast starts at the base of the crystal and reaches 12 blocks.
+  An opening at eye level with cover below can let the arrow through
+  while shielding most of the Body. Clearing the lower bar as well can
+  expose enough of the Body to kill through full diamond armour.
+  `blast_damage` on the entity estimates direct HP cost **from here, with
+  current cover**. The shot checks again after opening a gap. Knockback,
+  the fall, the dragon and nearby endermen are additional risks.
 
 ## Routes
 
-**Open crystal: arrows from the ground.**
-- Stand 15–40 blocks from the pillar on solid ground away from the edge.
-- `ranged_attack` at the crystal; the Body aims with arrow drop. One arrow
-  usually destroys it.
-- If the result says the arrow struck a block, that block is in the way:
-  move to another side or farther away, then shoot again.
+- A ground shot at range leaves room to move. `shot_blocked_at` names
+  the obstruction. `clear_shot_from`, when available, is another possible
+  line of fire. Check the route to it.
+- To reach bars, the pickaxe needs to be within arm's reach. A lower
+  stand can keep the pillar rim or a solid block between you and the
+  explosion. If you build up, check the overhead column, dragon and
+  descent first. A blast can throw you off even if you survive the hit.
 
-**Caged crystal: pillar, break the bars, come down.**
-- Go to the foot of its pillar. `pillar_up` with carried blocks until the Body
-  stands about level with the cage (the crystal's height gives the target).
-- Break the iron bars on the side facing you with `mine_block_collect`,
-  naming the bars as the target; the Body breaks what it can reach from where
-  it stands. No area needs to be written first.
-- Step back on your own column, then shoot the crystal or hit it once and
-  back off: it explodes and hurts anything close.
-- Come down with `dig_down` before the next crystal.
+### crystals
 
-**Melee on a reachable crystal.**
-- A crystal on a short pillar can be hit with the sword, but the explosion
-  hurts. Prefer one arrow from a few blocks away.
+```json
+{"id": "crystals", "standing": true, "intent": "no End crystal is in sight of the Body", "skills": ["end-crystals"], "measure": {"holds": {"not": {"entities": "end_crystal", "in_sight": true}}},
+ "program": {"code": "r = read_nearby_entities(radius=64, limit=128)\nif not r or not isinstance(r.got, dict):\n    report('the entity read failed: ' + str((r.reason if r is not None else None) or 'no entities'))\n    return\nfor e in r.got.get('entities', []):\n    if e.get('type', '').split(':')[-1] == 'end_crystal' and e.get('in_sight') and e.get('pos'):\n        report(ranged_attack(target='end_crystal', near=e['pos'], max_range=64))\n        return\nreport('no End crystal in sight within 64 blocks of this read')"}}
+```
+
+This example covers visible crystals only. A release is not a hit. A fresh
+entity read shows which tracked crystals remain.
 
 ## Problems And Handling
 
-- **Arrow struck iron bars:** the crystal is caged; use the caged route.
-- **Pillar or descent stopped:** read the returned position and reason. Pick
-  another side of the pillar or another way down; do not repeat the same
-  attempt unchanged.
-- **Dragon charging while you are high up:** a throw from a pillar top is the
-  most common death. If it heads your way, finish the current step quickly or
-  dig down, and go back up after the pass.
-- **Out of blocks:** you cannot pillar. Collect or plan blocks before the caged
-  ones.
-- **Being thrown / falling:** the frame offers `cushion_fall` with a water
-  bucket. The Body pours, lands in the water and takes it back into the
-  bucket in one go. If the result says the water was not taken back, fill the
-  bucket again before going back up: the next throw needs it.
+- **`blast_exceeds_budget`** means no shot was fired. The opening may have
+  changed. A different angle, distance or cover changes the cost.
+- **Pillar or descent stopped:** read the returned position and reason; try
+  another side or another way, not the same attempt unchanged.
+- **Being thrown / falling:** see `end-dragon-fight`.
 
 ## Cautions
 
-- Do not shoot crystals that are close to you; the blast hurts.
-- Stay off the island edge while shooting.
-- An exploded crystal can respawn only if the dragon is summoned again; you do
-  not need to watch them after they are gone.
+- An exploded crystal comes back only if the dragon is summoned again.

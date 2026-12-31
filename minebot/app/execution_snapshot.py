@@ -1,7 +1,6 @@
 """Latest execution snapshot of the Body operation in flight.
 
-One small object per tool call (``BODY_EXECUTION_STATE.md``): what it is doing,
-what last really advanced, and whether it still holds the Body. It is fed by
+One small object per tool call: what it is doing, what last really advanced, and whether it still holds the Body. It is fed by
 the native progress that already reaches the runtime and by the call boundary
 in ``run_tool``. It observes; it is not a lock, a scheduler or a second state
 cache, and it never decides anything.
@@ -20,7 +19,9 @@ from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import Any
 
-from minebot.panel.projection import PROCESS_FIELDS
+from minebot.app.fact_view import SNAPSHOT_SEQ, SURVIVAL_FACT_KEYS
+from minebot.body.combat_facts import entity_distance
+from minebot.contract.messages import PROCESS_FIELDS
 
 TERMINAL_STATES = frozenset({"succeeded", "failed", "cancelled", "unknown"})
 # Displacement while pathing that counts as movement, in blocks (slice-1 rule).
@@ -30,6 +31,10 @@ FACTS_LIST_LIMIT = 64
 FACTS_DICT_LIMIT = 32
 FACTS_STRING_LIMIT = 500
 FACT_FRAME_INTERVAL_S = 1.0
+# The Body's own motion is measured over its position samples of this last
+# span by the client's clock, once they cover at least the shorter one.
+MOTION_WINDOW_S = 1.0
+MOTION_MIN_SPAN_S = 0.3
 
 _PROCESS_PHASES = {
     "builder": "building",
@@ -41,13 +46,30 @@ _PROCESS_PHASES = {
     "elytra": "flying",
     "goal": "moving",
 }
-_NAVIGATION_FACTS = ("dest", "calculating", "path_position", "repeated_failures", "last_failure")
+_NAVIGATION_FACTS = ("dest", "calculating", "path_position", "repeated_failures", "last_failure",
+                     "last_instinct", "instinct_ms", "instinct_since_progress_ms", "no_progress_ms")
 # Facts of the place the Body is in. The Body sends one only while it holds,
-# so a full Body read without it says it is over (landed, out of the cloud);
+# so a full Body read without it says it is over (landed, out of the place);
 # lite progress never carries them. Not merged, a thrown Body fell with no
-# fall fact and a stale "standing in a cloud" in its running frames (end
-# run-34 21:22:51, dragon-unit-tests §6.y.47).
-_PLACE_FACTS = ("fall", "cloud", "hurt_here", "water_source_in_reach", "lava_exit")
+# fall fact and a stale "standing where the place takes health" in its running frames.
+ENTITY_SAMPLE_KEYS = ("nearby_entities", "nearby_hostiles", "entities", "hostiles", "entities_near")
+PLACE_FACT_KEYS = ("air_left_s", "way_up_s", "standing_on", "surface", "projectiles", "shield_raised", "shield_effective",
+                "shield_raise_ticks", "shield_effective_ticks", "damage_events", "weapon_cooldown_ticks", "bow_draw_ticks", "eat_remaining_ticks",
+                "tool_wear", "fall", "hurting_place", "hurt_here", "water_source_in_reach", "lava_exit", "inside_block", "inside_portal",
+                "fire_ticks", "fire_resistant", "water_route", "water_to_step_into", "water_to_step_into_distance", "water_to_step_into_s")
+
+
+def reset_on_transfer(facts: dict[str, Any], sample: Mapping[str, Any]) -> bool:
+    """Drop observations tied to the previous world, preserving the traveller and the job."""
+    dimension = sample.get("dimension")
+    if not dimension or not facts.get("dimension") or dimension == facts["dimension"]:
+        return False
+    for key in (*SURVIVAL_FACT_KEYS, *ENTITY_SAMPLE_KEYS, "entities_truncated", "entities_carried",
+                "nearest_hostile_position", "time", SNAPSHOT_SEQ, "position", "pos", "velocity", "navigation", "walking_leg"):
+        if key not in ("health", "oxygen", "food", "effects", "difficulty", "on_fire", "fire_ticks",
+                       "fire_resistant", "tool_wear", "weapon_cooldown_ticks"):
+            facts.pop(key, None)
+    return True
 
 
 def _utc_now() -> str:
@@ -58,11 +80,9 @@ def _utc_now() -> str:
 def _entity_distance(entity: object) -> float:
     if not isinstance(entity, Mapping):
         return float("inf")
-    dist2 = entity.get("dist2")
-    if isinstance(dist2, (int, float)):
-        return float(dist2)
-    dist = entity.get("dist", entity.get("distance"))
-    return float(dist) ** 2 if isinstance(dist, (int, float)) else float("inf")
+    distance = entity_distance(entity)
+    return distance if distance is not None else float("inf")
+
 
 class _Operation:
     def __init__(self, operation_id: str, tool: str, arguments: Mapping[str, Any]) -> None:
@@ -80,11 +100,14 @@ class _Operation:
         self.last_progress = self.started
         self.progress_signal: str | None = None
         self.facts: dict[str, Any] = {}
+        self.coverage: dict[str, Any] | None = None
         self.vitals: dict[str, float] = {}
         # Evidence baselines; a first sample sets them and proves no progress.
         self.position: tuple[float, float, float] | None = None
         self.start_position: tuple[float, float, float] | None = None
         self.start_dimension: str | None = None
+        # Recent (client seconds, position) samples, for the Body's own velocity.
+        self.track: list[tuple[float, tuple[float, float, float]]] = []
         self.inventory: dict[str, int] | None = None
         self.start_inventory: dict[str, int] | None = None
         self.max_matching: int | None = None
@@ -143,6 +166,10 @@ class ExecutionSnapshots:
                 if failed < op.path_failed:  # a new native action restarted the counter
                     op.path_failed_at_progress = 0
                 op.path_failed = failed
+            if reset_on_transfer(op.facts, payload):
+                # Neither distance nor speed is defined across two coordinate systems.
+                op.position = None
+                op.track.clear()
             signal = self._progress_signal(op, payload)
             if signal is not None:
                 op.last_progress = time.monotonic()
@@ -150,6 +177,15 @@ class ExecutionSnapshots:
                 op.progress_signal = signal
                 op.path_failed_at_progress = op.path_failed
             self._merge_facts(op, payload)
+            # The payload may be sparse. Never attribute retained fields to the newer sample.
+            op.coverage = None
+            if payload.get("snapshot_id") and payload.get("snapshot_seq") is not None:
+                fields = {k: payload[k] for k in ("health", "food", "oxygen", "position") if k in payload}
+                if payload.get("inventory_complete") is True and "inventory" in payload:
+                    fields["inventory"] = payload["inventory"]
+                op.coverage = {"sample": (payload["snapshot_id"], payload["snapshot_seq"], payload.get("dimension")),
+                               "fields": fields}
+            self._track_motion(op, payload)
             self._mark_fact_frame(op)
 
     def tick(self, operation_id: str) -> None:
@@ -205,6 +241,11 @@ class ExecutionSnapshots:
         with self._lock:
             return None if self._current is None else self._payload(self._current)
 
+    def for_context(self) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        with self._lock:
+            op = self._current
+            return (self._payload(op), op.coverage) if op else (None, None)
+
     def last(self) -> dict[str, Any] | None:
         with self._lock:
             return None if self._last is None else json.loads(json.dumps(self._last))
@@ -214,13 +255,6 @@ class ExecutionSnapshots:
     def _owned(self, operation_id: str) -> _Operation | None:
         op = self._current
         return op if op is not None and op.operation_id == operation_id else None
-
-    @staticmethod
-    def _fact_digest(op: _Operation) -> str:
-        return json.dumps(
-            {"phase": op.phase, "facts": _bounded_value(op.facts)},
-            ensure_ascii=False, sort_keys=True, default=str,
-        )
 
     @staticmethod
     def _mark_fact_frame(op: _Operation, *, force: bool = False) -> None:
@@ -276,8 +310,15 @@ class ExecutionSnapshots:
         inventory = payload.get("inventory")
         if not isinstance(inventory, Mapping):
             inventory = payload.get("inventory_counts")
-        if (not payload.get("lite") or payload.get("inventory_complete") is True) and isinstance(inventory, Mapping) and payload.get("inventory_complete") is not False:
-            counts = {str(key): int(value) for key, value in inventory.items() if isinstance(value, int)}
+        # Only compare whole bags. A partial read still replaces the displayed counts.
+        if isinstance(inventory, Mapping):
+            counts = {str(key): int(value) for key, value in inventory.items()
+                      if isinstance(value, int) and not isinstance(value, bool)}
+            complete = payload.get("inventory_complete", not payload.get("lite"))
+            selected = payload.get("inventory_includes_selected", True)
+            op.facts.update(inventory=counts, inventory_complete=complete, inventory_includes_selected=selected)
+            if not complete or not selected:
+                return signal
             if op.inventory is None:
                 op.start_inventory = dict(counts)
             elif counts != op.inventory:
@@ -286,9 +327,51 @@ class ExecutionSnapshots:
         return signal
 
     @staticmethod
+    def _track_motion(op: _Operation, payload: Mapping[str, Any]) -> None:
+        """The Body's own velocity in blocks a second (fact ``velocity``),
+        from its position samples over the last MOTION_WINDOW_S by the
+        client's clock (``sampled_at_ms``). The lite samples come several
+        times a second; the full reads that set ``position`` lag by up to a
+        second, in which a sprinting Body covers six blocks."""
+        position = payload.get("pos", payload.get("position"))
+        at = payload.get("sampled_at_ms")
+        if (not isinstance(position, (list, tuple)) or len(position) != 3
+                or not isinstance(at, (int, float)) or isinstance(at, bool)):
+            return
+        now = at / 1000.0
+        here = (float(position[0]), float(position[1]), float(position[2]))
+        op.track = [(t, p) for t, p in op.track if 0.0 < now - t <= MOTION_WINDOW_S] + [(now, here)]
+        start, first = op.track[0]
+        if now - start >= MOTION_MIN_SPAN_S:
+            op.facts["velocity"] = [round((b - a) / (now - start), 1) for a, b in zip(first, here)]
+
+    @staticmethod
     def _merge_facts(op: _Operation, payload: Mapping[str, Any]) -> None:
         facts = op.facts
         facts["source"] = "client"
+        # A fresh idle reading belongs to this action only. New native
+        # progress supersedes it, even when the progress sample is lite.
+        if payload.get("body_read") or payload.get("action_id"):
+            facts.pop("active_action_known", None)
+            facts.pop("active_action_id", None)
+            facts.pop("melee_target_id", None)
+            owner = payload.get("active_action_id") if payload.get("body_read") else payload.get("action_id")
+            facts.pop("combat_progress", None)
+            progress = payload.get("combat_progress")
+            if owner and owner == op.action_id and isinstance(progress, Mapping) and progress.get("owner") == owner:
+                facts["combat_progress"] = dict(progress)
+            if owner and owner == op.action_id and payload.get("melee_target_id"):
+                facts["melee_target_id"] = payload["melee_target_id"]
+        if payload.get("body_read") and payload.get("active_action_known") is True:
+            facts.update(active_action_known=True, active_action_id=payload.get("active_action_id"))
+        # A motion sample can report its current escape leg without
+        # claiming any fresh terrain, cover or first-step measurement.
+        if payload.get("action_id") or payload.get("body_read"):
+            facts.pop("walking_leg", None)
+            leg = payload.get("walking_leg")
+            if (isinstance(leg, Mapping) and op.action_id and leg.get("action_id") == op.action_id
+                    and payload.get("action_id") == op.action_id):
+                facts["walking_leg"] = dict(leg)
         explicit_phase = payload.get("phase")
         if isinstance(explicit_phase, str) and explicit_phase.strip():
             # Body transactions may report a meaningful lifecycle phase that
@@ -296,18 +379,33 @@ class ExecutionSnapshots:
             # It is still evidence from the same snapshot stream, never a
             # supervisor-side inference.
             op.phase = explicit_phase.strip()[:80]
+        finishing = payload.get("finishing")
+        if isinstance(finishing, str) and finishing.strip():
+            # Kept for the rest of the call: later native samples set the phase from navigation.
+            facts["finishing"] = finishing.strip()[:80]
         if op.position is not None:
-            facts["position"] = [round(value, 1) for value in op.position]
+            position = [round(value, 1) for value in op.position]
+            if facts.get("position") != position:
+                facts.pop("surface", None)
+            facts["position"] = position
         if op.start_position is not None:
             facts["start_position"] = [round(value, 1) for value in op.start_position]
         if op.start_dimension is not None:
             facts["start_dimension"] = op.start_dimension
+        if payload.get("dimension"):
+            facts["dimension"] = payload["dimension"]
         navigation = payload.get("navigation") if isinstance(payload.get("navigation"), Mapping) else None
         if navigation is not None:
             facts["navigation"] = {key: navigation[key] for key in _NAVIGATION_FACTS if key in navigation}
         # Preserve adjacent Body samples as facts for the question builder.
         # A previous value is evidence only for this immediately preceding
         # sample; the supervisor decides what that change means.
+        # Air seconds and route cost are optional projections of a single
+        # water observation. Neither describes a later breath on dry land.
+        if "oxygen" in payload or "water_mobility" in payload:
+            facts.pop("air_left_s", None)
+        if "water_mobility" in payload or payload.get("in_water") is False:
+            facts.pop("way_up_s", None)
         for vital in ("oxygen", "health", "food"):
             current = payload.get(vital)
             if isinstance(current, (int, float)):
@@ -319,32 +417,50 @@ class ExecutionSnapshots:
                     elif vital == "health":
                         facts.pop("recently_hurt", None)
                 op.vitals[vital] = float(current)
+        # Lite motion carries the last draw check until the hand changes.
+        # An explicit null means no usable weapon even with a sword in the bag.
+        if "usable_melee_weapon" in payload:
+            facts["usable_melee_weapon"] = payload["usable_melee_weapon"]
+        elif ("inventory" in payload or "inventory_counts" in payload
+              or ("selected_item" in payload and payload["selected_item"] != facts.get("selected_item"))):
+            facts.pop("usable_melee_weapon", None)
         for key in (
-            "pathing", "builder_paused", "selected_item", "selected_item_known",
+            "pathing", "builder_paused", "selected_item", "selected_item_known", "armor", "offhand_item",
             "inventory_complete", "inventory_includes_selected", "creative",
-            "any_process_active", "scaffold_blocks", "health", "food", "oxygen",
-            # These are ambient survival and safety facts.  They are copied
-            # from the Body frame; the snapshot does not infer them.
-            "in_water", "submerged", "water", "on_ground", "head_in_liquid", "in_lava", "on_fire", "cloud", "steps", "exposed_ores",
-            "lava_exit", "standing_on", "food_available", "food_item", "last_shot",
-            "fall", "hurt_here", "water_source_in_reach",
-            "nearest_hostile_position",
+            "any_process_active", "scaffold_blocks", "food_available", "food_item", "nearest_hostile_position",
+            # Copied from the Body frame; the snapshot does not infer them.
+            *SURVIVAL_FACT_KEYS,
+            # The sample's own version, when the Body gives one.
+            SNAPSHOT_SEQ,
         ):
             if key in payload:
                 facts[key] = payload[key]
+        # A new incoming shot or failed route cannot borrow footing from an older position.
+        escape = payload.get("escape")
+        if "steps" not in payload and (payload.get("projectiles") or
+                (isinstance(escape, Mapping) and escape.get("reason") == "no_escape")):
+            facts.pop("steps", None)
         if payload.get("body_read") is True:
-            for key in _PLACE_FACTS:
+            for key in PLACE_FACT_KEYS:
                 if key not in payload:
                     facts.pop(key, None)
-        entity_keys = ("nearby_entities", "nearby_hostiles", "entities", "hostiles")
-        if any(key in payload and isinstance(payload[key], (list, tuple)) for key in entity_keys):
-            for key in entity_keys:
+        # Lite progress carries the last combat sample. It has not surveyed the new position.
+        if "exposed_ores" not in payload:
+            facts.pop("exposed_ores", None)
+        if any(key in facts for key in ENTITY_SAMPLE_KEYS):
+            facts["entities_carried"] = True
+        if any(key in payload and isinstance(payload[key], (list, tuple)) for key in ENTITY_SAMPLE_KEYS):
+            for key in ENTITY_SAMPLE_KEYS:
                 facts.pop(key, None)
-        for key in entity_keys:
+            facts.pop("entities_carried", None)
+            facts["entities_truncated"] = bool(payload.get("entities_truncated")) or any(
+                isinstance(payload.get(key), (list, tuple)) and len(payload[key]) > 32
+                for key in ("nearby_entities", "entities", "entities_near"))
+        for key in ENTITY_SAMPLE_KEYS:
             if key in payload and isinstance(payload[key], (list, tuple)):
                 # Nearest first, as the perception read does: the native list
                 # arrives in no particular order, and cutting it at 32 dropped a
-                # skeleton 8 blocks away while it was shooting (step6 claude2).
+                # skeleton 8 blocks away while it was shooting.
                 facts[key] = sorted(payload[key], key=_entity_distance)[:32]
         active = [name for name, field in PROCESS_FIELDS.items() if payload.get(field) is True]
         if any(field in payload for field in PROCESS_FIELDS.values()):
@@ -352,10 +468,14 @@ class ExecutionSnapshots:
         construction = payload.get("construction_progress")
         if isinstance(construction, Mapping):
             facts["construction"] = {key: construction[key]
-                                     for key in ("expected_cells", "matching_cells", "material_item")
+                                     for key in ("expected_cells", "matching_cells", "material_item",
+                                                 "step_outcomes", "last_cell", "last_outcome", "failed_cell", "failure")
                                      if key in construction}
-        if op.inventory is not None and op.start_inventory is not None:
-            facts["inventory"] = dict(op.inventory)
+        if facts.get("inventory_complete") is False or facts.get("inventory_includes_selected") is False:
+            facts.pop("inventory_delta", None)
+            facts.pop("inventory_delta_omitted", None)
+        elif op.inventory is not None and op.start_inventory is not None:
+            facts.pop("inventory_delta_omitted", None)
             delta = {item: count - op.start_inventory.get(item, 0)
                      for item, count in op.inventory.items() if count != op.start_inventory.get(item, 0)}
             delta.update({item: -count for item, count in op.start_inventory.items() if item not in op.inventory})

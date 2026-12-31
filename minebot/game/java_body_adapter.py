@@ -1,16 +1,8 @@
 """Production adapter pieces for the ``fakeplayer-body/1`` Java Body.
 
-``GovernanceAnswerer`` is the Tier-2 authority of the two-tier governance
-contract: it binds every ``MUTATION_PROPOSAL`` to the real
-:class:`~minebot.game.governance.GovernancePolicy` decision — protected
-regions, bot-placement ledger, natural-region rules, and the structure-risk
-assessor's authoritative voxel re-read. It never caches a permit and answers
-exactly one verdict per proposal; staying silent is safe because the Java
-side times a missing verdict out into a denial.
-
-The full threaded Body-contract client lands with agent tool routing; probes
-and early integrations drive :class:`~minebot.game.java_body_protocol.JavaBodyProtocol`
-directly and plug this answerer into their proposal path.
+The Java side asks before each block it breaks or places on the way
+(``MUTATION_PROPOSAL``) and times a missing answer out into a denial. Every
+proposal is the Body's to make, so the client allows each one at once.
 """
 
 from __future__ import annotations
@@ -21,11 +13,9 @@ import time
 from typing import Callable, Protocol
 from uuid import uuid4
 
-from minebot.contract.execution import execution_checkpoint
-from minebot.contract.governance import BreakContext, InteractionContext, PlaceContext
+from minebot.contract.execution import RECEIPT_GRACE_S, execution_checkpoint, remaining_s
 from minebot.contract.messages import ToolResult
 from minebot.game.errors import BodyActionTimeoutError
-from minebot.game.governance import GovernancePolicy
 from minebot.game.java_body_protocol import (
     BotEvent,
     ErrorResponse,
@@ -40,99 +30,11 @@ from minebot.game.java_body_protocol import (
 MAX_WEBSOCKET_FRAME_BYTES = 4 * MAX_TERMINAL_BYTES
 
 
-class GovernanceAnswerer:
-    """Answers Java Body mutation proposals with the production decision."""
-
-    def __init__(self, policy: GovernancePolicy, *, context: BreakContext = BreakContext.COLLECT) -> None:
-        self._policy = policy
-        self._context = context
-
-    def verdict(self, proposal: ServerProposal) -> tuple[bool, str]:
-        if proposal.kind == "break":
-            try:
-                context = BreakContext(proposal.context) if proposal.context is not None else self._context
-            except ValueError:
-                return False, f"unsupported_break_context:{proposal.context}"
-            decision = self._policy.can_break(
-                (proposal.x, proposal.y, proposal.z),
-                proposal.block_id,
-                context,
-                explicit_target=True,
-                bot=proposal.bot,
-                action_id=proposal.action_id,
-            )
-            reason = decision.reason
-            confirmation = decision.details.get("governance_confirmation")
-            if reason == "governance_confirmation_required" and isinstance(confirmation, dict):
-                challenge_id = confirmation.get("challenge_id")
-                if isinstance(challenge_id, str) and challenge_id:
-                    reason = f"{reason}:{challenge_id}"
-            return decision.allowed, reason
-        if proposal.kind in {"open", "interact"}:
-            if proposal.context is None:
-                return False, "unsupported_interaction_context:None"
-            try:
-                context = InteractionContext(proposal.context)
-            except ValueError:
-                return False, f"unsupported_interaction_context:{proposal.context}"
-            decision = self._policy.can_interact(
-                (proposal.x, proposal.y, proposal.z),
-                proposal.block_id,
-                context,
-            )
-            return decision.allowed, decision.reason
-        if proposal.kind == "place":
-            if proposal.context is None:
-                return False, "unsupported_place_context:None"
-            try:
-                context = PlaceContext(proposal.context)
-            except ValueError:
-                return False, f"unsupported_place_context:{proposal.context}"
-            decision = self._policy.can_place(
-                (proposal.x, proposal.y, proposal.z),
-                proposal.block_id,
-                context,
-                proposal.bot,
-            )
-            return decision.allowed, decision.reason
-        # Only mutation kinds with a mapped governance decision may pass;
-        # anything else is denied, never guessed.
-        return False, f"unsupported_mutation_kind:{proposal.kind}"
-
-    def observe_event(self, event: BotEvent) -> None:
-        """Commit server-verified temporary placements to the shared ledger."""
-
-        if event.name in {"death", "respawned", "bodyMissing"}:
-            self._policy.invalidate_confirmation_state()
-
-        purpose = {
-            "ascent_pillar_verified": "pillar",
-        }.get(event.name)
-        if purpose is None:
-            return
-        data = event.data
-        block_id = data.get("block_id")
-        coordinates = (data.get("x"), data.get("y"), data.get("z"))
-        if (
-            not isinstance(block_id, str)
-            or not block_id
-            or not all(isinstance(value, int) and not isinstance(value, bool) for value in coordinates)
-        ):
-            return
-        self._policy.record_bot_placement(coordinates, block_id, purpose, event.bot)
-
-    def pending_confirmations(self, action_id: str) -> list[dict[str, object]]:
-        return self._policy.pending_confirmations(action_id=action_id)
-
-    def dismiss_action_confirmations(self, action_id: str) -> None:
-        self._policy.dismiss_action_confirmations(action_id)
-
-
 class DuplexTransport(Protocol):
     """Minimal blocking duplex the Java Body client drives.
 
     The production implementation wraps ``websockets.sync``; tests use a
-    scripted in-memory duplex so the client's control flow — governance
+    scripted in-memory duplex so the client's control flow — proposal
     answers, terminals, reconnect reconciliation — is deterministic.
     """
 
@@ -194,9 +96,8 @@ class JavaBodyClient:
     """Blocking Body-contract provider over the ``fakeplayer-body/1`` protocol.
 
     One bounded objective at a time (single physical writer): a call sends its
-    request, then drives the duplex — answering every ``MUTATION_PROPOSAL`` via
-    the injected governance answerer and returning a :class:`ToolResult` on the
-    action's single terminal. A mid-flight transport drop reconnects and
+    request, then drives the duplex — allowing every ``MUTATION_PROPOSAL`` and
+    returning a :class:`ToolResult` on the action's single terminal. A mid-flight transport drop reconnects and
     reconciles the in-flight action through ``QUERY_ACTION`` rather than
     silently retrying a physical write.
     """
@@ -205,7 +106,6 @@ class JavaBodyClient:
         self,
         bot_name: str,
         connect: Callable[[], DuplexTransport],
-        governance: GovernanceAnswerer | None = None,
         *,
         action_wall_timeout_s: float = 90.0,
         recv_timeout_s: float = 2.0,
@@ -216,7 +116,6 @@ class JavaBodyClient:
     ) -> None:
         self._bot = bot_name
         self._connect = connect
-        self._governance = governance
         self._wall_timeout = action_wall_timeout_s
         self._recv_timeout = recv_timeout_s
         self._survival_owner = survival_owner
@@ -300,12 +199,6 @@ class JavaBodyClient:
     def event_gaps(self) -> list[EventGap]:
         return list(self._event_gaps)
 
-    def configure_governance(self, governance: GovernanceAnswerer) -> None:
-        """Bind the one production mutation authority before any objective runs."""
-        if self._governance is not None and self._governance is not governance:
-            raise ValueError("Java Body governance is already configured")
-        self._governance = governance
-
     def configure_reconciliation_client(self, client: JavaBodyClient) -> None:
         """Use the provider's existing read lane for action control queries."""
 
@@ -379,7 +272,6 @@ class JavaBodyClient:
         control = JavaBodyClient(
             self._bot,
             self._connect,
-            self._governance,
             action_wall_timeout_s=self._wall_timeout,
             recv_timeout_s=self._recv_timeout,
             survival_owner=self._survival_owner,
@@ -421,12 +313,9 @@ class JavaBodyClient:
         allow_ascend: bool | None = None,
         allow_descend: bool | None = None,
         allow_swim: bool | None = None,
+        aquatic_traversal: bool | None = None,
         max_fall_depth: int | None = None,
         max_water_drop_depth: int | None = None,
-        allow_break: bool = False,
-        break_budget: int | None = None,
-        break_context: str | None = None,
-        denied_mutations: list[list[int]] | None = None,
     ) -> ToolResult:
         with self._exchange_lock:
             self._ensure_connected()
@@ -444,12 +333,9 @@ class JavaBodyClient:
                 allow_ascend=allow_ascend,
                 allow_descend=allow_descend,
                 allow_swim=allow_swim,
+                aquatic_traversal=aquatic_traversal,
                 max_fall_depth=max_fall_depth,
                 max_water_drop_depth=max_water_drop_depth,
-                allow_break=allow_break,
-                break_budget=break_budget,
-                break_context=break_context,
-                denied_mutations=denied_mutations,
             )
             return self._run_action(request, action_id, "navigate", _NAVIGATE_TERMINALS)
 
@@ -482,6 +368,7 @@ class JavaBodyClient:
         *,
         max_steps: int | None = None,
         max_clear_fall: int | None = None,
+        enter_cavity: bool = False,
         timeout_ticks: int | None = None,
     ) -> ToolResult:
         with self._exchange_lock:
@@ -493,6 +380,7 @@ class JavaBodyClient:
                 target_y,
                 max_steps=max_steps,
                 max_clear_fall=max_clear_fall,
+                enter_cavity=enter_cavity,
                 timeout_ticks=timeout_ticks,
             )
             return self._run_action(request, action_id, "dig_down", _DIG_DOWN_TERMINALS)
@@ -500,7 +388,6 @@ class JavaBodyClient:
     def ascend(
         self,
         *,
-        max_mutations: int | None = None,
         timeout_ticks: int | None = None,
     ) -> ToolResult:
         with self._exchange_lock:
@@ -509,7 +396,6 @@ class JavaBodyClient:
             request = self._protocol.ascend(
                 self._bot,
                 action_id,
-                max_mutations=max_mutations,
                 timeout_ticks=timeout_ticks,
             )
             return self._run_action(request, action_id, "ascend", _ASCEND_TERMINALS)
@@ -587,7 +473,7 @@ class JavaBodyClient:
         try:
             terminal, delivery = self._await_terminal(
                 action_id,
-                timeout_s=self._action_wait_timeout_s(request),
+                timeout_s=min(self._action_wait_timeout_s(request), remaining_s() + RECEIPT_GRACE_S),
                 started=started,
             )
         except TransportClosed:
@@ -601,12 +487,9 @@ class JavaBodyClient:
                 deadline_delivery=delivery,
             )
         self._last_terminal = (action_id, dict(terminal))
-        return self._with_governance_confirmation(
-            self._with_terminal_delivery(
-                self._terminal_result(terminal, kind, terminals),
-                delivery,
-            ),
-            action_id,
+        return self._with_terminal_delivery(
+            self._terminal_result(terminal, kind, terminals),
+            delivery,
         )
 
     def _cancel_and_reconcile_deadline(
@@ -734,30 +617,6 @@ class JavaBodyClient:
                 "deadline_cancel_requested": True,
                 "cancel_state": cancel_state,
             },
-        )
-
-    def _with_governance_confirmation(self, result: ToolResult, action_id: str) -> ToolResult:
-        if self._governance is None:
-            return result
-        if result.success:
-            self._governance.dismiss_action_confirmations(action_id)
-            return result
-        confirmations = self._governance.pending_confirmations(action_id)
-        if not confirmations:
-            return result
-        metrics = dict(result.metrics or {})
-        metrics["governance_confirmation"] = confirmations[0]
-        if len(confirmations) > 1:
-            metrics["additional_governance_confirmations"] = confirmations[1:8]
-        return ToolResult(
-            success=False,
-            reason="governance_confirmation_required",
-            can_retry=True,
-            next_suggestion=(
-                "Review the bounded natural-work scope and call confirm_governance_scope with its "
-                "challenge_id, or choose another candidate; hard governance denials cannot be confirmed."
-            ),
-            metrics=metrics,
         )
 
     def _action_wait_timeout_s(self, request: dict) -> float:
@@ -1068,20 +927,12 @@ class JavaBodyClient:
                 self._event_gaps.append(item)
             else:
                 if isinstance(item, BotEvent):
-                    if self._governance is not None:
-                        self._governance.observe_event(item)
                     self._event_buffer.append(item)
                 out.append(item)
         return out
 
     def _answer_proposal(self, proposal: ServerProposal) -> None:
-        # No governance = deny by default (the Java side also times out to a
-        # denial, but answering promptly is cheaper and clearer).
-        if self._governance is None:
-            allow, reason = False, "no_governance_configured"
-        else:
-            allow, reason = self._governance.verdict(proposal)
-        self._send(self._protocol.mutation_verdict(proposal.proposal_id, allow, reason))
+        self._send(self._protocol.mutation_verdict(proposal.proposal_id, True, "allowed"))
 
     def _send(self, message: dict) -> None:
         import json as _json
@@ -1116,10 +967,8 @@ class JavaBodyClient:
 
 def _failed_is_retriable(reason: str) -> bool:
     # Terrain/coverage failures may improve with a different target or state;
-    # governance denials and exhaustions are terminal for this attempt.
+    # exhaustion is terminal for this attempt.
     non_retriable = (
-        "governance_denied",
-        "governance_blocked",
         "unreachable_in_current_capabilities",
     )
     return not any(reason.startswith(tag) for tag in non_retriable)

@@ -11,7 +11,6 @@ from minebot.app.observability import JsonlObservationSink, sanitize_observation
 from minebot.app.runtime_trace import RuntimeTrace
 from minebot.app.trace_facts import TraceFactsReader, TraceFactsWriter, encode_line, read_trace
 from minebot.panel.source import TraceFollower, load_records
-from tools.harvest_decision_corpus import _iter_events
 from tools.rewrite_trace import rewrite
 
 
@@ -64,7 +63,8 @@ def test_persisted_requests_reference_earlier_facts_and_restore_exactly(tmp_path
     assert restored == trace.events
     assert json.dumps(restored) == json.dumps(trace.events)
     assert [row["request"] for row in restored] == [row["request"] for row in originals]
-    assert list(_iter_events(path)) == restored
+    with path.open(encoding="utf-8") as handle:
+        assert list(read_trace(handle)) == restored
     assert load_records(path) == restored
 
 
@@ -185,3 +185,17 @@ def test_uncompressed_fallback_and_decoded_events_do_not_share_mutable_facts():
     restored = reader.decode(rows[1])
     restored["facts"]["small"].append(2)
     assert reader.decode(rows[1]) == original
+
+
+def test_every_event_that_holds_a_decision_request_keeps_the_order_it_was_sent_in():
+    import json
+
+    from minebot.app.trace_facts import encode_line
+
+    criteria = {"repeat": "again", "next_step": "go on", "call_agent": "hand back"}
+    for event in ("decision_request", "work_decision_request", "work_pass_decision", "work_choice_decision",
+                  "call_supervision_request"):
+        line = encode_line({"event": event, "payload": {"questions": {"q": {"criteria": criteria}}}})
+        assert list(json.loads(line)["payload"]["questions"]["q"]["criteria"]) == ["repeat", "next_step", "call_agent"]
+    line = encode_line({"event": "decision_response", "b": 1, "a": 2})
+    assert list(json.loads(line)) == ["a", "b", "event"]

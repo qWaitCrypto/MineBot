@@ -1,4 +1,4 @@
-"""Storing by the Agent's plan and taking by the Body's record (vision-and-home-20261028.md §7.7, Body)."""
+"""Storing by the Agent's plan and taking by the Body's record."""
 from types import SimpleNamespace
 
 from minebot.app.world_record import WorldRecord, observe_tool_result
@@ -120,8 +120,12 @@ def test_the_place_must_be_known_and_in_this_dimension():
     assert storage(body, Containers()).store_items(keep=[], place="camp").metrics["place"] == "camp"
     body.state.dimension = None
     assert storage(body, Containers()).store_items(keep=["*"]).reason == "nothing_to_store"
-    assert storage(body, Containers()).store_items(keep=[], place="mine").metrics["outposts"] == ["camp"]
-    assert storage(body, Containers(), profile={}).take_items(items={"dirt": 1}).reason == "no_home"
+    assert storage(body, Containers()).store_items(keep=[], place="mine").metrics["camps"] == ["camp"]
+    unplanned = storage(body, Containers(), profile={})
+    for result in (unplanned.take_items(items={"dirt": 1}), unplanned.store_items(keep=[])):
+        assert result.reason == "no_home"
+        assert "transfer_container_item(pos=" in result.next_suggestion
+        assert "container_to_bot" in result.next_suggestion and "bot_to_container" in result.next_suggestion
     broken = StorageTransactions(body, Containers(), navigator=None, profile=lambda: 1 / 0, places=list,
                                  dimension=lambda: None)
     assert broken.store_items(keep=[]).reason == "life_profile_unreadable"
@@ -130,3 +134,40 @@ def test_the_place_must_be_known_and_in_this_dimension():
 def test_patterns_ignore_the_namespace():
     assert matches("minecraft:oak_log", ["*_log"]) and matches("oak_log", ["minecraft:oak_log"])
     assert not matches("oak_planks", ["*_log"])
+
+
+def test_the_walk_to_a_far_chest_gets_as_long_as_it_takes():
+    import minebot.body.storage as storage_module
+
+    calls = []
+    original = storage_module.ensure_interaction_range
+    storage_module.ensure_interaction_range = lambda *args, **kwargs: calls.append(kwargs["timeout_s"]) or ToolResult(
+        False, "container_navigation_failed:timeout", True)
+    try:
+        body = Body(CARRIED)
+        body.state.pos = (211.0, 64.0, 10.0)  # 200 blocks from the chest
+        storage(body, Containers()).store_items(keep=[])
+        body.state.pos = (11.0, 64.0, 11.0)
+        storage(body, Containers()).store_items(keep=[])
+        storage(body, Containers()).store_items(keep=[], approach_timeout_s=45)
+    finally:
+        storage_module.ensure_interaction_range = original
+    assert calls[0] >= 100 and calls[-1] == 45 and min(calls) < 30
+
+
+def test_interruption_keeps_the_first_transfer_and_stops_remaining_items(monkeypatch, tmp_path):
+    import minebot.body.storage as module
+
+    record = WorldRecord(tmp_path / "w.world.jsonl")
+    stock = {CHEST_A: {"iron_ingot": 2}, CHEST_B: {"iron_ingot": 1, "diamond": 1}}
+    for pos, items in stock.items():
+        record.container_seen(OVERWORLD, pos, items, complete=True, source="read_container", block="chest")
+    calls = iter([{}, ToolResult(False, "cancel_requested", True)])
+    monkeypatch.setattr(module, "ensure_interaction_range", lambda *a, **kw: next(calls))
+    boxes = Containers(stock)
+    result = storage(Body({}), boxes, record=record).take_items(items={"iron_ingot": 3, "diamond": 1})
+    assert result.reason == "cancel_requested"
+    assert boxes.calls == [(CHEST_A, "iron_ingot", 2, "container_to_bot")]
+    assert result.metrics["taken"][0]["count"] == 2
+    assert [(s["item"], s["count"], s["why"]) for s in result.metrics["short"]] == [
+        ("iron_ingot", 1, "cancel_requested"), ("diamond", 1, "cancel_requested")]

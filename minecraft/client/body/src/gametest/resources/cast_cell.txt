@@ -1,0 +1,24 @@
+p=[-10,60,89]
+w=[-10,60,90]
+s=[[-10,61,88],[-9,61,88]]
+def cell(q):
+ return read_block(q).got.get('data',{})
+def kind(q):
+ return cell(q).get('type','').split(':')[-1]
+if not (facts.count('lava_bucket') and facts.count('water_bucket') and kind(p)=='air' and kind(w)=='air' and cell([-10,60,88]).get('state')=='SOLID' and cell([-10,59,89]).get('state')=='SOLID'):
+ report([cell(p),cell(w)])
+ return
+r=use_on_block(item='water_bucket',pos=w,observe_pos=w,stand_points=s,required_watched_item_deltas={'water_bucket':-1,'bucket':1},timeout_s=12)
+report(r)
+if not r and not cell(w).get('fluid_source'):
+ return
+wait(1,meanwhile='hold')
+report([cell(p),cell(w)])
+if kind(w)=='water' and cell(w).get('fluid_source') and kind(p)=='water' and facts.count('lava_bucket') and facts.health>=18 and not facts.on_fire:
+ r=use_on_block(item='lava_bucket',pos=p,observe_pos=p,stand_points=s,expected_block_types=['obsidian'],timeout_s=12)
+ report(r)
+if kind(w)=='water' and cell(w).get('fluid_source') and facts.count('bucket'):
+ report(use_on_block(item='bucket',pos=w,stand_points=s,required_watched_item_deltas={'water_bucket':1},timeout_s=12))
+report([kind(p),kind(w),facts.count('water_bucket')])
+if kind(p)=='obsidian' and facts.count('water_bucket'):
+ judge_goal('The target block reads obsidian and the water bucket is in inventory.')

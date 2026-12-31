@@ -6,7 +6,10 @@ from .messages import Event, Result, ToolResult
 
 
 def terminal_event_to_tool_result(event: Event) -> ToolResult:
-    reason = str(event.data.get("stopped_reason") or event.name)
+    # Some Body adapters send only the native reason. Keep it for the caller,
+    # without promoting a descriptive field into evidence of completion.
+    stopped = event.data.get("stopped_reason")
+    reason = str(stopped or event.data.get("reason") or event.name)
     if reason == "preempted" or event.name == "ownerPreempted":
         metrics = dict(event.data)
         metrics["paused"] = True
@@ -16,7 +19,7 @@ def terminal_event_to_tool_result(event: Event) -> ToolResult:
         event.data.get("arrived")
         or event.data.get("success")
         or event.data.get("completed")
-        or reason in {"arrived", "completed"}
+        or (stopped or event.name) in {"arrived", "completed"}
     )
     return ToolResult(
         success=success,
@@ -58,8 +61,3 @@ def body_rejection_to_tool_result(
             metrics=merged,
         )
     return ToolResult(success=False, reason="body_rejected", can_retry=True, metrics=merged)
-
-
-# A Body whose recipe lookup reads the player's recipe book reports this as the
-# ``recipe_source``: an empty answer then means "not unlocked yet", not "no recipe".
-RECIPE_SOURCE_UNLOCKED_BOOK = "unlocked_recipe_book"

@@ -14,7 +14,8 @@ from minebot.app.model_provider import (
     MAX_MODEL_REQUEST_TIMEOUT_S,
     MIN_MODEL_REQUEST_TIMEOUT_S,
 )
-from minebot.brain.provider import ProviderConfig
+from minebot.app.prompt_cache import CONTEXT_ROLES
+from minebot.brain.provider import Capabilities, ProviderConfig
 
 
 DEFAULT_API_KEY_ENV = "MINEBOT_LLM_API_KEY"
@@ -37,14 +38,15 @@ def provider_registry_from_env(env: Mapping[str, str] | None = None) -> ModelPro
     if not model:
         raise AppConfigError("MINEBOT_LLM_MODEL or OPENAI_MODEL is unset")
 
-    # The SDK kernel is the default for every API-key provider, including the
-    # Responses API: the reflex layer supervises Body calls only there.  The
-    # hand-written Responses kernel stays for ChatGPT login and for an
-    # explicit MINEBOT_AGENT_KERNEL=responses.
-    default_kernel = "responses" if auth == "chatgpt" else "sdk"
-    kernel = env.get("MINEBOT_AGENT_KERNEL", default_kernel)
-    if kernel not in {"sdk", "responses"}:
-        raise AppConfigError("MINEBOT_AGENT_KERNEL must be responses or sdk")
+    # One kernel per login, never chosen otherwise: the SDK kernel for every API-key provider, the Responses API
+    # included (the runs use it, and the reflex layer, effort routing and the call required while the Body waits
+    # for the Agent live there); the hand-written Responses kernel only for ChatGPT login, which the official
+    # Responses HTTP endpoint alone accepts.
+    kernel = "responses" if auth == "chatgpt" else "sdk"
+    asked = env.get("MINEBOT_AGENT_KERNEL")
+    if asked is not None and asked != kernel:
+        raise AppConfigError(f"MINEBOT_AGENT_KERNEL={asked} does not fit MINEBOT_LLM_AUTH={auth}: "
+                             f"{'ChatGPT login runs only on the Responses kernel' if auth == 'chatgpt' else 'an API key runs only on the SDK kernel'}")
     kind = env.get("MINEBOT_LLM_KIND", "openai_responses" if kernel == "responses" else "openai_chat")
     if kind not in {"openai_chat", "openai_responses", "anthropic_messages", "litellm"}:
         raise AppConfigError(
@@ -77,11 +79,13 @@ def provider_registry_from_env(env: Mapping[str, str] | None = None) -> ModelPro
         base_url, api_key_env = "https://api.openai.com/v1", None
     fast_model = env.get("MINEBOT_LLM_FAST_MODEL") or env.get("OPENAI_FAST_MODEL") or model
     settings = _settings_from_env(env)
+    modalities = _modalities_from_env(env)
     configs = [
         ProviderConfig(
             name="primary",
             kind=kind,
             model=model,
+            capabilities=Capabilities(multimodal="image" in modalities),
             base_url=base_url,
             api_key_env=api_key_env,
             settings=settings,
@@ -91,6 +95,7 @@ def provider_registry_from_env(env: Mapping[str, str] | None = None) -> ModelPro
             name="fast",
             kind=kind,
             model=fast_model,
+            capabilities=Capabilities(multimodal="image" in modalities),
             base_url=base_url,
             api_key_env=api_key_env,
             settings=settings,
@@ -110,12 +115,25 @@ def agent_language_from_env(
     return language.strip() or default
 
 
+def _modalities_from_env(env: Mapping[str, str]) -> frozenset[str]:
+    """Declared input modalities for this configured route, independent of model/vendor names."""
+    raw = env.get("MINEBOT_LLM_MODALITIES", "")
+    modalities = frozenset(item.strip().lower() for item in raw.split(",") if item.strip())
+    unknown = modalities - {"text", "image", "audio"}
+    if unknown:
+        raise AppConfigError("MINEBOT_LLM_MODALITIES supports text, image, and audio")
+    return modalities
+
+
+DEFAULT_MAX_TOKENS = 32_000
+
+
 def _settings_from_env(env: Mapping[str, str]) -> dict[str, object]:
     settings: dict[str, object] = {}
     if env.get("MINEBOT_LLM_TEMPERATURE"):
         settings["temperature"] = float(env["MINEBOT_LLM_TEMPERATURE"])
-    if env.get("MINEBOT_LLM_MAX_TOKENS"):
-        settings["max_tokens"] = int(env["MINEBOT_LLM_MAX_TOKENS"])
+    # Reasoning counts toward the cap: a provider's default (often 4-8K) cut replies off mid-plan.
+    settings["max_tokens"] = int(env.get("MINEBOT_LLM_MAX_TOKENS") or DEFAULT_MAX_TOKENS)
     if env.get("MINEBOT_LLM_PARALLEL_TOOL_CALLS"):
         settings["parallel_tool_calls"] = env["MINEBOT_LLM_PARALLEL_TOOL_CALLS"].lower() in {"1", "true", "yes"}
     if env.get("MINEBOT_LLM_REASONING_EFFORT"):
@@ -155,6 +173,11 @@ def _settings_from_env(env: Mapping[str, str]) -> dict[str, object]:
         if mode not in {"native", "summary"}:
             raise AppConfigError("MINEBOT_RESPONSES_CONTEXT_MODE must be native or summary")
         settings["context_mode"] = mode
+    if env.get("MINEBOT_LLM_CONTEXT_ROLE"):
+        role = env["MINEBOT_LLM_CONTEXT_ROLE"].strip().lower()
+        if role not in CONTEXT_ROLES:
+            raise AppConfigError("MINEBOT_LLM_CONTEXT_ROLE must be " + " or ".join(CONTEXT_ROLES))
+        settings["context_role"] = role
     if env.get("MINEBOT_LLM_PROMPT_CACHE"):
         value = env["MINEBOT_LLM_PROMPT_CACHE"].strip().lower()
         if value not in {"1", "true", "yes", "0", "false", "no"}:

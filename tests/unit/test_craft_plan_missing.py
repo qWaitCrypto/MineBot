@@ -14,12 +14,18 @@ def _slot(index, item, count):
 
 
 def test_short_craft_says_what_is_missing_and_how_much():
-    # Villa run 2026-10-15: 2 planks, 5 sticks and 10 logs; the result only
+    # 2 planks, 5 sticks and 10 logs; the result only
     # said "gather the missing ingredients" and the Agent spent minutes on it.
     slots = [_slot(0, "oak_planks", 2), _slot(1, "stick", 5), _slot(2, "oak_log", 10)]
     result = _choose_craft_plan(slots, item="wooden_pickaxe", count=1, output_slot=None, variants=[PICKAXE])
     assert result.reason == "craft_plan_not_available"
     assert result.metrics["missing"] == [{"any_of": list(PLANKS), "need": 3, "have": 2}]
+    from minebot.app.body_program import Result
+    from minebot.app.phase1_runtime import craft_observation_projector
+
+    shown = craft_observation_projector(result.reason, result.metrics)
+    program_result = Result.from_payload("craft_item", {"reason": result.reason, "summary": shown})
+    assert "1 more oak_planks" in program_result.got["deciding_fact"]
     assert result.next_suggestion == (
         "To craft 1 wooden_pickaxe the inventory still lacks: "
         "1 more oak_planks or another of 3 kinds (needs 3, has 2)."

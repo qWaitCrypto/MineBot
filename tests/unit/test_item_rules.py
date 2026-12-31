@@ -1,4 +1,4 @@
-"""ladder-item-consolidation-20261108 step 2: rules on ladder items."""
+"""Check rules attached to ladder items."""
 from types import SimpleNamespace
 
 import pytest

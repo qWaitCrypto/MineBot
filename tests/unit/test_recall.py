@@ -1,6 +1,6 @@
-"""F3 recall: unified fan-out, bounded projections, evidence-handle discipline.
+"""Recall across sources with bounded projections and resolvable evidence handles.
 
-brain-cognitive-framework.md §6. Recall must return projections with
+Recall must return projections with
 resolvable handles (never full payloads), record an unavailable source
 instead of silently returning fewer results, and interleave sources fairly
 rather than pretending cross-store scores are comparable.

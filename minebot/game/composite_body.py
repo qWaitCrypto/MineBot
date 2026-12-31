@@ -89,6 +89,9 @@ class CompositeBody:
     def get_state(self):
         return self.java.get_state()
 
+    def latest_state(self):
+        return self.java.latest_state()
+
     def perceive(self, scope: str, params: dict[str, object]) -> PerceptionResult:
         return self.java.perceive(scope, params)
 

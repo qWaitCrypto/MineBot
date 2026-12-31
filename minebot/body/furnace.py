@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, replace
+from dataclasses import replace
 from dataclasses import dataclass
 import time
-from math import ceil
-from math import dist
-from typing import Callable
+from typing import Callable, Mapping
 
+from minebot.game.navigation import NAVIGATION_INTERRUPTED
+from minebot.contract.smelting import SMELT_OUTPUT_CANDIDATES
+from minebot.contract.fuel import FUEL_BURN_SECONDS, SINGLE_SLOT_FUELS, FUEL_SELECTION_ORDER as FUEL_SELECTION_ORDER, select_fuel as select_fuel
 from minebot.contract import action_with_timeout, action_wait_timeout_s
 from minebot.contract.execution import current_tool_observation, execution_checkpoint
+from minebot.body.capacity import after_inputs, capacity
 from minebot.body.block_work import BlockWork
 from minebot.body.inventory_read import preferred_inventory_page_size
 from minebot.body.inventory import _ScarpetValueParser
@@ -22,151 +24,45 @@ from minebot.body.interaction_support import (
     normalize_block_type,
     perception_failure as shared_perception_failure,
 )
-from minebot.contract import Body, InteractionContext, body_rejection_to_tool_result
+from minebot.contract import Body, body_rejection_to_tool_result
 from minebot.contract import terminal_event_to_tool_result
-from minebot.contract import Action, BreakContext, InventorySlot, PerceptionResult, PlaceContext, Position, Result, ToolResult, perception_next_cursor
-from minebot.game.governance import GovernancePolicy
+from minebot.contract import Action, InventorySlot, PerceptionResult, Position, Result, ToolResult, perception_next_cursor
 
 
 DEFAULT_FURNACE_TYPES = ("furnace", "blast_furnace", "smoker")
 DEFAULT_SMELT_SECONDS_PER_ITEM = 10.0
-FUEL_BURN_SECONDS = {
-    "lava_bucket": 1000.0,
-    "coal_block": 800.0,
-    "dried_kelp_block": 200.0,
-    "blaze_rod": 120.0,
-    "coal": 80.0,
-    "charcoal": 80.0,
-    "oak_planks": 15.0,
-    "spruce_planks": 15.0,
-    "birch_planks": 15.0,
-    "jungle_planks": 15.0,
-    "acacia_planks": 15.0,
-    "dark_oak_planks": 15.0,
-    "mangrove_planks": 15.0,
-    "cherry_planks": 15.0,
-    "pale_oak_planks": 15.0,
-    "bamboo_planks": 15.0,
-    "oak_log": 15.0,
-    "spruce_log": 15.0,
-    "birch_log": 15.0,
-    "jungle_log": 15.0,
-    "acacia_log": 15.0,
-    "dark_oak_log": 15.0,
-    "mangrove_log": 15.0,
-    "cherry_log": 15.0,
-    "pale_oak_log": 15.0,
-    "bamboo_block": 15.0,
-    "stick": 5.0,
-    "bamboo": 2.5,
-}
-
+# How long one item takes in each furnace-like block. A smoker and a blast
+# furnace work twice as fast and burn fuel twice as fast, so one fuel item
+# smelts as many items in each.
+SMELT_SECONDS_BY_BLOCK = {"furnace": 10.0, "smoker": 5.0, "blast_furnace": 5.0}
 FURNACE_SLOTS = {"input": 0, "fuel": 1, "output": 2}
 CLEAR_ORDER = ("output", "input", "fuel")
-FUEL_SELECTION_ORDER = (
-    "coal",
-    "charcoal",
-    "coal_block",
-    "oak_planks",
-    "spruce_planks",
-    "birch_planks",
-    "jungle_planks",
-    "acacia_planks",
-    "dark_oak_planks",
-    "mangrove_planks",
-    "cherry_planks",
-    "pale_oak_planks",
-    "bamboo_planks",
-    "stick",
-    "bamboo",
-    "dried_kelp_block",
-    "blaze_rod",
-    "oak_log",
-    "spruce_log",
-    "birch_log",
-    "jungle_log",
-    "acacia_log",
-    "dark_oak_log",
-    "mangrove_log",
-    "cherry_log",
-    "pale_oak_log",
-    "bamboo_block",
-    "lava_bucket",
-)
-SMELT_OUTPUT_CANDIDATES = {
-    "raw_iron": ("iron_ingot",),
-    "iron_ore": ("iron_ingot",),
-    "deepslate_iron_ore": ("iron_ingot",),
-    "raw_gold": ("gold_ingot",),
-    "gold_ore": ("gold_ingot",),
-    "deepslate_gold_ore": ("gold_ingot",),
-    "nether_gold_ore": ("gold_ingot",),
-    "raw_copper": ("copper_ingot",),
-    "copper_ore": ("copper_ingot",),
-    "deepslate_copper_ore": ("copper_ingot",),
-    "oak_log": ("charcoal",),
-    "spruce_log": ("charcoal",),
-    "birch_log": ("charcoal",),
-    "jungle_log": ("charcoal",),
-    "acacia_log": ("charcoal",),
-    "dark_oak_log": ("charcoal",),
-    "mangrove_log": ("charcoal",),
-    "cherry_log": ("charcoal",),
-    "pale_oak_log": ("charcoal",),
-    "oak_wood": ("charcoal",),
-    "spruce_wood": ("charcoal",),
-    "birch_wood": ("charcoal",),
-    "jungle_wood": ("charcoal",),
-    "acacia_wood": ("charcoal",),
-    "dark_oak_wood": ("charcoal",),
-    "mangrove_wood": ("charcoal",),
-    "cherry_wood": ("charcoal",),
-    "pale_oak_wood": ("charcoal",),
-    "stripped_oak_log": ("charcoal",),
-    "stripped_spruce_log": ("charcoal",),
-    "stripped_birch_log": ("charcoal",),
-    "stripped_jungle_log": ("charcoal",),
-    "stripped_acacia_log": ("charcoal",),
-    "stripped_dark_oak_log": ("charcoal",),
-    "stripped_mangrove_log": ("charcoal",),
-    "stripped_cherry_log": ("charcoal",),
-    "stripped_pale_oak_log": ("charcoal",),
-    "stripped_oak_wood": ("charcoal",),
-    "stripped_spruce_wood": ("charcoal",),
-    "stripped_birch_wood": ("charcoal",),
-    "stripped_jungle_wood": ("charcoal",),
-    "stripped_acacia_wood": ("charcoal",),
-    "stripped_dark_oak_wood": ("charcoal",),
-    "stripped_mangrove_wood": ("charcoal",),
-    "stripped_cherry_wood": ("charcoal",),
-    "stripped_pale_oak_wood": ("charcoal",),
-    "cobblestone": ("stone",),
-    "sand": ("glass",),
-    "red_sand": ("glass",),
-    "beef": ("cooked_beef",),
-    "porkchop": ("cooked_porkchop",),
-    "chicken": ("cooked_chicken",),
-    "mutton": ("cooked_mutton",),
-    "rabbit": ("cooked_rabbit",),
-    "cod": ("cooked_cod",),
-    "salmon": ("cooked_salmon",),
-    "potato": ("baked_potato",),
-    "kelp": ("dried_kelp",),
-    "ancient_debris": ("netherite_scrap",),
-    "stone": ("smooth_stone",),
-    "cobbled_deepslate": ("deepslate",),
-    "clay_ball": ("brick",),
-    "clay": ("terracotta",),
-    "netherrack": ("nether_brick",),
-    "sandstone": ("smooth_sandstone",),
-    "red_sandstone": ("smooth_red_sandstone",),
-    "stone_bricks": ("cracked_stone_bricks",),
-    "quartz_block": ("smooth_quartz",),
-    "basalt": ("smooth_basalt",),
-    "cactus": ("green_dye",),
-    "wet_sponge": ("sponge",),
-    "chorus_fruit": ("popped_chorus_fruit",),
-}
+
+
+def smelt_seconds_per_item(block: object) -> float:
+    return SMELT_SECONDS_BY_BLOCK.get(_plain_item(str(block or "furnace")), DEFAULT_SMELT_SECONDS_PER_ITEM)
+
+
+def furnace_progress(block: object, slots: Mapping[str, object], since_s: float, *, loaded: bool) -> tuple[int, int]:
+    """(items finished by now, seconds until the last one is) for a furnace the
+    Body saw holding ``slots`` ``since_s`` seconds ago, at the block's pace
+    while its area stays loaded. Right after a load the fuel put in bounds how
+    many will smelt; after a look the piece already burning is not in the
+    slot, so the fuel seen then bounds nothing."""
+    pace = smelt_seconds_per_item(block)
+    waiting = _slot_count(slots.get("input"))
+    fuel = slots.get("fuel")
+    if loaded and isinstance(fuel, Mapping):
+        burns = FUEL_BURN_SECONDS.get(_plain_item(str(fuel.get("item") or "")))
+        if burns is not None:
+            waiting = min(waiting, int(_slot_count(fuel) * burns // DEFAULT_SMELT_SECONDS_PER_ITEM))
+    since = max(0.0, float(since_s))
+    done = min(waiting, int(since // pace))
+    return _slot_count(slots.get("output")) + done, round(max(0.0, waiting * pace - since))
+
+
+def _slot_count(slot: object) -> int:
+    return int(slot.get("count") or 0) if isinstance(slot, Mapping) else 0
 
 
 def _report_smelt_phase(phase: str) -> None:
@@ -200,20 +96,10 @@ class SmeltPlan:
     output_item: str
     output_count: int
     output_slot: int
-
-
-def select_fuel(counts: dict[str, int], seconds_needed: float) -> tuple[str, int] | None:
-    if seconds_needed <= 0:
-        return None
-    normalized_counts = _normalize_counts(counts)
-    for fuel in FUEL_SELECTION_ORDER:
-        seconds_per_item = FUEL_BURN_SECONDS.get(fuel)
-        if seconds_per_item is None:
-            continue
-        required_count = max(1, ceil(seconds_needed / seconds_per_item))
-        if normalized_counts.get(fuel, 0) >= required_count:
-            return (fuel, required_count)
-    return None
+    block: str = "furnace"
+    # What the furnace already held of the same input and fuel when more went on top.
+    input_waiting: int = 0
+    fuel_waiting: int = 0
 
 
 def resolve_smelt_output(
@@ -248,12 +134,10 @@ class FurnaceTransactions:
         body: Body,
         *,
         navigator: InteractionNavigator | None = None,
-        governance: GovernancePolicy | None = None,
         work: BlockWork | None = None,
     ):
         self.body = body
         self.navigator = navigator
-        self.governance = governance
         self.work = work
 
     def clear_furnace(
@@ -261,12 +145,13 @@ class FurnaceTransactions:
         pos: Position,
         *,
         timeout_s: float = 2.0,
-        take: str = "all",
+        take: str = "output",
         approach_timeout_s: float | None = None,
     ) -> ToolResult:
-        """Take items out of the furnace at ``pos``: every slot, or with ``take="output"``
-        only what has finished, so what is still smelting goes on. With
+        """Take finished output at ``pos``; only ``take="all"`` empties every slot. With
         ``approach_timeout_s`` the Body first walks to within reach of it."""
+        if take != 'all':
+            take = 'output'
         if approach_timeout_s is not None:
             approach = ensure_interaction_range(
                 self.body,
@@ -289,10 +174,6 @@ class FurnaceTransactions:
                 can_retry=False,
                 metrics={"furnace_pos": list(pos), "furnace_type": target_type},
             )
-        denied = _guard_furnace_target(self.governance, pos, target_type)
-        if denied is not None:
-            return denied
-
         furnace = _read_furnace(self.body, pos)
         failed = _perception_failure(furnace)
         if failed is not None:
@@ -304,6 +185,13 @@ class FurnaceTransactions:
             return failed
 
         before = _furnace_contents(_slots(furnace))
+        needed = {}
+        for name, content in before.items():
+            if content and (take != 'output' or name == 'output'):
+                item = str(content['item']).removeprefix('minecraft:')
+                needed[item] = needed.get(item, 0) + content['count']
+        if needed:
+            capacity(_slots(inventory), needed, snapshot_seq=inventory.data.get('snapshot_seq'))
         plan = _plan_clear(pos, _slots(furnace), _slots(inventory))
         if take == "output":
             if before["output"] is None and before["input"] is None:
@@ -332,7 +220,7 @@ class FurnaceTransactions:
             return ToolResult(
                 success=plan.occupied_furnace_slots == 0,
                 reason=reason,
-                can_retry=plan.occupied_furnace_slots > 0,
+                can_retry=False,
                 next_suggestion="free bot inventory slots before clearing the furnace"
                 if plan.occupied_furnace_slots > 0
                 else None,
@@ -349,7 +237,8 @@ class FurnaceTransactions:
                 bot_slot=int(move["bot_slot"]),
                 timeout_s=timeout_s,
             )
-            moved = int((result.metrics or {}).get("count") or 0)
+            receipt = result.metrics or {}
+            moved = int(receipt.get("count") or 0) if result.success else 0
             moved_total += moved
             executed.append(
                 {
@@ -359,6 +248,7 @@ class FurnaceTransactions:
                     "item": move["item"],
                     "expected_count": move["count"],
                     "moved_count": moved,
+                    **({"produced": receipt["produced"]} if receipt.get("produced") else {}),
                     "success": result.success,
                     "reason": result.reason,
                 }
@@ -367,6 +257,12 @@ class FurnaceTransactions:
                 metrics = _plan_metrics(plan)
                 metrics["executed"] = executed
                 metrics["moved_count"] = moved_total
+                metrics["take"] = take
+                if "bot_after" in receipt:
+                    metrics["transfer_check"] = {k: receipt[k] for k in (
+                        "furnace_slot", "count", "furnace_before", "furnace_after",
+                        "bot_before", "bot_after", "input_before", "input_after",
+                    ) if k in receipt}
                 return ToolResult(
                     success=False,
                     reason=f"furnace_clear_failed:{result.reason}",
@@ -402,8 +298,6 @@ class FurnaceTransactions:
         furnaces: list[dict[str, object]] = []
         moved_total = 0
         for target in targets:
-            if _guard_furnace_target(self.governance, target.pos, target.block_type) is not None:
-                continue
             result = self.clear_furnace(target.pos, timeout_s=timeout_s, take="output",
                                         approach_timeout_s=approach_timeout_s)
             metrics = result.metrics or {}
@@ -412,8 +306,11 @@ class FurnaceTransactions:
             entry: dict[str, object] = {"furnace_pos": list(target.pos), "reason": result.reason, "moved_count": moved}
             if isinstance(metrics.get("furnace_after"), dict):
                 entry["furnace_after"] = metrics["furnace_after"]
-            if metrics.get("moves"):
-                entry["took"] = [{"item": move["item"], "count": move["count"]} for move in metrics["moves"]]
+            if moved:
+                entry["took"] = [{"item": move["item"], "count": move["moved_count"]}
+                                 for move in metrics["executed"] if move["moved_count"]]
+            if "transfer_check" in metrics:
+                entry["transfer_check"] = metrics["transfer_check"]
             furnaces.append(entry)
             if result.reason == "bot_inventory_full":
                 break
@@ -486,10 +383,6 @@ class FurnaceTransactions:
                 can_retry=False,
                 metrics={"furnace_pos": list(pos), "furnace_type": target_type},
             )
-        denied = _guard_furnace_target(self.governance, pos, target_type)
-        if denied is not None:
-            return denied
-
         furnace_before = _read_furnace(self.body, pos)
         failed = _perception_failure(furnace_before)
         if failed is not None:
@@ -591,10 +484,22 @@ class FurnaceTransactions:
         after_bot_slot = _slot_by_index(inventory_after_slots, bot_slot)
         metrics["furnace_after"] = _slot_metrics(after_furnace_slot)
         metrics["bot_after"] = _slot_metrics(after_bot_slot)
-        if not _verify_transfer(
+        produced = 0
+        if direction == "furnace_to_bot" and furnace_slot == "output":
+            before = _slot_by_index(furnace_before_slots, FURNACE_SLOTS["input"])
+            after = _slot_by_index(furnace_after_slots, FURNACE_SLOTS["input"])
+            metrics.update(input_before=_slot_metrics(before), input_after=_slot_metrics(after))
+            if (before and not before.empty and after and (after.empty or after.item == before.item)
+                    and before_furnace_slot and _plain_item(before_furnace_slot.item)
+                    in SMELT_OUTPUT_CANDIDATES.get(_plain_item(before.item), ())):
+                produced = max(0, before.count - after.count)
+                metrics["produced"] = produced
+        reported_item = (result.metrics or {}).get("transfer_item")
+        if (reported_item and not _same_item(str(reported_item), str(params["item"]))) or not _verify_transfer(
             direction=direction,
             furnace_slot=furnace_slot,
             moved_count=moved_count,
+            produced=produced,
             before_furnace_slot=before_furnace_slot,
             after_furnace_slot=after_furnace_slot,
             before_bot_slot=before_bot_slot,
@@ -618,6 +523,7 @@ class FurnaceTransactions:
     def clear_nearest_furnace(
         self,
         *,
+        take: str = "output",
         search_radius: int = 8,
         furnace_types: tuple[str, ...] = DEFAULT_FURNACE_TYPES,
         timeout_s: float = 2.0,
@@ -636,18 +542,6 @@ class FurnaceTransactions:
         attempted: list[dict[str, object]] = []
         last_failure: ToolResult | None = None
         for target in targets:
-            denied = _guard_furnace_target(self.governance, target.pos, target.block_type)
-            if denied is not None:
-                return merge_context(
-                    denied,
-                    {
-                        "search_radius": search_radius,
-                        "furnace_types": list(furnace_types),
-                        "furnace_target": list(target.pos),
-                        "furnace_type": target.block_type,
-                        "attempted_targets": attempted,
-                    },
-                )
             approach = ensure_interaction_range(
                 self.body,
                 self.navigator,
@@ -666,7 +560,7 @@ class FurnaceTransactions:
                     }
                 )
                 last_failure = approach
-                if approach.reason == "furnace_navigation_missing":
+                if approach.reason in NAVIGATION_INTERRUPTED or approach.reason == "furnace_navigation_missing":
                     return merge_context(
                         approach,
                         {
@@ -677,7 +571,7 @@ class FurnaceTransactions:
                     )
                 continue
 
-            result = self.clear_furnace(target.pos, timeout_s=timeout_s)
+            result = self.clear_furnace(target.pos, timeout_s=timeout_s, take=take)
             return merge_context(
                 result,
                 {
@@ -748,6 +642,26 @@ class FurnaceTransactions:
             output_count=output_count,
             output_slot=output_slot,
         )
+        if (isinstance(preflight, ToolResult) and preflight.reason == "smelt_furnace_not_empty"
+                and (preflight.metrics or {}).get("occupied_slot") != "input"):
+            # What an earlier load left (its product, its spare fuel) is taken
+            # out first, as a player empties a furnace to use it; while more of
+            # the same is smelting, only its product. A Body refused the same
+            # furnace seven times over the cooked food it had left in it.
+            take = "output" if (preflight.metrics or {}).get("smelting") else "all"
+            cleared = self.clear_furnace(pos, timeout_s=transfer_timeout_s, take=take)
+            if not cleared.success:
+                return merge_context(cleared, {"furnace_pos": list(pos), "cleared_before_smelt": False})
+            preflight = self._smelt_preflight(
+                pos,
+                input_item=input_item,
+                input_count=input_count,
+                fuel_item=fuel_item,
+                fuel_count=fuel_count,
+                output_item=output_item,
+                output_count=output_count,
+                output_slot=output_slot,
+            )
         if isinstance(preflight, ToolResult):
             return preflight
         plan = preflight
@@ -780,22 +694,23 @@ class FurnaceTransactions:
             return _smelt_failure("smelt_fuel_deposit_failed", fuel_move, plan, executed, reclaim=reclaim)
 
         if leave:
-            # A player loads the furnace and goes on (user 2026-11-10): what
-            # it holds is in the Body's world record until it is taken out.
-            seconds = round(plan.input_count * DEFAULT_SMELT_SECONDS_PER_ITEM)
-            contents = {"input": {"item": _plain_item(plan.input_item), "count": plan.input_count},
-                        "fuel": {"item": _plain_item(plan.fuel_item), "count": plan.fuel_count}, "output": None}
+            # Track the loaded furnace in the world record until its contents are collected.
+            contents = {"input": {"item": _plain_item(plan.input_item), "count": plan.input_waiting + plan.input_count},
+                        "fuel": {"item": _plain_item(plan.fuel_item), "count": plan.fuel_waiting + plan.fuel_count},
+                        "output": None}
+            _finished, seconds = furnace_progress(plan.block, contents, 0.0, loaded=True)
             return ToolResult(
                 success=True,
                 reason="loaded",
                 can_retry=False,
                 next_suggestion=(
-                    f"The furnace at {list(pos)} turns one item every {round(DEFAULT_SMELT_SECONDS_PER_ITEM)} seconds "
-                    f"while its area is loaded, so all {plan.input_count} take about {seconds} seconds. Take the "
-                    f"finished {_plain_item(plan.output_item)} out with clear_furnace(pos={list(pos)}, take='output')."
+                    f"The {plan.block} at {list(pos)} turns one item every {smelt_seconds_per_item(plan.block):g} "
+                    f"seconds while its area is loaded, so all {contents['input']['count']} take about {seconds} seconds. "
+                    f"The Body goes on meanwhile; take the finished {_plain_item(plan.output_item)} out with "
+                    f"clear_furnace(pos={list(pos)}, take='output')."
                 ),
                 metrics={**_smelt_plan_metrics(plan), "executed": executed, "furnace_after": contents,
-                         "seconds_to_finish": seconds},
+                         "furnace_type": plan.block, "seconds_to_finish": seconds},
             )
 
         _report_smelt_phase("smelting")
@@ -803,10 +718,7 @@ class FurnaceTransactions:
         polls: list[dict[str, object]] = []
         output_ready = False
         while time.monotonic() <= deadline:
-            # Waiting by the furnace stops when the call is cancelled. Without
-            # this a 16-item smelt held the one execution lane for 170 s: later
-            # calls queued behind it, each cancel waited out 30 s, and the Body
-            # stood still while a drowned killed it (project-review-20261110 §9.9).
+            # Release the execution lane promptly if the waiting call is cancelled.
             execution_checkpoint()
             furnace = _read_furnace(self.body, pos)
             failed = _perception_failure(furnace)
@@ -912,6 +824,21 @@ class FurnaceTransactions:
             metrics={**_smelt_plan_metrics(plan), "executed": executed, "polls": polls},
         )
 
+    def smelt_at(self, pos: Position, *, approach_timeout_s: float = 60.0, **smelt) -> ToolResult:
+        """Walk to the furnace at ``pos``, one the Body placed or knows, and smelt there."""
+        approach = ensure_interaction_range(
+            self.body,
+            self.navigator,
+            pos,
+            timeout_s=approach_timeout_s,
+            missing_reason="furnace_navigation_missing",
+            failure_prefix="furnace_navigation_failed",
+            no_stand_reason="furnace_no_stand_point",
+        )
+        if isinstance(approach, ToolResult):
+            return merge_context(approach, {"furnace_pos": list(pos)})
+        return merge_context(self.smelt_once(pos, **smelt), {"approach": approach})
+
     def smelt_nearest_furnace(
         self,
         *,
@@ -944,18 +871,6 @@ class FurnaceTransactions:
         attempted: list[dict[str, object]] = []
         last_failure: ToolResult | None = None
         for target in targets:
-            denied = _guard_furnace_target(self.governance, target.pos, target.block_type)
-            if denied is not None:
-                return merge_context(
-                    denied,
-                    {
-                        "search_radius": search_radius,
-                        "furnace_types": list(furnace_types),
-                        "furnace_target": list(target.pos),
-                        "furnace_type": target.block_type,
-                        "attempted_targets": attempted,
-                    },
-                )
             _report_smelt_phase("approaching_furnace")
             approach = ensure_interaction_range(
                 self.body,
@@ -975,7 +890,7 @@ class FurnaceTransactions:
                     }
                 )
                 last_failure = approach
-                if approach.reason == "furnace_navigation_missing":
+                if approach.reason in NAVIGATION_INTERRUPTED or approach.reason == "furnace_navigation_missing":
                     return merge_context(
                         approach,
                         {
@@ -1036,7 +951,7 @@ class FurnaceTransactions:
 
     def smelt_with_temporary_furnace(
         self,
-        furnace_pos: Position,
+        furnace_pos: Position | None,
         *,
         input_item: str,
         input_count: int,
@@ -1047,8 +962,8 @@ class FurnaceTransactions:
         output_slot: int | None = None,
         furnace_item: str = "minecraft:furnace",
         place_face: str | None = "up",
-        place_context: PlaceContext | str = PlaceContext.DIRECT,
         place_purpose: str = "temporary_furnace",
+        place_radius: int = 2,
         poll_interval_s: float = 0.5,
         smelt_timeout_s: float = 15.0,
         transfer_timeout_s: float = 2.0,
@@ -1057,13 +972,14 @@ class FurnaceTransactions:
         reclaim_tool: str | None = None,
         leave: bool = False,
     ) -> ToolResult:
+        where = {} if furnace_pos is None else {"furnace_pos": list(furnace_pos)}
         if self.work is None:
             return ToolResult(
                 success=False,
                 reason="furnace_work_runtime_missing",
                 can_retry=True,
                 next_suggestion="attach BlockWork to place and reclaim a temporary furnace",
-                metrics={"furnace_pos": list(furnace_pos), "furnace_item": furnace_item},
+                metrics={**where, "furnace_item": furnace_item},
             )
 
         select = _dispatch(self.body, "selectItem", {"item": furnace_item}, timeout_s=transfer_timeout_s)
@@ -1073,25 +989,30 @@ class FurnaceTransactions:
                 reason=f"temporary_furnace_select_failed:{select.reason}",
                 can_retry=select.can_retry,
                 next_suggestion=select.next_suggestion,
-                metrics={"furnace_pos": list(furnace_pos), "furnace_item": furnace_item, "select": select.to_payload()},
+                metrics={**where, "furnace_item": furnace_item, "select": select.to_payload()},
             )
 
-        place = self.work.place_block(
-            furnace_pos,
-            furnace_item,
-            face=place_face,
-            context=place_context,
-            purpose=place_purpose,
-            timeout_s=place_timeout_s,
-        )
-        if not place.success:
+        # With no position given, the furnace goes beside the Body as any placed block does.
+        if furnace_pos is None:
+            place = self.work.place_here(furnace_item, radius=place_radius, purpose=place_purpose, timeout_s=place_timeout_s)
+            chosen = ((place.metrics or {}).get("place_here") or {}).get("chosen_target")
+            furnace_pos = tuple(chosen) if place.success and chosen else None
+        else:
+            place = self.work.place_block(
+                furnace_pos,
+                furnace_item,
+                face=place_face,
+                purpose=place_purpose,
+                timeout_s=place_timeout_s,
+            )
+        if not place.success or furnace_pos is None:
             return ToolResult(
                 success=False,
                 reason=f"temporary_furnace_place_failed:{place.reason}",
                 can_retry=place.can_retry,
                 next_suggestion=place.next_suggestion,
                 metrics={
-                    "furnace_pos": list(furnace_pos),
+                    **where,
                     "furnace_item": furnace_item,
                     "select": select.to_payload(),
                     "place": place.to_payload(),
@@ -1122,6 +1043,15 @@ class FurnaceTransactions:
                 next_suggestion=smelt.next_suggestion,
                 metrics={**smelt_metrics, "furnace_pos": list(furnace_pos), "furnace_item": furnace_item,
                          "furnace_left_placed": True, "select": select.to_payload(), "place": place.to_payload()},
+            )
+        if smelt.success and ((place.metrics or {}).get("place_here") or {}).get("clear_under_it"):
+            # Broken, a furnace with nothing under it falls out of reach: it is left standing, empty.
+            return ToolResult(
+                success=True,
+                reason="completed",
+                can_retry=False,
+                metrics={"furnace_pos": list(furnace_pos), "furnace_item": furnace_item, "furnace_left_placed": True,
+                         "select": select.to_payload(), "place": place.to_payload(), "smelt": smelt.to_payload()},
             )
         reclaim_select = None
         if reclaim_tool is not None:
@@ -1184,7 +1114,6 @@ class FurnaceTransactions:
             assert self.work is not None
             last = self.work.mine_block(
                 pos,
-                context=BreakContext.BOT_CLEANUP,
                 timeout_s=timeout_s,
             )
             attempts.append({"attempt": attempt, **last.to_payload()})
@@ -1206,7 +1135,6 @@ class FurnaceTransactions:
         output_slot: int | None = None,
         furnace_item: str = "minecraft:furnace",
         radius: int = 2,
-        place_context: PlaceContext | str = PlaceContext.DIRECT,
         poll_interval_s: float = 0.5,
         smelt_timeout_s: float = 15.0,
         transfer_timeout_s: float = 2.0,
@@ -1215,93 +1143,36 @@ class FurnaceTransactions:
         reclaim_tool: str | None = None,
         leave: bool = False,
     ) -> ToolResult:
-        """Place a temporary furnace at a nearby supported clear site, then smelt.
+        """Put a temporary furnace down beside the Body, smelt, then take it back.
 
-        This is a conservative furnace-site planning slice. It does not mine,
-        replace, or recover terrain; it only chooses a same-Y clear target with
-        solid support and delegates placement/smelt/reclaim to the proven
-        temporary-furnace transaction.
+        The furnace goes where BlockWork.place_here puts any block beside the
+        Body, a notch dug in the wall of a shaft one wide included.
         """
 
         if radius < 1:
             raise ValueError("radius must be >= 1")
-        if self.work is None:
-            return ToolResult(
-                success=False,
-                reason="furnace_work_runtime_missing",
-                can_retry=True,
-                next_suggestion="attach BlockWork to place and reclaim a temporary furnace",
-                metrics={"furnace_item": furnace_item, "radius": radius},
-            )
-
-        origin = _state_block_pos(self.body.get_state().pos)
-        scan = _scan_temporary_furnace_sites(self.body, origin, radius)
-        if isinstance(scan, ToolResult):
-            return scan
-        candidates = [candidate for candidate in scan if candidate["candidate"]]
-        if not candidates:
-            return ToolResult(
-                success=False,
-                reason="temporary_furnace_no_supported_site",
-                can_retry=True,
-                next_suggestion="move to a nearby clear supported area or pass an explicit temporary furnace position",
-                metrics={
-                    "origin": list(origin),
-                    "radius": radius,
-                    "furnace_item": furnace_item,
-                    "candidates": scan,
-                },
-            )
-
-        attempted: list[dict[str, object]] = []
-        last_result: ToolResult | None = None
-        for candidate in candidates:
-            chosen = tuple(candidate["target"])
-            result = self.smelt_with_temporary_furnace(
-                chosen,
-                input_item=input_item,
-                input_count=input_count,
-                fuel_item=fuel_item,
-                fuel_count=fuel_count,
-                output_item=output_item,
-                output_count=output_count,
-                output_slot=output_slot,
-                furnace_item=furnace_item,
-                place_context=place_context,
-                place_purpose="temporary_furnace_auto_site",
-                poll_interval_s=poll_interval_s,
-                smelt_timeout_s=smelt_timeout_s,
-                transfer_timeout_s=transfer_timeout_s,
-                place_timeout_s=place_timeout_s,
-                reclaim_timeout_s=reclaim_timeout_s,
-                reclaim_tool=reclaim_tool,
-                leave=leave,
-            )
-            attempted.append({"target": list(chosen), "result": result.to_payload()})
-            last_result = result
-            if result.success or not _retry_temporary_furnace_candidate(result):
-                return merge_context(
-                    result,
-                    {
-                        "temporary_furnace_site": list(chosen),
-                        "origin": list(origin),
-                        "radius": radius,
-                        "site_scan": scan,
-                        "attempted_sites": attempted,
-                    },
-                )
-
-        assert last_result is not None
-        return merge_context(
-            last_result,
-            {
-                "temporary_furnace_site": list(attempted[-1]["target"]),
-                "origin": list(origin),
-                "radius": radius,
-                "site_scan": scan,
-                "attempted_sites": attempted,
-            },
+        result = self.smelt_with_temporary_furnace(
+            None,
+            input_item=input_item,
+            input_count=input_count,
+            fuel_item=fuel_item,
+            fuel_count=fuel_count,
+            output_item=output_item,
+            output_count=output_count,
+            output_slot=output_slot,
+            furnace_item=furnace_item,
+            place_purpose="temporary_furnace_auto_site",
+            place_radius=radius,
+            poll_interval_s=poll_interval_s,
+            smelt_timeout_s=smelt_timeout_s,
+            transfer_timeout_s=transfer_timeout_s,
+            place_timeout_s=place_timeout_s,
+            reclaim_timeout_s=reclaim_timeout_s,
+            reclaim_tool=reclaim_tool,
+            leave=leave,
         )
+        site = (result.metrics or {}).get("furnace_pos")
+        return merge_context(result, {"temporary_furnace_site": site}) if site else result
 
     def _smelt_preflight(
         self,
@@ -1332,31 +1203,41 @@ class FurnaceTransactions:
                 can_retry=False,
                 metrics={"furnace_pos": list(pos), "furnace_type": target_type},
             )
-        denied = _guard_furnace_target(self.governance, pos, target_type)
-        if denied is not None:
-            return denied
-
         furnace = _read_furnace(self.body, pos)
         failed = _perception_failure(furnace)
         if failed is not None:
             return failed
         furnace_slots = _slots(furnace)
+        held = {name: _slot_by_index(furnace_slots, index) for name, index in FURNACE_SLOTS.items()}
+        held = {name: current for name, current in held.items() if current is not None and not current.empty}
+        smelting = held.get("input")
+        # More of what a furnace is smelting goes on top of it, with fuel of the
+        # kind already burning, as a player adds to the stack.
+        adds_on = (smelting is not None and _same_item(smelting.item, input_item)
+                   and smelting.count + input_count <= 64
+                   and ("fuel" not in held or _same_item(held["fuel"].item, fuel_item)))
         for slot_name in ("input", "fuel", "output"):
-            current = _slot_by_index(furnace_slots, FURNACE_SLOTS[slot_name])
-            if current is not None and not current.empty:
-                return ToolResult(
-                    success=False,
-                    reason="smelt_furnace_not_empty",
-                    can_retry=True,
-                    next_suggestion="clear the furnace before starting a new smelt lifecycle",
-                    metrics={"furnace_pos": list(pos), "occupied_slot": slot_name, "slot": _slot_metrics(current)},
-                )
+            current = held.get(slot_name)
+            if current is None or (adds_on and slot_name != "output"):
+                continue
+            return ToolResult(
+                success=False,
+                reason="smelt_furnace_not_empty",
+                can_retry=True,
+                next_suggestion=(f"it is smelting {current.count} {_plain_item(current.item)}; more of the same goes "
+                                 "on top, anything else waits until it is done or goes in another furnace"
+                                 if slot_name == "input" else "what an earlier load left is taken out first"),
+                metrics={"furnace_pos": list(pos), "occupied_slot": slot_name, "slot": _slot_metrics(current),
+                         "smelting": smelting is not None},
+            )
 
         inventory = _read_inventory(self.body)
         failed = _perception_failure(inventory)
         if failed is not None:
             return failed
-        slots = _slots(inventory)
+        slots = self._top_up_stack(_slots(inventory), input_item, input_count)
+        if isinstance(slots, ToolResult):
+            return merge_context(slots, {"furnace_pos": list(pos), "input_item": input_item})
         input_slot = _find_item_slot(slots, input_item, min_count=input_count)
         fuel_budget = _plan_fuel_budget(
             fuel_item=fuel_item,
@@ -1367,6 +1248,18 @@ class FurnaceTransactions:
         if isinstance(fuel_budget, ToolResult):
             return merge_context(fuel_budget, {"furnace_pos": list(pos), "fuel_item": fuel_item})
         planned_fuel_count, fuel_auto, fuel_seconds_available, fuel_seconds_required = fuel_budget
+        if planned_fuel_count > 1 and _plain_item(fuel_item) in SINGLE_SLOT_FUELS:
+            seconds = _fuel_seconds_per_item(fuel_item)
+            return ToolResult(False, "smelt_fuel_slot_limit", False,
+                              next_suggestion=f"Only one {fuel_item} fits in the fuel slot. It burns {seconds:g}s "
+                                              f"for {int(seconds / DEFAULT_SMELT_SECONDS_PER_ITEM)} smelts. "
+                                              "Reduce the batch or choose another fuel.",
+                              metrics={"fuel_item": fuel_item, "fuel_count": planned_fuel_count,
+                                       "fuel_seconds_required": fuel_seconds_required, "slot_limit": 1})
+        slots = self._top_up_stack(slots, fuel_item, planned_fuel_count,
+                                   exclude={input_slot} if input_slot is not None else set())
+        if isinstance(slots, ToolResult):
+            return merge_context(slots, {"furnace_pos": list(pos), "fuel_item": fuel_item})
         fuel_slot = _find_item_slot(
             slots,
             fuel_item,
@@ -1378,7 +1271,8 @@ class FurnaceTransactions:
                 success=False,
                 reason="smelt_input_not_available",
                 can_retry=False,
-                metrics={"furnace_pos": list(pos), "input_item": input_item, "input_count": input_count},
+                metrics={"furnace_pos": list(pos), "input_item": input_item, "input_count": input_count,
+                         "available_count": _available_item_count(slots, input_item)},
             )
         if fuel_slot is None:
             available = _available_item_count(slots, fuel_item, exclude={input_slot} if input_slot is not None else set())
@@ -1393,14 +1287,20 @@ class FurnaceTransactions:
                     "requested_fuel_count": fuel_count,
                     "available_count": available,
                     "fuel_auto": fuel_auto,
-                    "fuel_seconds_available": fuel_seconds_available,
+                    "fuel_seconds_available": available * (_fuel_seconds_per_item(fuel_item) or 0),
                     "fuel_seconds_required": fuel_seconds_required,
                 },
             )
+        released = {input_slot: input_count, fuel_slot: planned_fuel_count}
+        capacity(slots, {output_item: output_count}, consumed=released,
+                 snapshot_seq=inventory.data.get('snapshot_seq'))
+        projected = after_inputs(slots, released)
         if output_slot is None:
             output_slot = _find_output_slot(slots, output_item, output_count, exclude={input_slot, fuel_slot})
+            if output_slot is None:
+                output_slot = _find_output_slot(projected, output_item, output_count, exclude=set())
         else:
-            candidate = _slot_by_index(slots, output_slot)
+            candidate = _slot_by_index(projected, output_slot)
             if candidate is not None and not candidate.empty and not _same_item(candidate.item, output_item):
                 output_slot = None
         if output_slot is None:
@@ -1425,7 +1325,50 @@ class FurnaceTransactions:
             output_item=output_item,
             output_count=output_count,
             output_slot=output_slot,
+            block=target_type,
+            input_waiting=smelting.count if adds_on else 0,
+            fuel_waiting=held["fuel"].count if adds_on and "fuel" in held else 0,
         )
+
+    def _top_up_stack(
+        self,
+        slots: list[InventorySlot],
+        item: str,
+        count: int,
+        *,
+        exclude: set[int] | None = None,
+        timeout_s: float = 2.0,
+    ) -> list[InventorySlot] | ToolResult:
+        # A player tops one stack up from the others before putting it in, so a
+        # count split across stacks (15 + 7 raw iron for 16) is still there to use.
+        excluded = exclude or set()
+        same = [slot for slot in slots
+                if 0 <= slot.slot < 36 and slot.slot not in excluded and not slot.empty and _same_item(slot.item, item)]
+        if (count > 64 or not same or any(slot.count >= count for slot in same)
+                or sum(slot.count for slot in same) < count):
+            return slots
+        same.sort(key=lambda slot: (-slot.count, slot.slot))
+        target, need = same[0], count - same[0].count
+        for donor in same[1:]:
+            if need <= 0:
+                break
+            amount = min(donor.count, need)
+            move = {"from_slot": donor.slot, "to_slot": target.slot, "count": amount}
+            action = action_with_timeout(Action.create("moveItem", move), timeout_s)
+            accepted = self.body.execute(action)
+            if not (accepted.ok and accepted.accepted):
+                metrics = {"item": item, **move, "error": accepted.error}
+                return body_rejection_to_tool_result(accepted, metrics) or ToolResult(
+                    success=False, reason="stack_merge_rejected", can_retry=True, metrics=metrics)
+            terminal = self.body.await_action_terminal(action.id, timeout_s=action_wait_timeout_s(action))
+            result = terminal_event_to_tool_result(terminal)
+            if not result.success:
+                return ToolResult(success=False, reason="stack_merge_failed", can_retry=True,
+                                  metrics={"item": item, **move, "result": result.to_payload()})
+            need -= amount
+        inventory = _read_inventory(self.body)
+        failed = _perception_failure(inventory)
+        return failed if failed is not None else _slots(inventory)
 
     def _reclaim_smelt_slots(self, pos: Position, plan: SmeltPlan, *, timeout_s: float) -> list[dict[str, object]]:
         reclaim: list[dict[str, object]] = []
@@ -1505,13 +1448,6 @@ def _retry_temporary_furnace_reclaim(result: ToolResult) -> bool:
     return result.reason in {"timeout", "stuck", "deviated", "body_rejected"} or result.reason.startswith("mine_approach_failed:")
 
 
-def _retry_temporary_furnace_candidate(result: ToolResult) -> bool:
-    return result.reason in {
-        "temporary_furnace_place_failed:place_denied:body_collision",
-        "temporary_furnace_place_failed:timeout",
-    }
-
-
 def _dispatch(body: Body, action_name: str, params: dict[str, object], *, timeout_s: float) -> ToolResult:
     action = Action.create(action_name, params)
     action = action_with_timeout(action, timeout_s)
@@ -1570,70 +1506,6 @@ def _read_inventory(body: Body, page_size: int | None = None) -> PerceptionResul
     )
 
 
-def _state_block_pos(pos: tuple[float, float, float]) -> Position:
-    return (int(pos[0] // 1), int(pos[1] // 1), int(pos[2] // 1))
-
-
-def _scan_temporary_furnace_sites(
-    body: Body,
-    origin: Position,
-    radius: int,
-) -> list[dict[str, object]] | ToolResult:
-    scanned: list[dict[str, object]] = []
-    feet = _state_block_pos(body.get_state().pos)
-    head = (feet[0], feet[1] + 1, feet[2])
-    for target in _temporary_furnace_site_targets(origin, radius):
-        target_block = body.perceive("blockAt", {"x": target[0], "y": target[1], "z": target[2]})
-        failed = _perception_failure(target_block)
-        if failed is not None:
-            return failed
-        support = (target[0], target[1] - 1, target[2])
-        support_block = body.perceive("blockAt", {"x": support[0], "y": support[1], "z": support[2]})
-        failed = _perception_failure(support_block)
-        if failed is not None:
-            return failed
-
-        target_state = str(target_block.data.get("state") or "UNKNOWN")
-        support_state = str(support_block.data.get("state") or "UNKNOWN")
-        target_clear = target_state == "CLEAR"
-        support_solid = support_state == "SOLID"
-        collision_part = None
-        if target == feet:
-            collision_part = "feet"
-        elif target == head:
-            collision_part = "head"
-        scanned.append(
-            {
-                "target": list(target),
-                "support": list(support),
-                "target_block": normalize_block_type(str(target_block.data.get("type") or "unknown")),
-                "target_state": target_state,
-                "support_block": normalize_block_type(str(support_block.data.get("type") or "unknown")),
-                "support_state": support_state,
-                "body_collision": collision_part is not None,
-                "collision_part": collision_part,
-                "candidate": target_clear and support_solid and collision_part is None,
-            }
-        )
-    return scanned
-
-
-def _temporary_furnace_site_targets(origin: Position, radius: int) -> tuple[Position, ...]:
-    candidates: list[tuple[int, float, Position]] = []
-    for dz in range(-radius, radius + 1):
-        for dx in range(-radius, radius + 1):
-            if dx == 0 and dz == 0:
-                continue
-            target = (origin[0] + dx, origin[1], origin[2] + dz)
-            manhattan = abs(dx) + abs(dz)
-            distance = dist(
-                (float(origin[0]), float(origin[1]), float(origin[2])),
-                (float(target[0]), float(target[1]), float(target[2])),
-            )
-            candidates.append((manhattan, distance, target))
-    candidates.sort(key=lambda item: (item[0], item[1], item[2][2], item[2][0]))
-    return tuple(target for _manhattan, _distance, target in candidates)
-
 
 def _slots(perception: PerceptionResult) -> list[InventorySlot]:
     return [InventorySlot.from_payload(slot) for slot in perception.data.get("slots") or []]
@@ -1649,7 +1521,7 @@ def _read_target_type(body: Body, pos: Position) -> str | ToolResult:
 
 def _plan_clear(pos: Position, furnace_slots: list[InventorySlot], inventory_slots: list[InventorySlot]) -> FurnaceClearPlan:
     by_slot = {slot.slot: slot for slot in furnace_slots}
-    empty_bot_slots = [slot.slot for slot in inventory_slots if 0 <= slot.slot < 36 and slot.empty]
+    available = [slot for slot in inventory_slots if 0 <= slot.slot < 36]
     occupied = [
         (name, by_slot.get(index))
         for name, index in ((slot_name, FURNACE_SLOTS[slot_name]) for slot_name in CLEAR_ORDER)
@@ -1657,13 +1529,17 @@ def _plan_clear(pos: Position, furnace_slots: list[InventorySlot], inventory_slo
     ]
     moves: list[dict[str, object]] = []
     for furnace_slot_name, furnace_slot in occupied:
-        if not empty_bot_slots:
-            break
+        dest = next((s for s in available if not s.empty and _same_item(s.item, furnace_slot.item)
+                     and s.stack_raw == furnace_slot.stack_raw and s.count + furnace_slot.count <= s.max_stack),
+                    next((s for s in available if s.empty), None))
+        if dest is None:
+            continue
+        available.remove(dest)
         moves.append(
             {
                 "furnace_slot": furnace_slot_name,
                 "furnace_slot_index": furnace_slot.slot,
-                "bot_slot": empty_bot_slots.pop(0),
+                "bot_slot": dest.slot,
                 "item": furnace_slot.item,
                 "count": furnace_slot.count,
             }
@@ -1753,20 +1629,6 @@ def _available_item_count(slots: list[InventorySlot], item: str, *, exclude: set
 def _fuel_seconds_per_item(item: str) -> float | None:
     normalized = _plain_item(item)
     return FUEL_BURN_SECONDS.get(normalized)
-
-
-def _normalize_counts(counts: dict[str, int]) -> dict[str, int]:
-    normalized: dict[str, int] = {}
-    for raw_item, raw_count in counts.items():
-        try:
-            count = int(raw_count or 0)
-        except (TypeError, ValueError):
-            continue
-        if count <= 0:
-            continue
-        item = _plain_item(str(raw_item))
-        normalized[item] = normalized.get(item, 0) + count
-    return normalized
 
 
 def _plain_item(item: object) -> str:
@@ -1936,7 +1798,7 @@ def _find_output_slot(slots: list[InventorySlot], item: str, count: int, *, excl
             if empty is None:
                 empty = slot_index
             continue
-        if _same_item(slot.item, item) and slot.count + count <= 64:
+        if _same_item(slot.item, item) and slot.count + count <= slot.max_stack:
             return slot_index
     return empty
 
@@ -2000,6 +1862,7 @@ def _verify_transfer(
     after_furnace_slot: InventorySlot | None,
     before_bot_slot: InventorySlot | None,
     after_bot_slot: InventorySlot | None,
+    produced: int = 0,
 ) -> bool:
     if moved_count <= 0:
         return False
@@ -2013,7 +1876,7 @@ def _verify_transfer(
         if before_furnace_slot is None or before_furnace_slot.empty:
             return False
         item = before_furnace_slot.item
-        if after_furnace_count != before_furnace_count - moved_count:
+        if after_furnace_count != before_furnace_count + produced - moved_count:
             return False
         if after_furnace_count > 0 and (after_furnace_slot is None or after_furnace_slot.empty or after_furnace_slot.item != item):
             return False
@@ -2043,32 +1906,3 @@ def _verify_transfer(
     if after_furnace_slot is None or after_furnace_slot.empty or after_furnace_slot.item != item:
         return False
     return True
-
-
-def _guard_furnace_target(
-    governance: GovernancePolicy | None,
-    pos: Position,
-    block_type: str,
-) -> ToolResult | None:
-    if governance is None:
-        return None
-    decision = governance.can_interact(pos, block_type, InteractionContext.ACTIVATE)
-    if decision.allowed:
-        return None
-    return ToolResult(
-        success=False,
-        reason="furnace_denied",
-        can_retry=False,
-        next_suggestion="choose a furnace inside an allowed natural work region instead of touching protected or unknown-provenance workstation blocks",
-        metrics={
-            "furnace_pos": list(pos),
-            "furnace_type": block_type,
-            "legality": _decision_payload(decision),
-        },
-    )
-
-
-def _decision_payload(decision) -> dict[str, object]:
-    payload = asdict(decision)
-    payload["allowed"] = bool(decision.allowed)
-    return payload

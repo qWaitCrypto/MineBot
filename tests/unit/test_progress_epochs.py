@@ -1,7 +1,5 @@
 import asyncio
-import json
 import threading
-from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -29,8 +27,7 @@ from minebot.brain.lifecycle import LifecycleController, LifecycleState
 from minebot.brain.modes import ModeRuntime
 from minebot.brain.progress import ProgressAuthority
 from minebot.brain.registry import RegisteredTool, ToolRegistry, ToolSidecar
-from minebot.contract import BodyState, ProgressAbort, ProgressStopReason, ToolResult
-from minebot.game.errors import BodyActionTimeoutError
+from minebot.contract import BodyState, ProgressAbort, ToolResult
 
 
 class EpochBody:
@@ -170,108 +167,6 @@ def invoke(tool: RegisteredTool, context: RuntimeRunContext, call_id: str):
     return sdk_tool_for(tool).on_invoke_tool(wrapper, '{"intent":"finish the requested body work"}')
 
 
-@pytest.mark.parametrize("change,success,expected", [
-    ("time", False, False),
-    ("time", True, False),
-    ("movement", False, False),
-    ("movement", True, True),
-    ("damage", False, False),
-    ("inventory_loss", False, False),
-    ("inventory_loss", True, True),
-    ("inventory_gain", False, True),
-    ("inventory_gain", True, True),
-    ("incomplete", True, False),
-    ("preempted", True, False),
-])
-def test_epoch_material_evidence_distinguishes_effect_from_incidental_change(change, success, expected):
-    class ChangingBody(EpochBody):
-        changed = False
-
-        def get_state(self):
-            current = replace(super().get_state(), inventory_hash="unchanged", inventory_counts={"oak_log": 2})
-            if not self.changed:
-                return current
-            changes = {
-                "time": {"time": 5000},
-                "movement": {"pos": (3.0, 64.0, 0.0)},
-                "damage": {"health": 18.0, "food": 18},
-                "inventory_loss": {"inventory_hash": "loss", "inventory_counts": {"oak_log": 1}},
-                "inventory_gain": {"inventory_hash": "gain", "inventory_counts": {"oak_log": 3}},
-                "incomplete": {"pos": (3.0, 64.0, 0.0), "complete": False},
-                "preempted": {"pos": (3.0, 64.0, 0.0), "inventory_counts": {"oak_log": 3}},
-            }
-            return replace(current, **changes[change])
-
-    body = ChangingBody()
-
-    def action(_params):
-        body.changed = True
-        reason = "preempted" if change == "preempted" else "arrived" if success else "no_path"
-        return ToolResult(success, reason, False)
-
-    tool = make_tool("work", action, mutating=True)
-    archive = RecordingEpochArchive()
-    runtime, adapter, context = runtime_with(body, [tool], epoch_archive=archive)
-
-    async def scenario():
-        await adapter.open(response(("call-work", "work")))
-        return await invoke(tool, context, "call-work")
-
-    try:
-        result = asyncio.run(scenario())
-        assert result["success"] is success
-        assert archive.records[0]["material_changed"] is expected
-        assert bool(archive.records[0]["members"][0]["material_evidence"]) is expected
-    finally:
-        runtime.close()
-
-
-@pytest.mark.parametrize("mode,expected", [
-    ("killed", True), ("target_lost", False), ("preempted", False),
-    ("incomplete", False), ("dimension_changed", False), ("wrong_tool", False),
-])
-def test_stationary_combat_credits_observed_target_effect_through_transaction(mode, expected):
-    from minebot.body.combat import CombatTransactions
-    from tests.unit.test_engage_runtime import FakeBody
-
-    class CombatBody(FakeBody):
-        finished = False
-
-        def await_action_terminal(self, *args, **kwargs):
-            terminal = super().await_action_terminal(*args, **kwargs)
-            self.finished = True
-            return terminal
-
-        def get_state(self):
-            state = super().get_state()
-            if self.finished and mode == "incomplete":
-                return replace(state, complete=False)
-            if self.finished and mode == "dimension_changed":
-                return replace(state, dimension="nether")
-            return state
-
-    body = CombatBody(terminal_reason=mode if mode in {"target_lost", "preempted"} else "killed")
-    combat = CombatTransactions(body)
-    tool_name = "unrelated_tool" if mode == "wrong_tool" else "engage_entity"
-    tool = make_tool(tool_name, lambda _params: combat.engage_entity("nearest_hostile"), mutating=True)
-    archive = RecordingEpochArchive()
-    runtime, adapter, context = runtime_with(body, [tool], epoch_archive=archive)
-
-    async def scenario():
-        await adapter.open(response(("call-combat", tool_name)))
-        return await invoke(tool, context, "call-combat")
-
-    try:
-        result = asyncio.run(scenario())
-        assert result["success"] is (mode not in {"target_lost", "preempted"})
-        record = archive.records[0]
-        assert record["pre_body_fingerprint"] == record["post_body_fingerprint"]
-        assert record["material_changed"] is expected
-        assert ("observed_target_defeat" in record["members"][0]["material_evidence"]) is expected
-    finally:
-        runtime.close()
-
-
 @pytest.mark.parametrize(
     ("recent", "decision_context", "expected"),
     [
@@ -388,245 +283,6 @@ def _equip_tool(log: list[str]) -> RegisteredTool:
     )
 
 
-def test_body_calls_of_one_response_run_one_after_another_in_model_order():
-    """run-12 13:46:35: three equip_item in one turn; two were rejected (body_batch_conflict)."""
-    body = EpochBody()
-    log: list[str] = []
-    equip = _equip_tool(log)
-    archive = RecordingEpochArchive()
-    runtime, adapter, context = runtime_with(body, [equip], epoch_archive=archive)
-    items = {"call-head": "diamond_helmet", "call-chest": "diamond_chestplate", "call-legs": "diamond_leggings"}
-
-    def call(call_id):
-        wrapper = SimpleNamespace(context=context, tool_call_id=call_id)
-        return sdk_tool_for(equip).on_invoke_tool(
-            wrapper, json.dumps({"intent": f"{items[call_id]} worn", "item": items[call_id]}))
-
-    async def scenario():
-        await adapter.open(response(*((call_id, "equip_item") for call_id in items)))
-        # The SDK may start them together and in any order; the model's order wins.
-        return await asyncio.gather(call("call-legs"), call("call-chest"), call("call-head"))
-
-    legs, chest, head = asyncio.run(scenario())
-    runtime.close()
-
-    assert log == ["start diamond_helmet", "end diamond_helmet", "start diamond_chestplate",
-                   "end diamond_chestplate", "start diamond_leggings", "end diamond_leggings"]
-    for result, item in ((head, "diamond_helmet"), (chest, "diamond_chestplate"), (legs, "diamond_leggings")):
-        assert result["success"] is True and result["reason"] == "equipped"
-    members = archive.records[0]["members"]
-    assert [member["tool_call_id"] for member in members] == list(items)
-    assert all(member["success"] is True for member in members)
-    trace = runtime.trace.snapshot()
-    assert not any(event["event"] == "tool_policy_denied" for event in trace)
-    opened = next(event for event in trace if event["event"] == "progress_epoch_opened")
-    assert opened["body_queue"] == list(items)
-    queued = [event for event in trace if event["event"] == "progress_epoch_body_queued"]
-    assert [event["tool_call_id"] for event in queued] == ["call-chest", "call-legs"]
-    assert queued[1]["after"] == ["call-head", "call-chest"]
-
-
-def test_a_body_call_queued_behind_a_long_call_of_the_same_response_runs_after_it():
-    """The model wrote both in one response: neither is newer. The long call
-    returns its background receipt; the next one waits for it, then runs
-    (body-preemption-20261106.md §3; it used to answer body_busy)."""
-    body = EpochBody()
-    release = threading.Event()
-    ran: list[str] = []
-
-    def long_work(_params):
-        ran.append("long")
-        release.wait(timeout=5)
-        return ToolResult(True, "completed", False)
-
-    long_tool = make_tool("long_work", long_work, mutating=True)
-    quick = make_tool("quick_write", lambda _params: ran.append("quick") or ToolResult(True, "done", False),
-                      mutating=True)
-    archive = RecordingEpochArchive()
-    runtime, adapter, context = runtime_with(body, [long_tool, quick], epoch_archive=archive)
-    runtime.direct_call_window = 0.05
-    facts: list[dict] = []
-    runtime.set_sdk_reflex_fact_listener(facts.append)
-
-    async def scenario():
-        await adapter.open(response(("call-long", "long_work"), ("call-quick", "quick_write")))
-        # The long work ends a little later; the queued call must wait for it.
-        asyncio.get_running_loop().call_later(0.3, release.set)
-        receipt, busy = await asyncio.gather(invoke(long_tool, context, "call-long"),
-                                             invoke(quick, context, "call-quick"))
-        release.set()
-        for _ in range(200):
-            if facts:
-                break
-            await asyncio.sleep(0.01)
-        return receipt, busy
-
-    try:
-        receipt, busy = asyncio.run(scenario())
-    finally:
-        release.set()
-        runtime.close()
-
-    assert receipt["reason"] == "running_in_background"
-    assert busy["success"] is True and busy["reason"] == "done"
-    assert "took_body_from" not in busy
-    queued = [event for event in runtime.trace.snapshot() if event["event"] == "progress_epoch_body_queued"]
-    assert [(event["tool_call_id"], event["after"]) for event in queued] == [("call-quick", ["call-long"])]
-    assert ran == ["long", "quick"]
-    assert facts and facts[0]["result"]["success"] is True
-
-
-def test_governance_confirmation_settles_as_decision_required_not_failure():
-    body = EpochBody()
-    tool = make_tool(
-        "go_to_surface",
-        lambda _params: ToolResult(
-            False,
-            "governance_confirmation_required",
-            True,
-            metrics={"governance_confirmation": {"challenge_id": "gc-test"}},
-        ),
-        mutating=True,
-    )
-    archive = RecordingEpochArchive()
-    runtime, adapter, context = runtime_with(body, [tool], epoch_archive=archive)
-
-    async def scenario():
-        await adapter.open(response(("call-review", "go_to_surface")))
-        return await invoke(tool, context, "call-review")
-
-    result = asyncio.run(scenario())
-    runtime.close()
-
-    assert result["success"] is False
-    assert result["outcome"] == "decision_required"
-    assert runtime.authority.failure_steps == 0
-    assert archive.records[0]["members"][0]["status"] == "decision_required"
-
-
-def test_partial_progress_settles_as_partial_not_failure():
-    body = EpochBody()
-    tool = make_tool(
-        "collect_block_domain",
-        lambda _params: ToolResult(
-            False,
-            "partial",
-            True,
-            metrics={"collected_delta": 2, "remaining_count": 1},
-        ),
-        mutating=True,
-    )
-    archive = RecordingEpochArchive()
-    runtime, adapter, context = runtime_with(body, [tool], epoch_archive=archive)
-
-    async def scenario():
-        await adapter.open(response(("call-partial", "collect_block_domain")))
-        return await invoke(tool, context, "call-partial")
-
-    result = asyncio.run(scenario())
-    runtime.close()
-
-    assert result["success"] is False
-    assert result["outcome"] == "partial"
-    assert runtime.authority.failure_steps == 0
-    assert archive.records[0]["members"][0]["status"] == "partial"
-
-
-def test_repeated_failures_in_one_epoch_never_abort_the_sibling_read():
-    # The failure counter is a fact for the Agent; it never stops work (§21).
-    body = EpochBody()
-    authority = ProgressAuthority()
-    fingerprint = authority.fingerprint(body.get_state())
-    for index in range(4):
-        authority.note_step(("prior", index), success=False, fingerprint=fingerprint)
-    observed: list[str] = []
-    failing = make_tool(
-        "move_to",
-        lambda _params: ToolResult(False, "blocked", True),
-        mutating=True,
-    )
-    reader = make_tool(
-        "read_state",
-        lambda _params: observed.append("read") or ToolResult(True, "state_read", False),
-        mutating=False,
-        source="body.perception",
-    )
-    archive = RecordingEpochArchive()
-    runtime, adapter, context = runtime_with(
-        body,
-        [failing, reader],
-        authority=authority,
-        epoch_archive=archive,
-    )
-
-    async def scenario():
-        await adapter.open(response(("call-move", "move_to"), ("call-read", "read_state")))
-        first_result = await invoke(failing, context, "call-move")
-        read_result = await invoke(reader, context, "call-read")
-        return first_result, read_result
-
-    first_result, read_result = asyncio.run(scenario())
-    runtime.close()
-
-    assert first_result["reason"] == "blocked"
-    assert read_result["reason"] == "state_read"
-    assert observed == ["read"]
-    assert authority.failure_steps == 5
-    assert archive.records[0]["progress_aborted"] is False
-    assert [member["status"] for member in archive.records[0]["members"]] == [
-        "failure",
-        "success",
-    ]
-
-
-def test_novel_epistemic_evidence_is_archived_before_it_defers_abort():
-    body = EpochBody()
-    authority = ProgressAuthority()
-    fingerprint = authority.fingerprint(body.get_state())
-    for index in range(4):
-        authority.note_step(("prior", index), success=False, fingerprint=fingerprint)
-    failing = make_tool(
-        "move_to",
-        lambda _params: ToolResult(False, "blocked", True),
-        mutating=True,
-    )
-    reader = make_tool(
-        "read_state",
-        lambda _params: ToolResult(
-            True,
-            "new_region_observed",
-            False,
-            metrics={"evidence_keys": ["region:overworld:1,0"]},
-        ),
-        mutating=False,
-        source="body.perception",
-    )
-    archive = RecordingEpochArchive()
-    runtime, adapter, context = runtime_with(
-        body,
-        [failing, reader],
-        authority=authority,
-        epoch_archive=archive,
-    )
-
-    async def scenario():
-        await adapter.open(response(("call-move", "move_to"), ("call-read", "read_state")))
-        first_result = await invoke(failing, context, "call-move")
-        second_result = await invoke(reader, context, "call-read")
-        return first_result, second_result
-
-    first_result, second_result = asyncio.run(scenario())
-    runtime.close()
-
-    assert first_result["reason"] == "blocked"
-    assert second_result["reason"] == "new_region_observed"
-    assert authority.failure_steps == 5
-    assert authority.epistemic_steps == 1
-    assert authority.last_epistemic_keys == ("region:overworld:1,0",)
-    assert archive.records[0]["novel_epistemic_keys"] == ["region:overworld:1,0"]
-    assert archive.records[0]["progress_aborted"] is False
-
-
 def test_archive_failure_does_not_grant_unverified_epistemic_progress():
     class FailingArchive(RecordingEpochArchive):
         def store(self, record):
@@ -665,33 +321,6 @@ def test_archive_failure_does_not_grant_unverified_epistemic_progress():
 
     assert authority.epistemic_steps == 0
     assert any(event["event"] == "progress_epoch_archive_failed" for event in events)
-
-
-def test_epoch_archive_failure_stops_even_a_materially_successful_batch():
-    class FailingArchive(RecordingEpochArchive):
-        def store(self, record):
-            raise OSError("unavailable")
-
-    body = EpochBody()
-    def move(_params):
-        body.x += 1
-        return ToolResult(True, "moved", False)
-
-    tool = make_tool("move_to", move, mutating=True)
-    runtime, adapter, context = runtime_with(body, [tool], epoch_archive=FailingArchive())
-    async def scenario():
-        await adapter.open(response(("move", "move_to")))
-        with pytest.raises(ProgressAbort) as caught:
-            await invoke(tool, context, "move")
-        assert caught.value.stop_reason is ProgressStopReason.UNKNOWN
-    try:
-        asyncio.run(scenario())
-        settled = [event for event in runtime.trace.snapshot() if event["event"] == "progress_epoch_settled"]
-        assert settled[-1]["material_changed"] is True
-        assert settled[-1]["progress_stop_reason"] == "unknown"
-        assert body.x == 1
-    finally:
-        runtime.close()
 
 
 def test_native_sdk_call_id_reaches_observation_and_epoch_archives():
@@ -755,7 +384,9 @@ def test_run_finalization_marks_uninvoked_epoch_members_cancelled():
     assert archive.records[0]["members"][0]["reason"] == "turn_cancelled"
 
 
-def test_epoch_records_execution_timeout_and_interrupts_orphaned_body_work():
+def test_epoch_records_execution_timeout_and_a_read_that_held_no_claim_stops_no_body_work():
+    """The timed-out read rode the read lane under no claim: its stop names nothing, so whatever holds the
+    Body runs on."""
     body = EpochBody()
     timed = make_tool(
         "timed_read",
@@ -776,64 +407,9 @@ def test_epoch_records_execution_timeout_and_interrupts_orphaned_body_work():
     runtime.close()
 
     assert result["reason"] == "tool_timeout"
-    assert body.interrupt_reasons == ["tool_timeout:timed_read"]
+    assert body.interrupt_reasons == []
     assert archive.records[0]["members"][0]["status"] == "timeout"
     assert archive.records[0]["members"][0]["reason"] == "tool_timeout"
-
-
-def test_epoch_records_body_action_timeout_without_transport_recovery():
-    body = EpochBody()
-    action_id = "action-epoch-timeout"
-
-    def timeout(_params):
-        raise BodyActionTimeoutError(
-            f"timed out waiting for terminal event for action {action_id}",
-            diagnostics={
-                "action_id": action_id,
-                "terminal_events": ["navigateDone"],
-                "poll_count": 42,
-                "wait_ms": 15000.0,
-                "observed_events": 1,
-            },
-        )
-
-    timed = make_tool(
-        "move_to",
-        timeout,
-        mutating=True,
-    )
-    archive = RecordingEpochArchive()
-    runtime, adapter, context = runtime_with(body, [timed], epoch_archive=archive)
-
-    async def scenario():
-        await adapter.open(response(("call-body-timeout", "move_to")))
-        return await invoke(timed, context, "call-body-timeout")
-
-    result = asyncio.run(scenario())
-    trace = runtime.trace.snapshot()
-    runtime.close()
-
-    timeout_event = next(
-        event
-        for event in trace
-        if event["event"] == "tool_result"
-        and event["reason"] == "body_action_timeout"
-    )
-    assert result["reason"] == "body_action_timeout"
-    assert timeout_event["full_result"]["metrics"]["await_diagnostics"]["action_id"] == action_id
-    cleanup = timeout_event["full_result"]["metrics"]["orphan_cleanup"]
-    assert cleanup["interrupt_requested"] is True
-    assert cleanup["execution_idle"] is True
-    assert cleanup["settled"] is True
-    assert cleanup["reason"] == f"body_action_timeout:move_to:action_id={action_id}"
-    assert body.interrupt_reasons == [
-        f"body_action_timeout:move_to:action_id={action_id}"
-    ]
-    assert archive.records[0]["members"][0]["status"] == "timeout"
-    assert archive.records[0]["members"][0]["reason"] == "body_action_timeout"
-    assert runtime.consecutive_transport_errors == 0
-    assert not any(event["event"] == "tool_transport_recovery_candidate" for event in trace)
-    assert not any(event["event"] == "body_transport_error" for event in trace)
 
 
 def test_duplicate_same_name_calls_claim_predeclared_ids_in_fifo_order():

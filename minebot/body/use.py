@@ -3,17 +3,28 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import atan2, degrees, dist, hypot
+from math import atan2, degrees, dist, floor, hypot
 import time
 
 from minebot.contract import action_with_timeout, action_wait_timeout_s
+from minebot.contract.execution import budgeted_transaction, remaining_s
+from minebot.contract.item_names import ITEM_NAMES
+from minebot.contract.block_products import AIR_TYPES
+from minebot.body.capacity import report
 from minebot.body.interaction_support import (
+    APPROACH_DIG_MOST,
+    support_hint,
+    EYE_HEIGHT,
     INTERACTION_RANGE,
     InteractionNavigator,
     NearbyEntityTarget,
-    _navigation_goal_for_stands,
+    block_centre_distance,
+    block_reach,
+    navigate_to_stands,
     _selected_navigation_stand,
     ensure_entity_range,
+    entity_metrics,
+    measured_entity_range,
     ensure_interaction_range,
     find_entity_target,
     interaction_stand_points,
@@ -24,67 +35,42 @@ from minebot.body.interaction_support import (
     refresh_entity_target,
 )
 from minebot.body.inventory import InventoryTransactions
+from minebot.body.pickup import PickupConfig, PickupTransactions
+from minebot.body.navigation import SERVER_GOAL_SET_LIMIT
 from minebot.body.inventory_read import preferred_inventory_page_size
 from minebot.body.thrown_entity_rays import intersect_thrown_entity_rays
-from minebot.body.pickup import PickupTransactions
+from minebot.body.world_read import read_block_facts
+from minebot.body.food import full_prevents_eating, is_food
+from minebot.body.reach import ReachIntent, cell_is_liquid, resolve_reach_domain
+from minebot.body.use_receipt import says_what_use_did
 from minebot.contract import Action, Body, InventorySlot, PerceptionResult, Result, ToolResult, body_rejection_to_tool_result, perception_next_cursor
 from minebot.contract import terminal_event_to_tool_result
 
 
-FOOD_ITEMS = {
-    "apple",
-    "baked_potato",
-    "beetroot",
-    "beetroot_soup",
-    "bread",
-    "cake",
-    "carrot",
-    "chicken",
-    "chorus_fruit",
-    "cod",
-    "cooked_beef",
-    "cooked_chicken",
-    "cooked_cod",
-    "cooked_mutton",
-    "cooked_porkchop",
-    "cooked_rabbit",
-    "cooked_salmon",
-    "cookie",
-    "dried_kelp",
-    "enchanted_golden_apple",
-    "glow_berries",
-    "golden_apple",
-    "golden_carrot",
-    "honey_bottle",
-    "melon_slice",
-    "mushroom_stew",
-    "mutton",
-    "poisonous_potato",
-    "porkchop",
-    "potato",
-    "pufferfish",
-    "pumpkin_pie",
-    "rabbit",
-    "rabbit_stew",
-    "rotten_flesh",
-    "salmon",
-    "spider_eye",
-    "suspicious_stew",
-    "sweet_berries",
-    "tropical_fish",
-}
+USE_ON_BLOCK_TIMEOUT_S = 120.0
+
 
 POST_MOVE_SETTLE_S = 0.10
 POST_USE_PROPERTY_SETTLE_S = 0.25
 POST_USE_PROPERTY_POLL_S = 0.05
 Position = tuple[int, int, int]
+_EFFECT_REFUSALS = {"pour_face_changed", "pour_target_occupied", "lava_would_hit_body", "fire_would_hit_body", "fire_face_changed"}
+
+
+def _refused_effect(use: ToolResult, metrics: dict, target: Position | None = None) -> ToolResult:
+    if use.reason.startswith("fire_"):
+        return ToolResult(False, use.reason, True, metrics=metrics,
+                          next_suggestion="No ignition. Aim from a stand clear of the intended fire cell.")
+    where = f" at {list(target)}" if target is not None else ""
+    return ToolResult(False, use.reason, True, metrics=metrics,
+                      next_suggestion=f"No pour{where}. Check the receiving cell, support face and stand. "
+                                      "Use use_on_block with pos set to the open destination.")
 
 
 @dataclass(frozen=True)
 class BlockUseExpectation:
     expected_block_types: tuple[str, ...]
     expected_properties: dict[str, str]
-    allow_unchanged: bool
 
 
 @dataclass(frozen=True)
@@ -104,11 +90,80 @@ class UseTransactions:
         *,
         navigator: InteractionNavigator | None = None,
         inventory: InventoryTransactions | None = None,
+        pickup: PickupTransactions | None = None,
     ):
         self.body = body
         self.navigator = navigator
         self.inventory = inventory or InventoryTransactions(body)
+        # What the Body threw and saw land as an item is picked up on this path.
+        self.pickup = pickup or PickupTransactions(body, navigator)
         self._thrown_entity_results: list[dict[str, object]] = []
+
+    def _retrieve_landed_item(
+        self,
+        thrown: dict[str, object],
+        *,
+        item: str,
+        count_before_throw: int,
+        count_after_throw: int,
+        enabled: bool,
+        timeout_s: float,
+    ) -> dict[str, object]:
+        where = thrown.get("dropped_position")
+        entity_id = thrown.get("dropped_entity_id")
+        spot = (f" near x={where[0]:.1f}, z={where[2]:.1f}"
+                if isinstance(where, list) and len(where) == 3 else "")
+        retrieval: dict[str, object] = {
+            "item": item,
+            "attempted": False,
+            "count_before_throw": count_before_throw,
+            "count_after_throw": count_after_throw,
+            "count_after_retrieval": None,
+            "came_back": 0,
+            "why_not": None,
+        }
+
+        def counts(final: int | None) -> str:
+            now = f", {final} after retrieval" if final is not None else ""
+            return f"{item}: {count_before_throw} before the throw, {count_after_throw} after it{now}"
+
+        if not enabled:
+            retrieval["why_not"] = "retrieval_off"
+            retrieval["fact"] = f"It landed as an item{spot} and was left there (retrieval off; {counts(None)})."
+            return retrieval
+        if not isinstance(where, list) or len(where) != 3 or entity_id is None:
+            retrieval["why_not"] = "not_found"
+            retrieval["fact"] = f"It landed as an item but the item was not seen, so it was not picked up ({counts(None)})."
+            return retrieval
+        here = self.body.get_state().pos
+        if hypot(float(where[0]) - here[0], float(where[2]) - here[2]) > _ITEM_SCAN_REACH:
+            retrieval["why_not"] = "out_of_reach"
+            retrieval["fact"] = (f"It landed as an item{spot}, beyond the {_ITEM_SCAN_REACH} blocks the item scan "
+                                 f"reaches, and was not picked up ({counts(None)}).")
+            return retrieval
+        retrieval["attempted"] = True
+        picked = self.pickup.pickup_items(
+            expected_items=(item,),
+            minimum_count=1,
+            config=PickupConfig(radius=_ITEM_SCAN_REACH, only_ids=frozenset({str(entity_id)}),
+                                max_wall_s=timeout_s),
+        )
+        retrieval["pickup_reason"] = picked.reason
+        inventory = _read_inventory(self.body)
+        final = _count_item(inventory, item) if inventory.ok else None
+        retrieval["count_after_retrieval"] = final
+        if final is not None:
+            retrieval["came_back"] = max(0, final - count_after_throw)
+        else:
+            deltas = (picked.metrics or {}).get("deltas") or {}
+            retrieval["came_back"] = max(0, int(deltas.get(item, 0) or 0))
+        if int(retrieval["came_back"]) > 0:
+            retrieval["fact"] = f"It was picked up again where it landed: {retrieval['came_back']} came back ({counts(final)})."
+            return retrieval
+        retrieval["why_not"] = _why_not_picked(picked)
+        retrieval["fact"] = (f"It landed as an item{spot} and did not come back ({_WHY_NOT_TEXT.get(str(retrieval['why_not']), retrieval['why_not'])}; "
+                             f"{counts(final)}).")
+        return retrieval
 
     def consume_item(
         self,
@@ -123,6 +178,10 @@ class UseTransactions:
         if failed is not None:
             return failed
 
+        if full_prevents_eating(item, before_state.food) and not getattr(before_state, "stale", False):
+            return ToolResult(True, "already_full", False, metrics={
+                "item": item, "food_before": before_state.food, "food_after": before_state.food,
+                "item_delta": 0, "food_delta": 0, "skipped": True})
         select = _dispatch(self.body, "selectItem", {"item": item}, timeout_s=timeout_s)
         if not select.success:
             reason = select.reason
@@ -145,14 +204,27 @@ class UseTransactions:
         after_state = self.body.get_state()
         after_inventory = _read_inventory(self.body)
         failed = _perception_failure(after_inventory)
+        # The use's receipt: whether the item was eaten, known only on the use's own terminal and a whole bag after it.
+        lost = (use.metrics or {}).get("terminal_source") == "python_transport" or bool(
+            (use.metrics or {}).get("control_unknown"))
+        if failed is not None or lost:
+            report("consume_settled", item=item, requested=1, landed=None, complete=False,
+                   reason=failed.reason if failed is not None else use.reason)
         if failed is not None:
             return failed
 
         before_count = _count_item(before_inventory, item)
         after_count = _count_item(after_inventory, item)
         item_delta = before_count - after_count
-        food_delta = int(after_state.food) - int(before_state.food)
+        food_known = before_state.food is not None and after_state.food is not None
+        food_delta = after_state.food - before_state.food if food_known else None
         effect_metrics = _effect_delta_metrics(before_state.effects, after_state.effects)
+        # Effects can expire, refresh or arrive from an enemy during use.
+        # Report them, but settle the transaction from the item or hunger.
+        consumed = item_delta > 0 or (is_food(item) and (food_delta or 0) > 0)
+        if not lost:
+            report("consume_settled", item=item, requested=1, complete=True, reason=use.reason,
+                   landed=consumed)
 
         metrics = {
             "item": item,
@@ -167,10 +239,10 @@ class UseTransactions:
             "use": dict(use.metrics or {}),
         }
 
-        if item_delta > 0 or food_delta > 0 or int(effect_metrics["effect_delta"]) > 0:
+        if consumed:
             return ToolResult(success=True, reason="completed", can_retry=False, metrics=metrics)
 
-        if _is_food_item(item) and before_state.food >= 20 and after_state.food >= before_state.food:
+        if is_food(item) and food_known and before_state.food >= 20 and after_state.food >= before_state.food:
             return ToolResult(success=True, reason="already_full", can_retry=False, metrics=metrics)
 
         if use.reason == "no_effect":
@@ -198,11 +270,13 @@ class UseTransactions:
             metrics=metrics,
         )
 
+    @says_what_use_did
     def use_item(
         self,
         *,
         item: str | None,
         look_target: tuple[float, float, float] | None = None,
+        use_entity_id: str | None = None,
         use_mode: str = "once",
         use_ticks: int = 1,
         watched_items: tuple[str, ...] | list[str] = (),
@@ -211,9 +285,13 @@ class UseTransactions:
         min_position_delta: float = 0.0,
         look_timeout_s: float = 2.0,
         timeout_s: float = 8.0,
-        follow_timeout_s: float = 3.0,
+        follow_timeout_s: float = 6.0,
+        retrieve: bool = True,
+        retrieve_timeout_s: float = 20.0,
     ) -> ToolResult:
         use_item = _normalize_use_item(item)
+        # The items whose change is asked for are watched too: their counts are measured.
+        watched_items = tuple(watched_items) + tuple(required_watched_item_deltas or ())
         before_state = self.body.get_state()
         before_facts = _nearby_entity_facts(self.body)
         before_ids = {str(entity.get("id")) for entity in before_facts.get("entities", [])
@@ -243,11 +321,17 @@ class UseTransactions:
                     },
                 )
 
+        params = {"mode": use_mode, "ticks": use_ticks,
+                  **({"item": use_item} if use_item is not None else {"empty_hand": True})}
+        if look_target is not None:
+            params["look_at"] = list(look_target)
+        if use_entity_id and use_mode == "once":
+            params["use_entity_id"] = use_entity_id
         use_started = time.monotonic()
         use = _dispatch(
             self.body,
             "useItem",
-            {"mode": use_mode, "ticks": use_ticks, **({"item": use_item} if use_item is not None else {})},
+            params,
             timeout_s=timeout_s,
         )
         after_state = self.body.get_state()
@@ -302,6 +386,13 @@ class UseTransactions:
         if position_settle is not None:
             metrics["position_settle"] = position_settle
 
+        for key in ("block_contact", "use_hit"):
+            if key in (use.metrics or {}):
+                metrics[key] = use.metrics[key]
+        # A shove or a change of inventory cannot override a refused click.
+        if use.reason in _EFFECT_REFUSALS:
+            return _refused_effect(use, metrics)
+
         if use.success:
             thrown = _follow_new_thrown_entity(
                 self.body,
@@ -323,8 +414,29 @@ class UseTransactions:
                         if isinstance(crossing.get("fact"), str):
                             thrown["fact"] = f"{thrown['fact']} {crossing['fact']}"
                     self._thrown_entity_results.append(thrown)
+                if thrown.get("ended") == "dropped" and use_item is not None:
+                    # A thrown item that came down as an item is taken back as
+                    # part of the throw; the counts say how many came back.
+                    retrieval = self._retrieve_landed_item(
+                        thrown,
+                        item=use_item,
+                        count_before_throw=primary_before,
+                        count_after_throw=primary_after,
+                        enabled=bool(retrieve),
+                        timeout_s=max(1.0, min(float(retrieve_timeout_s), 60.0)),
+                    )
+                    thrown["retrieval"] = retrieval
+                    thrown["fact"] = f"{thrown['fact']} {retrieval['fact']}"
+                    if retrieval.get("count_after_retrieval") is not None:
+                        metrics["primary_item_after_retrieval"] = retrieval["count_after_retrieval"]
 
         observed_delta = primary_item_delta > 0 or int(effect_metrics["effect_delta"]) > 0 or position_delta > 0.01
+        # A bucket filled is the bucket gone and the filled one come: the
+        # required counts are the effect, with no item of the hand's kind gained.
+        if required_watched_item_deltas and watched_ok and effect_ok and position_ok:
+            return ToolResult(success=True, reason="completed", can_retry=False, metrics=metrics)
+        if required_watched_item_deltas and use.success and not watched_ok:
+            return _item_change_missing(metrics)
         if (watched_ok and effect_ok and position_ok and observed_delta) or (
             required_watched_item_deltas is None and min_effect_delta <= 0 and min_position_delta <= 0 and observed_delta
         ):
@@ -357,6 +469,7 @@ class UseTransactions:
         )
 
 
+    @says_what_use_did
     def use_on_entity(
         self,
         *,
@@ -384,6 +497,10 @@ class UseTransactions:
                 metrics={"search_radius": search_radius},
             )
 
+        max_distance = min(3.0, max_distance)
+        if not 0 <= min_distance <= max_distance or max_distance <= 0 or vertical_tolerance < 0:
+            return ToolResult(False, "invalid_distance_band", False,
+                              next_suggestion="Use a distance band within the 3-block interaction range.")
         target = find_entity_target(
             self.body,
             radius=search_radius,
@@ -399,7 +516,7 @@ class UseTransactions:
             self.navigator,
             target.pos,
             min_distance=min_distance,
-            max_distance=min(3.0, max_distance),
+            max_distance=max_distance,
             vertical_tolerance=vertical_tolerance,
             timeout_s=timeout_s,
             missing_reason="use_entity_navigation_missing",
@@ -416,7 +533,7 @@ class UseTransactions:
                 "max_distance": max_distance,
                 "vertical_tolerance": vertical_tolerance,
             },
-            "target": _entity_metrics(target),
+            "target": entity_metrics(target),
         }
         if isinstance(approach, ToolResult):
             return merge_context(approach, context)
@@ -433,9 +550,14 @@ class UseTransactions:
             return merge_context(refreshed, {**context, "approach": approach})
 
         target = refreshed
+        measured = measured_entity_range(self.body, target, band=context["distance_band"],
+                                         context={**context, "approach": approach}, failure="use_entity_out_of_band")
+        if isinstance(measured, ToolResult):
+            return measured
         result = self.use_item(
             item=item,
             look_target=_entity_look_target(target),
+            use_entity_id=target.entity_id,
             use_mode=use_mode,
             use_ticks=use_ticks,
             watched_items=watched_items,
@@ -457,15 +579,10 @@ class UseTransactions:
                     metrics={**result.metrics, "entity_properties_before": target.properties,
                              "entity_properties_after": after.properties},
                 )
-        return merge_context(
-            result,
-            {
-                **context,
-                "target": _entity_metrics(target),
-                "approach": approach,
-            },
-        )
+        return merge_context(result, measured)
 
+    @says_what_use_did
+    @budgeted_transaction
     def use_on_block(
         self,
         *,
@@ -477,17 +594,72 @@ class UseTransactions:
         look_target: tuple[float, float, float] | None = None,
         stand_points: list[Position] | None = None,
         navigation_arrival_radius: float | None = None,
+        timeout_s: float = USE_ON_BLOCK_TIMEOUT_S,
         **kwargs,
     ) -> ToolResult:
-        """``pos`` is where a full bucket's liquid or a fire item's fire
-        should appear, when nothing else says what to watch: the Body clicks
-        the face of a solid neighbour that points into that cell and watches
-        the cell itself. Track P (eval-20261019) aimed the water bucket at the
-        lava cell and watched the clicked block; flint and steel watched the
-        block under the fire and reported unverified with the fire burning."""
+        """On an open cell, pos sets the intended destination of a pour or ignition.
+        Choose a support face for that cell independently of what the caller observes.
+        The pickup ray for an empty bucket goes directly to the source."""
+        fluid = bucket_intent(item, kwargs.get('required_watched_item_deltas'))
+        initial_target = None
+        aim = look_target or (pos[0] + .5, pos[1] + .8, pos[2] + .5)
+        if fluid is None and (item or '').removeprefix('minecraft:') == 'bucket':
+            # An empty bucket aimed at a fluid takes that fluid up: the fill is judged as one, by the source, the
+            # ray and the bucket exchange, whatever the caller said to watch. Judged by the block, the fluid
+            # still standing there read as done with the bucket empty.
+            seen = self.body.perceive("blockAt", BucketProbe("auto", pos, aim).query(pos))
+            failed = _perception_failure(seen)
+            if failed is not None:
+                return failed
+            fluid = _fluid_in(seen)
+            if fluid:
+                if seen.data.get("bucket_probe"):
+                    initial_target = seen
+                kwargs['required_watched_item_deltas'] = {'bucket': -1, f'{fluid}_bucket': 1}
+            elif not expected_properties and not kwargs.get("required_watched_item_deltas") and _expects_scoop(
+                observe_pos in (None, pos), expected_block_types, kwargs.get("allow_unchanged")
+            ):
+                # A default scoop needs a source *now*. Don't navigate or dig
+                # for the old coordinate after lava turned its water to stone.
+                block = normalize_block_type(str(seen.data.get("type") or "unknown"))
+                if block == "unknown" or seen.data.get("state") == "UNKNOWN":
+                    return ToolResult(False, "bucket_probe_unavailable", True, metrics={"target": list(pos)})
+                if f"{block}_bucket" not in ITEM_NAMES and not block.endswith("cauldron"):
+                    probe = {**(seen.data.get("bucket_probe") or {}), "target": list(pos),
+                             "target_block": block, "candidate": False, "use_sent": False}
+                    message = f"Found {block} at {list(pos)}. No scoop sent." + _bucket_hint(probe, None)
+                    if observe_pos not in (None, pos):
+                        message += f" Set pos to the source. observe_pos={list(observe_pos)} only checks the result."
+                    return ToolResult(False, "bucket_no_fluid", False,
+                                      next_suggestion=message,
+                                      metrics={"target": list(pos), "item": "bucket", "bucket_probe": probe})
+        if fluid:
+            # The empty bucket uses its own SOURCE_ONLY ray to the requested liquid.
+            cell = pos
+            scoop = BucketProbe(fluid, cell, aim)
+            result = self._use_on_block(
+                pos=pos, item=item, observe_pos=observe_pos, expected_block_types=expected_block_types,
+                expected_properties=expected_properties, look_target=scoop.aim, stand_points=stand_points,
+                navigation_arrival_radius=navigation_arrival_radius, scoop=scoop, initial_target=initial_target, **kwargs,
+            )
+            return scoop.receipt(result)
         plan = None
-        if observe_pos is None and look_target is None and expected_block_types is None and expected_properties is None:
-            plan = _effect_cell_plan(self.body, item, pos)
+        name = (item or "").removeprefix("minecraft:")
+        if name in _BUCKET_LIQUIDS or name in _FIRE_ITEMS:
+            plan = _effect_cell_plan(self.body, item, pos, observe_pos=observe_pos)
+        if plan is None and look_target is None and observe_pos is not None:
+            diff = (observe_pos[0] - pos[0], observe_pos[1] - pos[1], observe_pos[2] - pos[2])
+            if abs(diff[0]) + abs(diff[1]) + abs(diff[2]) == 1:
+                face_name = next((f for f, d in _FACES if d == diff), "up")
+                exp = tuple(expected_block_types) if expected_block_types else ()
+                plan = _face_plan(
+                    self.body,
+                    cell=observe_pos,
+                    support=pos,
+                    face=face_name,
+                    direction=diff,
+                    expected=exp,
+                )
         if isinstance(plan, ToolResult):
             return plan
         if plan is None:
@@ -496,13 +668,22 @@ class UseTransactions:
                 expected_properties=expected_properties, look_target=look_target, stand_points=stand_points,
                 navigation_arrival_radius=navigation_arrival_radius, **kwargs,
             )
+        unsafe = name in (*_FIRE_ITEMS, "lava_bucket") and _occupies(self.body.get_state().pos, plan.cell)
+        stay = plan.in_view and not unsafe
         result = self._use_on_block(
-            pos=plan.support, item=item, observe_pos=plan.cell, expected_block_types=plan.expected,
-            look_target=plan.aim, stand_points=stand_points or plan.stand_points,
-            navigation_arrival_radius=navigation_arrival_radius if plan.in_view else (navigation_arrival_radius or 0.8),
+            pos=plan.support, item=item, observe_pos=observe_pos or plan.cell,
+            expected_block_types=expected_block_types,
+            auto_stand=not stand_points and navigation_arrival_radius is None,
+            default_block_types=plan.expected if observe_pos in (None, plan.cell) else (),
+            expected_properties=expected_properties, effect_cell=plan.cell,
+            look_target=plan.aim, stand_points=stand_points or (None if stay else plan.stand_points),
+            navigation_arrival_radius=navigation_arrival_radius if stay else _stand_arrival(navigation_arrival_radius),
             **kwargs,
         )
-        return merge_context(result, {"effect_cell": plan.metrics()})
+        result = merge_context(result, {"effect_cell": plan.metrics()})
+        if name in _BUCKET_LIQUIDS and result.reason != "already_in_expected_state":
+            return _pour_receipt(result, plan.cell, _BUCKET_LIQUIDS[name])
+        return result
 
     def _use_on_block(
         self,
@@ -516,43 +697,101 @@ class UseTransactions:
         look_target: tuple[float, float, float] | None = None,
         use_mode: str = "once",
         use_ticks: int = 1,
-        approach_timeout_s: float = 15.0,
+        approach_timeout_s: float = float('inf'),
         navigation_arrival_radius: float | None = None,
         center_after_navigation: bool = True,
         stand_points: list[Position] | None = None,
+        protect_blocks: list[Position] | None = None,
         look_timeout_s: float = 2.0,
         timeout_s: float = 8.0,
         line_of_sight_retries: int = 1,
         watched_items: tuple[str, ...] | list[str] = (),
         required_watched_item_deltas: dict[str, int] | None = None,
         min_effect_delta: int = 0,
+        scoop: BucketProbe | None = None,
+        initial_target: PerceptionResult | None = None,
+        auto_stand: bool = False,
+        default_block_types: tuple[str, ...] = (),
+        effect_cell: Position | None = None,
     ) -> ToolResult:
         use_item = _normalize_use_item(item)
+        # The items whose change is asked for are watched too: their counts are measured.
+        watched_items = tuple(watched_items) + tuple(required_watched_item_deltas or ())
+        if scoop:
+            watched_items += ('bucket',)
         observed_pos = observe_pos or pos
-        target_before = self.body.perceive("blockAt", _block_params(pos))
+        query = scoop.query if scoop else _block_params
+        target_before = initial_target or self.body.perceive("blockAt", query(pos))
         failed = _perception_failure(target_before)
         if failed is not None:
             return failed
         observed_before = target_before
         if observed_pos != pos:
-            observed_before = self.body.perceive("blockAt", _block_params(observed_pos))
+            observed_before = self.body.perceive("blockAt", query(observed_pos))
             failed = _perception_failure(observed_before)
             if failed is not None:
                 return failed
 
-        expectation = _normalize_expectation(expected_block_types, expected_properties, allow_unchanged)
+        expectation = _normalize_expectation(expected_block_types or default_block_types, expected_properties)
         target_before_type = normalize_block_type(str(target_before.data.get("type") or "unknown"))
         target_before_state = str(target_before.data.get("state") or "UNKNOWN")
         target_before_properties = _normalize_block_properties(target_before.data.get("properties"))
         before_type = normalize_block_type(str(observed_before.data.get("type") or "unknown"))
         before_state = str(observed_before.data.get("state") or "UNKNOWN")
         before_properties = _normalize_block_properties(observed_before.data.get("properties"))
+        if scoop:
+            rejected = scoop.check(target_before if scoop.cell == pos else observed_before, arrived=False)
+            if rejected:
+                return merge_context(rejected, {'target_before': {'type': target_before_type,
+                    'state': target_before_state, 'properties': target_before_properties}})
+            if not scoop.on_target():
+                if not stand_points and scoop.facts.get('stand_points'):
+                    # Cap after ranking. Native enumeration order is unrelated to the walk.
+                    feet = self.body.get_state().pos
+                    stands = sorted((tuple(p) for p in scoop.facts['stand_points']),
+                                    key=lambda p: dist(feet, (p[0] + .5, p[1], p[2] + .5)))
+                    stand_points = stands[:SERVER_GOAL_SET_LIMIT]
+                elif (not stand_points and scoop.facts.get('stand_points') == []
+                      and scoop.facts.get('first_hit') and scoop.facts.get('eye')
+                      and dist(scoop.facts['eye'], _block_center_target(scoop.cell)) <= INTERACTION_RANGE):
+                    return scoop.obstructed(can_retry=True)
+                if stand_points:
+                    # Arrive tightly on the clear-ray stand so the bucket ray clears nearby water/ledge edges.
+                    navigation_arrival_radius = 0.35 if navigation_arrival_radius is None else navigation_arrival_radius
 
-        if expectation is not None and _matches_expectation(
+        # Already as wanted only when the block is all the caller asked of the
+        # use: a bucket filled from water left the water a water source, so the
+        # block alone said "done" while the bucket stayed empty.
+        held_item = (use_item or "").removeprefix("minecraft:")
+        pouring_here = effect_cell == observed_pos and held_item in _BUCKET_LIQUIDS
+        # Resolve the actual receiving cell first. Even the legacy support form
+        # can aim into the source the caller explicitly wants to solidify.
+        if (pouring_here and held_item == "water_bucket" and before_type == "lava"
+                and expectation and expectation.expected_block_types
+                and set(expectation.expected_block_types).issubset(_LIQUID_RESULTS)
+                and not required_watched_item_deltas and _source(observed_before.data)):
+            return ToolResult(
+                False, "pour_would_replace_source", False,
+                next_suggestion=(f"Water would replace the lava source at {list(observed_pos)}. "
+                                 "Use a different open cell above or beside it with a solid face. "
+                                 "Watch the lava cell for conversion."),
+                metrics={"target": list(observed_pos), "support": list(pos), "use_sent": False,
+                         "expected_block_types": list(expectation.expected_block_types)})
+        # A solid reaction product is evidence only after a pour. A caller
+        # may still explicitly ask for an end state that already holds.
+        occupied = (pouring_here and before_state == "SOLID"
+                    and not (held_item == "water_bucket" and "waterlogged" in before_properties))
+        # A neighbouring pour can spread into this cell before its own turn.
+        # A flow cannot replace an intended source, even with the same block id.
+        needs_source = (pouring_here and before_type == _BUCKET_LIQUIDS[held_item]
+                        and not _source(observed_before.data))
+        if (expectation is not None and held_item != "bucket" and not needs_source
+                and (not occupied or expected_block_types)
+                and not required_watched_item_deltas and min_effect_delta <= 0 and _matches_expectation(
             before_type,
             before_properties,
             expectation,
-        ):
+        )):
             return ToolResult(
                 success=True,
                 reason="already_in_expected_state",
@@ -576,6 +815,9 @@ class UseTransactions:
                     "expected_properties": dict(expectation.expected_properties),
                 },
             )
+
+        if occupied:
+            return _occupied_pour(observed_pos, before_type)
 
         equip = ToolResult(
             success=True,
@@ -606,19 +848,70 @@ class UseTransactions:
             if not equip.success:
                 return equip
 
-        approach = ensure_interaction_range(
-            self.body,
-            self.navigator,
-            pos,
-            interaction_radius=min(INTERACTION_RANGE, 3.5),
-            timeout_s=approach_timeout_s,
-            missing_reason="use_navigation_missing",
-            failure_prefix="use_navigation_failed",
-            no_stand_reason="use_no_stand_point",
-            navigation_arrival_radius=navigation_arrival_radius,
-            center_after_navigation=center_after_navigation,
-            stand_points=stand_points,
-        )
+        use_fire_primitive = _should_use_fire_primitive(
+            item=use_item, pos=pos, observed_pos=observed_pos, expectation=expectation)
+        # The client can aim at any visible face of the named block. It
+        # verifies the hit before clicking. Pours and explicit rays must
+        # still hit the particular point as requested.
+        free_face = (look_target is None and effect_cell is None and not scoop and not use_fire_primitive
+                     and use_mode == "once" and target_before_state == "SOLID")
+
+        def reachable() -> bool:
+            if scoop:
+                return scoop.on_target()
+            if free_face:
+                return block_reach(self.body.get_state().pos, pos) <= INTERACTION_RANGE
+            return _in_arms_reach(self.body, pos, look_target or _block_use_look_target(self.body, pos, target_before))
+
+        if stand_points and len(stand_points) > 1 and not scoop:
+            # The same suggested stands can serve several targets. Offer the
+            # reachable clicks to the pathfinder, which only ranks the walk.
+            # A partial-height support or a step to the edge may still help
+            # when none of the centres qualify. Preserve those options then.
+            stand_points = [
+                p for p in stand_points
+                if dist((p[0] + .5, p[1] + EYE_HEIGHT, p[2] + .5),
+                        look_target or _aim_from_height(p[1], pos, target_before)) <= INTERACTION_RANGE
+            ] or stand_points
+        # Keep all three roles intact through both walks. The face, receiving
+        # cell and watched result can be distinct (e.g. cooling a lava source).
+        protected = tuple(dict.fromkeys((pos, effect_cell or pos, observed_pos, *(protect_blocks or ()))))
+        if navigation_arrival_radius is None and reachable():
+            approach: dict[str, object] | ToolResult = {"navigated": False, "in_reach": True}
+        else:
+            approach = ensure_interaction_range(
+                self.body,
+                self.navigator,
+                pos,
+                interaction_radius=_APPROACH_RADIUS,
+                timeout_s=remaining_s(approach_timeout_s),
+                missing_reason="use_navigation_missing",
+                failure_prefix="use_navigation_failed",
+                no_stand_reason="use_no_stand_point",
+                navigation_arrival_radius=navigation_arrival_radius,
+                center_after_navigation=center_after_navigation,
+                stand_points=stand_points,
+                measure=block_centre_distance,
+                protect_blocks=protected,
+            )
+        # An automatically chosen stand is only a means of exposing the
+        # requested face. A partial walk around a corner can do that too.
+        def exposed_after_walk() -> bool:
+            if not auto_stand or effect_cell is None or look_target is None:
+                return False
+            direction = tuple(b - a for a, b in zip(pos, effect_cell))
+            eye = _eye(self.body)
+            return _in_front(eye, pos, direction) and _clear_ray_to_aim(self.body, eye, pos, look_target)
+
+        if isinstance(approach, ToolResult) and (
+                (approach.reason == "use_navigation_failed:target_out_of_range_after_navigation" and (scoop or reachable()))
+                or (scoop and approach.reason == "use_navigation_failed:goal_reached")
+                or (approach.reason == "use_navigation_failed:no_route_found" and (
+                    (free_face and navigation_arrival_radius is None and reachable()) or exposed_after_walk()))):
+            # A partial walk may already have exposed the target. Keep the
+            # route result separate from the actual click and its effect.
+            approach = {"navigated": True, "in_reach": None if scoop else True, "navigation_reason": approach.reason,
+                        "attempts": (approach.metrics or {}).get("attempts")}
         if isinstance(approach, ToolResult):
             return merge_context(
                 approach,
@@ -641,12 +934,17 @@ class UseTransactions:
                 },
             )
 
-        use_fire_primitive = _should_use_fire_primitive(
-            item=use_item,
-            pos=pos,
-            observed_pos=observed_pos,
-            expectation=expectation,
-        )
+        if scoop:
+            rejected = scoop.check(self.body.perceive('blockAt', query(scoop.cell)), arrived=True)
+            if rejected:
+                return merge_context(rejected, {'approach': approach})
+            approach['in_reach'] = True
+
+        # What the use gives needs a slot of its own: a bucket filled out of a stack of
+        # them goes to an empty slot, and with none the game drops it at the feet.
+        made_room = (self.inventory.make_room(slots=1, keep=(use_item, *watched_items), turns_item=use_item)
+                     if use_item is not None and _gives_item(use_item, required_watched_item_deltas, target_before)
+                     else None)
 
         body_state_before = self.body.get_state() if min_effect_delta > 0 else None
         before_inventory: PerceptionResult | None = None
@@ -667,7 +965,9 @@ class UseTransactions:
             self.body,
             pos=pos,
             observe_pos=observed_pos,
-            look_target=look_target or _block_use_look_target(self.body, pos),
+            look_target=look_target or _block_use_look_target(self.body, pos, target_before),
+            auto_aim=look_target is None,
+            scoop=scoop, effect_cell=effect_cell,
             item=use_item,
             use_mode=use_mode,
             use_ticks=use_ticks,
@@ -722,7 +1022,7 @@ class UseTransactions:
             )
 
         recovery: dict[str, object] | None = None
-        if _should_retry_line_of_sight(
+        if not scoop and _should_retry_line_of_sight(
             attempt,
             before_type=before_type,
             before_state=before_state,
@@ -731,8 +1031,9 @@ class UseTransactions:
             recovery = _recover_line_of_sight(
                 self.body,
                 self.navigator,
-                pos=pos,
-                timeout_s=approach_timeout_s,
+                pos=effect_cell or pos,
+                protect_blocks=protected,
+                timeout_s=remaining_s(approach_timeout_s),
                 max_retries=line_of_sight_retries,
                 arrival_radius=navigation_arrival_radius,
                 center_after_navigation=center_after_navigation,
@@ -767,7 +1068,9 @@ class UseTransactions:
                     self.body,
                     pos=pos,
                     observe_pos=observed_pos,
-                    look_target=look_target or _block_use_look_target(self.body, pos),
+                    look_target=look_target or _block_use_look_target(self.body, pos, target_before),
+                    auto_aim=look_target is None,
+                    effect_cell=effect_cell, scoop=scoop,
                     item=use_item,
                     use_mode=use_mode,
                     use_ticks=use_ticks,
@@ -891,6 +1194,11 @@ class UseTransactions:
             "look": attempt.look.to_payload(),
             "use": attempt.use.to_payload(),
         }
+        contact = (attempt.use.metrics or {}).get("block_contact")
+        if contact:
+            metrics = {"block_contact": contact, **metrics}
+        if made_room is not None:
+            metrics["made_room"] = made_room.to_payload()
         if body_state_before is not None:
             metrics["body_pos_before_use"] = list(body_state_before.pos)
         if body_state_after is not None:
@@ -903,23 +1211,73 @@ class UseTransactions:
         if property_settle:
             metrics["property_settle"] = property_settle
 
+        if scoop:
+            if not attempt.use.success and attempt.use.reason != 'item_change_missing':
+                return ToolResult(False, attempt.use.reason, attempt.use.can_retry, metrics=metrics)
+            if not (watched_ok and effect_ok and bucket_exchange(scoop.fluid, watched_metrics['watched_item_deltas'])):
+                return _item_change_missing(metrics)
+            if scoop.rejection() or not scoop.on_target() or not scoop.facts.get('clicked'):
+                return ToolResult(False, 'bucket_hit_unverified', True, metrics=metrics)
+            return ToolResult(True, 'completed', False, metrics=metrics)
+
+        if pouring_here:
+            for name, reading in (("observed_before", observed_before), ("observed_after", attempt.observe_after)):
+                if "fluid_source" in reading.data:
+                    metrics[name]["fluid_source"] = reading.data["fluid_source"]
+
+        if attempt.use.reason in _EFFECT_REFUSALS:
+            return _refused_effect(attempt.use, metrics, effect_cell or observed_pos)
+        # The items the caller said the use changes are its truth: their counts
+        # decide, whatever the block shows.
+        if required_watched_item_deltas:
+            if watched_ok and effect_ok:
+                return ToolResult(success=True, reason="completed", can_retry=False, metrics=metrics)
+            if attempt.use.success:
+                return _item_change_missing(metrics)
         matched_expectation = expectation is not None and _matches_expectation(
             after_type,
             after_properties,
             expectation,
         )
-        if matched_expectation and watched_ok and effect_ok:
-            return ToolResult(success=True, reason="completed", can_retry=False, metrics=metrics)
-
         changed = (
             after_type != before_type
             or after_state != before_state
             or after_properties != before_properties
         )
-        if changed and (expectation is None or expectation.allow_unchanged) and watched_ok and effect_ok:
+        held_delta = int((attempt.use.metrics or {}).get("inventory_delta") or 0) if use_item is not None else 0
+        # An expectation that already held before the use proves nothing by holding after it: only a change the
+        # use made does (a block, the held item, a watched item, an effect).
+        made_change = (changed or (target_after_type, target_after_state, target_after_properties)
+                       != (target_before_type, target_before_state, target_before_properties) or held_delta != 0
+                       or any(watched_metrics["watched_item_deltas"].values()) or int(effect_metrics["effect_delta"]) > 0)
+        held_before = expectation is not None and _matches_expectation(before_type, before_properties, expectation)
+        if matched_expectation and watched_ok and effect_ok and (made_change or not held_before):
+            return ToolResult(success=True, reason="completed", can_retry=False, metrics=metrics)
+        if matched_expectation and held_before and attempt.use.success:
+            return ToolResult(
+                success=False,
+                reason="targeted_use_no_effect",
+                can_retry=True,
+                next_suggestion=(f"nothing changed: {list(observed_pos)} read {after_type} before the use and after "
+                                 "it, and no item changed"),
+                metrics=metrics,
+            )
+        if changed and expectation is None and watched_ok and effect_ok:
             return ToolResult(success=True, reason="completed", can_retry=False, metrics=metrics)
 
         if attempt.use.reason == "no_effect":
+            if use_item == "bucket" and cell_is_liquid(observed_before):
+                fluid = str(observed_before.data.get("fluid_kind") or observed_before.data.get("fluid") or before_type)
+                fluid = fluid.removeprefix("minecraft:").removeprefix("flowing_")
+                is_source = bool(observed_before.data.get("fluid_source"))
+                if not is_source:
+                    return ToolResult(
+                        success=False,
+                        reason=f"target_is_flowing_{fluid}",
+                        can_retry=False,
+                        next_suggestion=f"the target is flowing {fluid}, not a source",
+                        metrics=metrics,
+                    )
             return ToolResult(
                 success=False,
                 reason="targeted_use_no_effect",
@@ -928,12 +1286,47 @@ class UseTransactions:
                 metrics=metrics,
             )
 
+        if attempt.use.reason == "obstructed":
+            hit = (attempt.use.metrics or {}).get("use_hit")
+            if isinstance(hit, dict):
+                metrics["use_hit"] = hit
+            what = (f"the {str(hit.get('block') or 'block').removeprefix('minecraft:')} at {hit.get('pos')}"
+                    if isinstance(hit, dict) and hit.get("pos") else "nothing within reach")
+            return ToolResult(
+                success=False,
+                reason="obstructed",
+                can_retry=True,
+                next_suggestion=(f"the ray to {list(pos)} meets {what} first, so it was not clicked; use it from a "
+                                 "stand with a clear line to it"),
+                metrics=metrics,
+            )
         if not attempt.use.success:
             return ToolResult(
                 success=False,
                 reason=f"targeted_use_failed:{attempt.use.reason}",
                 can_retry=attempt.use.can_retry,
                 next_suggestion=attempt.use.next_suggestion,
+                metrics=metrics,
+            )
+
+        # Tools can change a cell without changing their stack count.
+        if (changed or held_delta) and watched_ok and effect_ok:
+            mismatch = expectation is not None and not matched_expectation
+            summary = f"watched cell {list(observed_pos)}: {before_type} -> {after_type}"
+            if held_delta:
+                metrics["held_item_delta"] = held_delta
+                summary += f"; {use_item.removeprefix('minecraft:')} count changed by {held_delta}"
+            if mismatch:
+                if expectation.expected_block_types:
+                    summary += f"; expected one of {list(expectation.expected_block_types)}"
+                if expectation.expected_properties:
+                    actual = {k: after_properties.get(k) for k in expectation.expected_properties}
+                    summary += f"; observed {actual}, expected {dict(expectation.expected_properties)}"
+            return ToolResult(
+                success=not mismatch,
+                reason="target_state_mismatch" if mismatch else "item_changed_by_use",
+                can_retry=False,
+                next_suggestion=summary,
                 metrics=metrics,
             )
 
@@ -1186,11 +1579,6 @@ def _same_item(actual: str | None, wanted: str) -> bool:
     return actual == wanted or actual == f"minecraft:{wanted}" or f"minecraft:{actual}" == wanted
 
 
-def _is_food_item(item: str) -> bool:
-    plain = item.removeprefix("minecraft:")
-    return plain in FOOD_ITEMS
-
-
 def _normalize_use_item(item: str | None) -> str | None:
     if item is None:
         return None
@@ -1331,17 +1719,6 @@ def _coerce_int(value: object, *, default: int) -> int:
             return default
 
 
-def _entity_metrics(target: NearbyEntityTarget) -> dict[str, object]:
-    return {
-        "id": target.entity_id,
-        "name": target.name,
-        "type": target.entity_type,
-        "pos": list(target.pos),
-        "health": target.health,
-        "distance": target.distance,
-    }
-
-
 def _entity_look_target(target: NearbyEntityTarget) -> tuple[float, float, float]:
     return (float(target.pos[0]), float(target.pos[1] + 1.0), float(target.pos[2]))
 
@@ -1366,6 +1743,11 @@ def _should_use_fire_primitive(
     return pos[1] >= 70
 
 
+def _occupies(feet, cell: Position) -> bool:
+    x, y, z = feet
+    return (floor(x), floor(z)) == (cell[0], cell[2]) and y < cell[1] + 1 and y + 1.8 > cell[1]
+
+
 def _attempt_block_use(
     body: Body,
     *,
@@ -1377,6 +1759,9 @@ def _attempt_block_use(
     use_ticks: int,
     look_timeout_s: float,
     timeout_s: float,
+    scoop: BucketProbe | None = None,
+    effect_cell: Position | None = None,
+    auto_aim: bool = False,
 ) -> BlockUseAttempt | ToolResult:
     stabilized = _stop_body_controls(body, timeout_s=min(timeout_s, 1.5))
     if not stabilized.success:
@@ -1387,18 +1772,51 @@ def _attempt_block_use(
             next_suggestion=stabilized.next_suggestion,
             metrics={"stabilize": stabilized.to_payload()},
         )
-    looked = _look_at(body, look_target, timeout_s=look_timeout_s)
+    looked = _look_at(body, scoop.aim if scoop else look_target, timeout_s=look_timeout_s)
     if not looked.success:
         return looked
+    if effect_cell is not None and _same_item(item or "", "lava_bucket"):
+        # The approach itself can place a scaffold in the mould. Check again
+        # after walking and aiming, including on a line-of-sight retry.
+        now = body.perceive("blockAt", _block_params(effect_cell))
+        failed = _perception_failure(now)
+        if failed is not None:
+            return failed
+        if now.data.get("state") == "SOLID":
+            return _occupied_pour(effect_cell, now.data.get("type"))
+    name = (item or "").removeprefix("minecraft:")
+    if effect_cell is not None and name in (*_FIRE_ITEMS, "lava_bucket"):
+        x, y, z = body.get_state().pos
+        if _occupies((x, y, z), effect_cell):
+            hazard = "lava" if name == "lava_bucket" else "fire"
+            return ToolResult(False, f"{hazard}_would_hit_body", True,
+                              next_suggestion=f"the Body occupies {list(effect_cell)}. Use another stand.",
+                              metrics={"target": list(effect_cell), "body_position": [x, y, z]})
     params: dict[str, object] = {"mode": use_mode, "ticks": use_ticks}
     if item is not None:
         params["item"] = item
+    else:
+        params["empty_hand"] = True
+    if not scoop:
+        # The block the click is for: the client refuses a click whose ray meets another block first (obstructed).
+        params["use_target"] = list(pos)
+        if auto_aim and effect_cell is None and use_mode == "once":
+            params["auto_aim"] = True
+        if effect_cell is not None:
+            params["effect_cell"] = list(effect_cell)
+    if scoop:
+        params.update(scoop.params(), bucket_target=list(scoop.cell), bucket_dimension=scoop.facts['dimension'])
+        scoop.pre_use = scoop.facts
     used = _dispatch(
         body,
         "useItem",
         params,
         timeout_s=timeout_s,
     )
+    if scoop:
+        actual = (used.metrics or {}).get('bucket_probe')
+        if actual:
+            scoop.facts = actual
     target_after = body.perceive("blockAt", _block_params(pos))
     failed = _perception_failure(target_after)
     if failed is not None:
@@ -1430,7 +1848,7 @@ def _settle_expected_block_properties(
         return current, None
 
     started = time.monotonic()
-    deadline = started + POST_USE_PROPERTY_SETTLE_S
+    deadline = started + remaining_s(POST_USE_PROPERTY_SETTLE_S)
     polls = 0
     while time.monotonic() < deadline:
         time.sleep(min(POST_USE_PROPERTY_POLL_S, max(0.0, deadline - time.monotonic())))
@@ -1489,7 +1907,7 @@ def _attempt_fire_ignite(
             pos,
             item=item,
             allow_server_substitute=allow_server_substitute,
-            timeout_s=timeout_s,
+            timeout_s=remaining_s(timeout_s),
         )
     )
     target_after = body.perceive("blockAt", _block_params(pos))
@@ -1564,7 +1982,7 @@ def _should_retry_line_of_sight(
         and after_state == before_state
         and after_properties == before_properties
     )
-    return unchanged and attempt.use.reason in {"no_effect", "completed"}
+    return unchanged and attempt.use.reason in {"no_effect", "completed", "obstructed"}
 
 
 def _recover_line_of_sight(
@@ -1574,6 +1992,7 @@ def _recover_line_of_sight(
     pos: Position,
     timeout_s: float,
     max_retries: int,
+    protect_blocks: tuple[Position, ...],
     arrival_radius: float | None,
     center_after_navigation: bool = True,
     stand_points: list[Position] | None = None,
@@ -1604,10 +2023,9 @@ def _recover_line_of_sight(
         }
 
     bounded_candidates = candidates[:max_retries]
-    nav_kwargs: dict[str, object] = {"timeout_s": timeout_s}
-    if arrival_radius is not None:
-        nav_kwargs["arrival_radius"] = arrival_radius
-    nav_result = navigator.navigate_to(_navigation_goal_for_stands(bounded_candidates), **nav_kwargs)
+    nav_result = navigate_to_stands(body, navigator, bounded_candidates, start=current,
+                                    timeout_s=timeout_s, arrival_radius=arrival_radius,
+                                    max_dig=APPROACH_DIG_MOST, protect_blocks=protect_blocks)
     selected_stand = _selected_navigation_stand(nav_result, bounded_candidates)
     attempt: dict[str, object] = {
         "goals": [list(stand) for stand in bounded_candidates],
@@ -1755,6 +2173,127 @@ def _block_params(pos: Position) -> dict[str, int]:
 # The liquid a full bucket places, and what the cell may show right after it
 # meets the other liquid.
 _BUCKET_LIQUIDS = {"water_bucket": "water", "lava_bucket": "lava"}
+
+
+def bucket_intent(item, required):
+    if (item or '').removeprefix('minecraft:') != 'bucket':
+        return None
+    wanted = _normalize_required_item_deltas(required) or {}
+    fluids = [fluid for name, fluid in _BUCKET_LIQUIDS.items() if wanted.get(name, 0) > 0]
+    return fluids[0] if len(fluids) == 1 else None
+
+
+def _fluid_in(seen: PerceptionResult) -> str | None:
+    """A bucket can collect water from a waterlogged solid as well as a clear cell."""
+    kind = str(seen.data.get("fluid_kind") or seen.data.get("fluid") or seen.data.get("type") or "")
+    kind = kind.removeprefix("minecraft:").removeprefix("flowing_")
+    return kind if f"{kind}_bucket" in _BUCKET_LIQUIDS else None
+
+
+def _expects_scoop(watching_target, expected_types, allow_unchanged):
+    """Air at the clicked source can mean removal. Air elsewhere may be a control's effect."""
+    if not expected_types:
+        return watching_target and not allow_unchanged
+    outcomes = set(_BUCKET_LIQUIDS.values())
+    if watching_target:
+        outcomes.add("air")
+    return all(normalize_block_type(t) in outcomes for t in expected_types)
+
+
+def bucket_exchange(fluid, deltas):
+    return deltas.get('bucket') == -1 and deltas.get(fluid + '_bucket') == 1
+
+
+def bucket_rejection(facts, fluid):
+    if not facts.get('fluid_kind'):
+        return 'bucket_no_fluid'
+    if facts['fluid_kind'] != fluid:
+        return 'bucket_wrong_fluid'
+    if not facts.get('source'):
+        return 'target_is_flowing_' + fluid
+    if not facts.get('pickup'):
+        return 'bucket_not_pickable'
+    return None
+
+
+def _bucket_hint(probe, fluid):
+    hit = probe.get("first_hit")
+    seen = probe.get("first_hit_pickup_fluid")
+    if hit and seen and hit != probe.get("target"):
+        return f" Ray first met a {seen} source at {hit}. Check the intended source before changing pos."
+    condition = {"fluid_source": True}
+    if fluid:
+        condition["fluid"] = fluid
+    return f" Locate sources with scan(start, end, condition={condition})."
+
+
+@dataclass
+class BucketProbe:
+    fluid: str
+    cell: Position
+    aim: tuple[float, float, float]
+    facts: dict | None = None
+    pre_use: dict | None = None
+
+    def params(self):
+        return {'bucket_fluid': self.fluid, 'look_at': list(self.aim)}
+
+    def query(self, pos):
+        return {**_block_params(pos), **self.params()} if pos == self.cell else _block_params(pos)
+
+    def on_target(self):
+        return self.facts.get('first_hit') == list(self.cell)
+
+    def rejection(self):
+        if not self.facts or self.facts.get('target') != list(self.cell) or not self.facts.get('dimension'):
+            return 'bucket_probe_unavailable'
+        return bucket_rejection(self.facts, self.fluid)
+
+    def check(self, sample, *, arrived):
+        previous = self.facts
+        self.facts = sample.data.get('bucket_probe')
+        failed = _perception_failure(sample)
+        if failed:
+            return failed
+        if self.facts and self.facts.get('aim'):
+            # The point of the cell the ray reaches from here: the look and the click aim there.
+            self.aim = tuple(self.facts['aim'])
+        reason = self.rejection()
+        if not reason and arrived:
+            if previous['dimension'] != self.facts['dimension']:
+                reason = 'bucket_dimension_changed'
+            elif not self.on_target():
+                if self.facts.get('first_hit'):
+                    return self.obstructed(can_retry=False)
+                reason = 'bucket_ray_missed'
+        if reason:
+            advice = None
+            if reason in {"bucket_no_fluid", "bucket_wrong_fluid", "bucket_not_pickable",
+                          f"target_is_flowing_{self.fluid}"}:
+                advice = (f"Cannot scoop {self.fluid} at {list(self.cell)}. No scoop sent."
+                          + _bucket_hint(self.facts, self.fluid))
+            return ToolResult(False, reason, False, next_suggestion=advice)
+
+    def obstructed(self, *, can_retry):
+        obstacle = self.facts.get("hit_block") or "block"
+        message = (f"The {self.fluid} source is at {list(self.cell)}. The ray hits {obstacle} at "
+                   f"{self.facts['first_hit']} first. No scoop sent.")
+        if self.facts.get("stand_points") == []:
+            message += " No clear stand found nearby."
+        return ToolResult(False, "bucket_obstructed", can_retry,
+                          next_suggestion=message + " Choose an exposed source or a different stand.")
+
+    def receipt(self, result):
+        probe = dict(self.facts or {}, target=list(self.cell), requested=self.fluid,
+                     candidate=bucket_rejection(self.pre_use or self.facts or {}, self.fluid) is None,
+                     use_sent=self.pre_use is not None, reason=result.reason,
+                     watched_item_deltas=(result.metrics or {}).get('watched_item_deltas'))
+        if self.pre_use is not None:
+            probe['pre_use'] = self.pre_use
+        report('bucket_probe', **probe)
+        return merge_context(result, {'bucket_probe': probe, 'item': 'bucket', 'target': list(self.cell)})
+
+
 _LIQUID_RESULTS = ("obsidian", "cobblestone", "stone")
 _FIRE_ITEMS = ("flint_and_steel", "fire_charge")
 # Clicked from above first: a floor's top face is the one most often in view.
@@ -1762,7 +2301,9 @@ _FACES = (
     ("up", (0, 1, 0)), ("north", (0, 0, -1)), ("south", (0, 0, 1)),
     ("west", (-1, 0, 0)), ("east", (1, 0, 0)), ("down", (0, -1, 0)),
 )
-_EYE_HEIGHT = 1.62
+# Where an approach walks to before a use: nearer than the game's reach, for a ray that
+# meets the block it is aimed at.
+_APPROACH_RADIUS = min(INTERACTION_RANGE, 3.5)
 
 
 @dataclass(frozen=True)
@@ -1780,7 +2321,14 @@ class EffectCellPlan:
                 "expected": list(self.expected), "face_in_view": self.in_view}
 
 
-def _effect_cell_plan(body: Body, item: str | None, pos: Position) -> EffectCellPlan | ToolResult | None:
+def _occupied_pour(cell: Position, block: object) -> ToolResult:
+    return ToolResult(False, "pour_target_occupied", True,
+                      next_suggestion=f"{list(cell)} contains {block}. Name the open cell for the liquid.",
+                      metrics={"target": list(cell), "block": block})
+
+
+def _effect_cell_plan(body: Body, item: str | None, pos: Position, *,
+                      observe_pos: Position | None = None) -> EffectCellPlan | ToolResult | None:
     name = (item or "").removeprefix("minecraft:")
     if name not in _BUCKET_LIQUIDS and name not in _FIRE_ITEMS:
         return None
@@ -1796,19 +2344,31 @@ def _effect_cell_plan(body: Body, item: str | None, pos: Position) -> EffectCell
                               direction=(0, 1, 0), expected=expected)
     else:
         if solid:
-            # Clicked on a block, a bucket keeps its plain meaning.
-            return None
+            # Legacy face form: the caller named a solid support and its
+            # adjacent recipient. Never silently turn a blocked destination
+            # into a click on whichever face is now under the crosshair.
+            if observe_pos is not None:
+                direction = tuple(b - a for a, b in zip(pos, observe_pos))
+                for face, step in _FACES:
+                    if direction == step:
+                        return _face_plan(body, cell=observe_pos, support=pos, face=face,
+                                          direction=step, expected=(_BUCKET_LIQUIDS[name],) + _LIQUID_RESULTS)
+            return _occupied_pour(pos, here.data.get("type"))
         expected = (_BUCKET_LIQUIDS[name],) + _LIQUID_RESULTS
     eye = _eye(body)
     candidates = []
     neighbours: dict[str, object] = {}
+    adjacent = []
     for face, direction in _FACES:
         support = (pos[0] - direction[0], pos[1] - direction[1], pos[2] - direction[2])
         seen = body.perceive("blockAt", _block_params(support))
         failed = _perception_failure(seen)
         if failed is not None:
             return failed
-        neighbours[face] = str(seen.data.get("type") or "unknown")
+        neighbours[face] = block = str(seen.data.get("type") or "unknown")
+        # Face names describe the support's normal, opposite its position.
+        if normalize_block_type(block) not in AIR_TYPES:
+            adjacent.append({"pos": list(support), "block": normalize_block_type(block)})
         if str(seen.data.get("state") or "") == "SOLID":
             candidates.append((not _in_front(eye, support, direction), len(candidates), face, support, direction))
     if not candidates:
@@ -1816,28 +2376,183 @@ def _effect_cell_plan(body: Body, item: str | None, pos: Position) -> EffectCell
             success=False,
             reason="no_support_face",
             can_retry=False,
-            next_suggestion="the cell has no solid neighbour to click; place a block next to it first",
-            metrics={"cell": list(pos), "item": name, "neighbours_by_face": neighbours},
+            next_suggestion=support_hint(body, pos, reserved=(observe_pos,)) or
+                "the cell has no solid neighbour to click; place a block next to it first",
+            metrics={"cell": list(pos), "item": name, "neighbours_by_face": neighbours,
+                     "adjacent_non_air": adjacent},
         )
+    if getattr(body, "max_block_cells_per_snapshot", 0):
+        return _choose_face(body, pos, expected, eye, [c[2:] for c in sorted(candidates)])
+    in_front = [c for c in candidates if not c[0]]
+    if len(in_front) > 1:
+        clear = [c for c in in_front if _clear_ray_to_aim(body, eye, c[3], _face_aim(c[3], c[4]))]
+        if clear:
+            _, _, face, support, direction = min(clear)
+            return _face_plan(body, cell=pos, support=support, face=face, direction=direction, expected=expected)
     _, _, face, support, direction = min(candidates)
     return _face_plan(body, cell=pos, support=support, face=face, direction=direction, expected=expected)
 
 
-def _face_plan(body: Body, *, cell: Position, support: Position, face: str,
-               direction: tuple[int, int, int], expected: tuple[str, ...]) -> EffectCellPlan:
+def _source(cell: dict) -> bool:
+    if isinstance(cell.get("fluid_source"), bool):
+        return cell["fluid_source"]
+    return str((cell.get("properties") or {}).get("level")) == "0"
+
+
+def _pour_receipt(result: ToolResult, cell: Position, fluid: str) -> ToolResult:
+    """An inventory exchange alone cannot establish the destination of a pour."""
+    metrics = result.metrics or {}
+    contact = metrics.get("block_contact") or {}
+    sent = result.success or result.reason == "target_state_mismatch"
+    if not contact and not sent:
+        return result
+    target = list(cell)
+    if contact:
+        after = contact.get("after") or {}
+        sources = contact.get("sources_appeared", [])
+        reacted = any(row.get("pos") == target and row.get("block") in _LIQUID_RESULTS
+                      for row in contact.get("changed_cells", ()))
+        # An action may end before the client publishes its settled-neighbour
+        # summary. The contact still records the recipient before and after.
+        before = contact.get("before") or {}
+        changed_here = (before.get("pos") == after.get("pos") == target
+                        and before.get("source") is False and after.get("source") is True
+                        and after.get("fluid") == fluid)
+        arrived = target in sources or reacted or changed_here
+    else:
+        # Providers without a native click receipt can prove a changed watched cell.
+        after = metrics.get("observed_after") or {}
+        before = metrics.get("observed_before") or {}
+        sources = []
+        arrived = (metrics.get("observe_pos") == target and before != after
+                   and (after.get("type") in _LIQUID_RESULTS or
+                        (after.get("type") == fluid and _source(after))))
+    if arrived or (not sent and not sources):
+        return result
+    reason = f"{fluid} sources appeared at {sources}, target {target} reads {after.get('block', after.get('type'))}"
+    return ToolResult(False, reason, True, metrics=metrics)
+
+
+def _stand_arrival(radius: float | None) -> float:
+    return 0.8 if radius is None else radius
+
+
+def _face_aim(support, direction):
     # Just inside the support behind the face: seen from the face's side the
     # ray meets that face first.
-    aim = tuple(support[i] + 0.5 + direction[i] * 0.49 for i in range(3))
-    # The stands are where the Body goes when it must move: from the face's
-    # side. In view and in reach, it stays where it is.
-    return EffectCellPlan(cell=cell, support=support, face=face, aim=aim, expected=expected,
-                          stand_points=_face_stands(cell, direction),
-                          in_view=_in_front(_eye(body), support, direction))
+    return tuple(support[i] + 0.5 + direction[i] * 0.49 for i in range(3))
+
+
+def _face_plan(body: Body, *, cell: Position, support: Position, face: str,
+               direction: tuple[int, int, int], expected: tuple[str, ...]) -> EffectCellPlan:
+    return _choose_face(body, cell, expected, _eye(body), [(face, support, direction)])
+
+
+def _choose_face(body, cell, expected, eye, options):
+    """Prefer a click from here, then a face with a usable stand, then partial shapes."""
+    batch = getattr(body, "max_block_cells_per_snapshot", 0)
+    alternatives = []
+    for face, support, direction in options:
+        aim = _face_aim(support, direction)
+        stands = _face_stands(cell, direction)
+        if _in_front(eye, support, direction) and (not batch or _clear_ray_to_aim(body, eye, support, aim)):
+            return EffectCellPlan(cell, support, face, aim, expected, stands, True)
+        alternatives.append((face, support, aim, stands, direction))
+
+    face, support, aim, stands, _ = alternatives[0]
+    fallback = EffectCellPlan(cell, support, face, aim, expected, stands, False)
+    if not batch:
+        return fallback
+    # All alternate faces share a single sample of the workspace.
+    paths = [_stand_rays(cell, support, aim, direction)
+             for _, support, aim, _, direction in alternatives]
+    cells = dict.fromkeys(c for rays in paths for ray in rays.values() for c in ray)
+    cells.update(((x, h + dy, z), None) for rays in paths for x, h, z in rays for dy in (-1, 0, 1))
+    if not cells:
+        return fallback
+    try:
+        seen = read_block_facts(body, tuple(cells), include_standing=True)
+    except ValueError:
+        return fallback
+    feet = (eye[0], eye[1] - EYE_HEIGHT, eye[2])
+    wide = None
+    for (face, support, aim, stands, _), rays in zip(alternatives, paths):
+        visible = tuple(p for p, ray in rays.items()
+                        if all(c in seen and seen[c].data.get("state") != "SOLID" for c in ray))
+        domain = resolve_reach_domain(ReachIntent(target=support), visible, seen, feet)
+        if domain.candidates:
+            plan = EffectCellPlan(cell, support, face, aim, expected,
+                                  list(domain.candidates[:SERVER_GOAL_SET_LIMIT]), False)
+            # Prefer a direct approach over an oblique-only alternative.
+            # Offer all usable stands on that face to the pathfinder.
+            direct = {(x, z) for x, _, z in stands}
+            if any((x, z) in direct for x, _, z in plan.stand_points):
+                return plan
+            if wide is None:
+                wide = plan
+        if support == fallback.support:
+            fallback = EffectCellPlan(cell, support, face, aim, expected,
+                                      [p for p in stands if p in visible] or stands, False)
+    return wide or fallback
+
+
+def _ray_cells(
+    eye: tuple[float, float, float],
+    pos: Position,
+    aim: tuple[float, float, float],
+) -> list[Position]:
+    steps = max(1, int(dist(eye, aim) / 0.1))
+    on_the_way: list[Position] = []
+    for step in range(steps):
+        point = [eye[axis] + (aim[axis] - eye[axis]) * step / steps for axis in range(3)]
+        cell = (floor(point[0]), floor(point[1]), floor(point[2]))
+        if cell != tuple(pos) and cell not in on_the_way:
+            on_the_way.append(cell)
+    return on_the_way
+
+
+def _stand_rays(cell, support, aim, direction):
+    # The near row may be cut off by a spill or the work itself. Sample
+    # the same workspace for all faces, excluding the receiving column.
+    # At most 48 columns x 8 levels including support and headroom.
+    cx, y, cz = cell
+    columns = [(x, z) for x in range(cx - 3, cx + 4) for z in range(cz - 3, cz + 4)
+               if (x, z) != (cx, cz)]
+    rays = {}
+    for dy in (0, 1, -1, -2, -3, 2):
+        for x, z in columns:
+            origin = (x + .5, y + dy + EYE_HEIGHT, z + .5)
+            if dist(origin, aim) <= INTERACTION_RANGE and _in_front(origin, support, direction):
+                rays[x, y + dy, z] = _ray_cells(origin, support, aim)
+    return rays
+
+
+def _clear_ray_to_aim(body: Body, eye, pos: Position, aim) -> bool:
+    if dist(eye, aim) > INTERACTION_RANGE:
+        return False
+    on_the_way = _ray_cells(eye, pos, aim)
+    if not on_the_way:
+        return True
+    try:
+        seen = read_block_facts(body, tuple(on_the_way))
+    except ValueError:
+        return False
+    return all(str(fact.data.get("state") or "") != "SOLID" for fact in seen.values()) and len(seen) == len(on_the_way)
+
+
+def _in_arms_reach(body: Body, pos: Position, aim: tuple[float, float, float]) -> bool:
+    """Past the approach's radius yet within the game's reach of the eye, and no solid
+    block on the line from the eye to the aim but the target's own."""
+    feet = body.get_state().pos
+    eye = (feet[0], feet[1] + EYE_HEIGHT, feet[2])
+    if dist(feet, _block_center_target(pos)) <= _APPROACH_RADIUS:
+        return False
+    return _clear_ray_to_aim(body, eye, pos, aim)
 
 
 def _eye(body: Body) -> tuple[float, float, float]:
     x, y, z = body.get_state().pos
-    return (x, y + _EYE_HEIGHT, z)
+    return (x, y + EYE_HEIGHT, z)
 
 
 def _in_front(eye: tuple[float, float, float], support: Position, direction: tuple[int, int, int]) -> bool:
@@ -1858,12 +2573,33 @@ def _face_stands(cell: Position, direction: tuple[int, int, int]) -> list[Positi
     return [(ax, y + dy, az) for dy in (0, 1) for ax, az in around]
 
 
-def _block_use_look_target(body: Body, pos: Position) -> tuple[float, float, float]:
+def _block_use_look_target(body: Body, pos: Position,
+                           fact: PerceptionResult | None = None) -> tuple[float, float, float]:
+    return _aim_from_height(body.get_state().pos[1], pos, fact)
+
+
+def _aim_from_height(y: float, pos: Position, fact: PerceptionResult | None) -> tuple[float, float, float]:
     # A ray aimed inside a floor block hits the nearer floor first. Aim at
-    # the exposed upper face when the player is above the target block.
-    if body.get_state().pos[1] >= pos[1] + 1:
-        return (pos[0] + 0.5, pos[1] + 1.0, pos[2] + 0.5)
+    # the exposed upper face when the player is above the target block. A
+    # liquid's upper face is its surface, below the cell's top: a ray aimed
+    # at the top from the pool's rim met the surface past the arm's reach.
+    if y >= pos[1] + 1:
+        return (pos[0] + 0.5, pos[1] + _top_face(fact), pos[2] + 0.5)
     return _block_center_target(pos)
+
+
+def _top_face(fact: PerceptionResult | None) -> float:
+    height = fact.data.get("fluid_height") if cell_is_liquid(fact) else None
+    return float(height) if isinstance(height, (int, float)) and 0 < height <= 1 else 1.0
+
+
+def _gives_item(item: str, deltas: dict[str, int] | None, target: PerceptionResult | None) -> bool:
+    """A use that hands back an item besides the one used: an item whose count the
+    caller wants to rise, or a liquid source the held item takes up."""
+    used = item.removeprefix("minecraft:")
+    if any(int(delta) > 0 and str(name).removeprefix("minecraft:") != used for name, delta in (deltas or {}).items()):
+        return True
+    return bool(target is not None and target.ok and cell_is_liquid(target) and target.data.get("fluid_source"))
 
 
 def _block_center_target(pos: Position) -> tuple[float, float, float]:
@@ -1873,7 +2609,6 @@ def _block_center_target(pos: Position) -> tuple[float, float, float]:
 def _normalize_expectation(
     expected_block_types: tuple[str, ...] | list[str] | None,
     expected_properties: dict[str, str] | None,
-    allow_unchanged: bool,
 ) -> BlockUseExpectation | None:
     if not expected_block_types and not expected_properties:
         return None
@@ -1882,7 +2617,6 @@ def _normalize_expectation(
     return BlockUseExpectation(
         expected_block_types=normalized_types,
         expected_properties=normalized_properties,
-        allow_unchanged=allow_unchanged,
     )
 
 
@@ -1908,6 +2642,32 @@ def _matches_expectation(
     return True
 
 
+# The item scan's reach in blocks (the largest radius the nearby-entity read
+# for pickup accepts); a landed item farther off cannot be seen to be taken.
+_ITEM_SCAN_REACH = 32
+
+_WHY_NOT_TEXT = {
+    "not_found": "the item was not found where it landed",
+    "out_of_reach": "the item was seen but no way to it worked",
+    "time_ran_out": "the time for retrieval ran out",
+    "inventory_full": "the inventory had no room",
+}
+
+
+def _why_not_picked(picked: ToolResult) -> str:
+    reason = picked.reason
+    if reason == "pickup_budget_exhausted":
+        return "time_ran_out"
+    if reason == "inventory_full":
+        return "inventory_full"
+    if reason == "pickup_navigation_unavailable":
+        return "out_of_reach"
+    process = (picked.metrics or {}).get("pickup_process") or {}
+    scans = process.get("scans") if isinstance(process, dict) else None
+    seen = any(isinstance(scan, dict) and int(scan.get("candidate_count") or 0) > 0 for scan in scans or [])
+    return "out_of_reach" if seen else "not_found"
+
+
 def _nearby_entity_facts(body: Body) -> dict[str, object]:
     reader = getattr(body, "get_reflex_facts", None)
     if not callable(reader):
@@ -1926,6 +2686,7 @@ def _follow_new_thrown_entity(
 ) -> dict[str, object] | None:
     started = time.monotonic()
     discovery_deadline = min(started + 0.5, started + timeout_s)
+    hand = (throw_position[0], throw_position[1] + 1.5, throw_position[2])
     entity_id: str | None = None
     entity_type: str | None = None
     first_position: list[float] | None = None
@@ -1934,6 +2695,7 @@ def _follow_new_thrown_entity(
     last_tick: int | None = None
     ended = "timeout"
     dropped_position: list[float] | None = None
+    dropped_id: str | None = None
     while time.monotonic() - started < timeout_s:
         snapshot = _nearby_entity_facts(body)
         tick = snapshot.get("game_time")
@@ -1941,10 +2703,13 @@ def _follow_new_thrown_entity(
         tracked = next((entity for entity in entities if entity_id is not None
                         and str(entity.get("id")) == entity_id), None)
         if tracked is None and entity_id is None:
-            tracked = next((entity for entity in entities if entity.get("id") is not None
-                            and str(entity.get("id")) not in before_ids
-                            and isinstance(entity.get("pos"), (list, tuple))
-                            and len(entity["pos"]) == 3), None)
+            # What the use threw starts at the hand: of the entities new since
+            # the use, the one nearest the hand, never a drop or a mob that
+            # appeared farther off at the same moment.
+            fresh = [entity for entity in entities if entity.get("id") is not None
+                     and str(entity.get("id")) not in before_ids
+                     and isinstance(entity.get("pos"), (list, tuple)) and len(entity["pos"]) == 3]
+            tracked = min(fresh, key=lambda entity: dist(hand, entity["pos"]), default=None)
             if tracked is not None:
                 entity_id = str(tracked["id"])
                 entity_type = str(tracked.get("type") or "unknown")
@@ -1963,6 +2728,7 @@ def _follow_new_thrown_entity(
                             and str(entity.get("id")) not in before_ids), None)
             if dropped is not None:
                 ended = "dropped"
+                dropped_id = str(dropped.get("id"))
                 pos = dropped.get("pos")
                 if isinstance(pos, (list, tuple)) and len(pos) == 3:
                     dropped_position = [float(value) for value in pos]
@@ -1994,6 +2760,8 @@ def _follow_new_thrown_entity(
     }
     if dropped_position is not None:
         fact["dropped_position"] = dropped_position
+    if dropped_id is not None:
+        fact["dropped_entity_id"] = dropped_id
     if direction is not None:
         fact["fact"] = (f"A {entity_type} entity moved horizontally in direction "
                          f"[{direction[0]:.3f}, {direction[1]:.3f}] at yaw {yaw:.1f} degrees; "
@@ -2001,3 +2769,18 @@ def _follow_new_thrown_entity(
     else:
         fact["fact"] = f"A {entity_type} entity was observed at {last_position}; it ended {ended}."
     return fact
+
+
+def _item_change_missing(metrics: dict) -> ToolResult:
+    """The use went off but the items the caller named did not change as
+    required: said as what the counts did, never as done."""
+    deltas = metrics.get("watched_item_deltas") or {}
+    wanted = metrics.get("required_watched_item_deltas") or {}
+    return ToolResult(
+        success=False,
+        reason="item_change_missing",
+        can_retry=True,
+        next_suggestion=(f"the items did not change as required (wanted {wanted}, saw {deltas}); "
+                         "check the target and the held item before trying again"),
+        metrics=metrics,
+    )

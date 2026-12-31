@@ -53,8 +53,7 @@ FAKE_CLIENT = textwrap.dedent('''
             while (request := frame(conn)) is not None:
                 if request.get("type") == "state":
                     send(conn, {"type": "state", "request_id": request["request_id"], "pos": [1.5, 64.0, -2.5],
-                                "health": 20.0, "food": 18, "dimension": "minecraft:overworld",
-                                "disposable_world": os.environ.get("MINEBOT_CLIENT_DISPOSABLE_WORLD") == "true"})
+                                "health": 20.0, "food": 18, "dimension": "minecraft:overworld"})
         except OSError:
             pass
         conn.close()
@@ -139,7 +138,6 @@ def _profile(tmp_path, server, port, **extra):
         "MINEBOT_REAL_BOT": "MineBotCombat",
         "MINEBOT_CLIENT_SERVER": server,
         "MINEBOT_REAL_CLIENT_PORT": str(port),
-        "MINEBOT_CLIENT_DISPOSABLE_WORLD": "true",
         "MINEBOT_LLM_MODEL": "gpt-test",
         "MINEBOT_LLM_KIND": "openai_responses",
         "MINEBOT_LLM_API_KEY": "sk-test",
@@ -157,6 +155,7 @@ def _launcher(tmp_path, server, port, **options):
     session = tmp_path / "fake_session.py"
     client.write_text(FAKE_CLIENT)
     session.write_text(FAKE_SESSION)
+    options.setdefault("server_timeout_s", 1)
     launch = LaunchOptions(env_file=_profile(tmp_path, server, port), run_dir=tmp_path / "run",
                            client_timeout_s=20, world_timeout_s=10, agent_timeout_s=20, **options)
     return Launcher(launch, launch_client_command=[sys.executable, str(client)],
@@ -175,15 +174,16 @@ def test_server_list_ping_reads_version_players_and_motd(fake_server):
 
 def test_shell_environment_agrees_on_bot_and_port_and_drops_rcon():
     environment = shell_environment({"MINEBOT_CLIENT_USERNAME": "Bot2", "MINEBOT_CLIENT_IPC_PORT": "8770",
-                                     "MINEBOT_REAL_RCON_HOST": "x"}, LaunchOptions(disposable=False))
+                                     "MINEBOT_REAL_RCON_HOST": "x"}, LaunchOptions())
     assert environment["MINEBOT_REAL_BOT"] == environment["MINEBOT_CLIENT_USERNAME"] == "Bot2"
     assert environment["MINEBOT_REAL_CLIENT_PORT"] == environment["MINEBOT_CLIENT_IPC_PORT"] == "8770"
     assert environment["MINEBOT_BODY_PROVIDER"] == "real_client"
-    assert environment["MINEBOT_CLIENT_DISPOSABLE_WORLD"] == "false"
     assert not any("RCON" in key for key in environment)
 
 
-def test_full_launch_controls_the_session_and_stops_everything(tmp_path, fake_server):
+def test_full_launch_controls_the_session_and_stops_everything(tmp_path, fake_server, monkeypatch):
+    # The fake client is a Python script: whether this machine has Java is not what the steps are checked for.
+    monkeypatch.setenv("JAVA_HOME", str(tmp_path))
     launcher = _launcher(tmp_path, fake_server, _free_port())
     assert launcher.run(), [(step.label, step.error) for step in launcher.steps]
     assert [step.status for step in launcher.steps] == ["ok"] * 6
@@ -220,7 +220,9 @@ def test_existing_client_is_reused_and_left_running(tmp_path, fake_server):
     first.shutdown()
 
 
-def test_unreachable_server_fails_its_step_and_retry_resumes_there(tmp_path, fake_server):
+def test_unreachable_server_fails_its_step_and_retry_resumes_there(tmp_path, fake_server, monkeypatch):
+    # The fake client is a Python script: whether this machine has Java is not what the steps are checked for.
+    monkeypatch.setenv("JAVA_HOME", str(tmp_path))
     port = _free_port()
     launcher = _launcher(tmp_path, f"127.0.0.1:{_free_port()}", port)
     assert not launcher.run()
@@ -231,6 +233,59 @@ def test_unreachable_server_fails_its_step_and_retry_resumes_there(tmp_path, fak
     assert launcher.steps[2].status == "ok"
 
 
+def test_server_busy_at_the_first_pings_is_pinged_again_until_it_answers(tmp_path, fake_server, monkeypatch):
+    # A server busy right after it came up closes the status connection
+    # unanswered; the launch waits for it instead of stopping there.
+    from minebot.shell import launch as launch_module
+
+    monkeypatch.setattr(launch_module, "SERVER_PING_FIRST_WAIT_S", 0.05)
+    host, real_port = fake_server.rsplit(":", 1)
+    busy = socket.socket()
+    busy.bind(("127.0.0.1", 0))
+    busy.listen(4)
+    turned_away = []
+
+    def serve():
+        while True:
+            try:
+                conn, _ = busy.accept()
+            except OSError:
+                return
+            with conn:
+                if len(turned_away) < 2:
+                    turned_away.append(conn.recv(256))
+                    continue
+                with socket.create_connection((host, int(real_port))) as upstream:
+                    upstream.sendall(conn.recv(256))
+                    conn.sendall(upstream.recv(4096))
+
+    threading.Thread(target=serve, daemon=True).start()
+    try:
+        launcher = _launcher(tmp_path, f"127.0.0.1:{busy.getsockname()[1]}", _free_port(), server_timeout_s=30)
+        assert launcher.run(stop=3)
+    finally:
+        busy.close()
+    step = launcher.steps[2]
+    assert step.status == "warn" and step.summary.endswith("26.1.2")
+    tries = [text for tone, text in step.lines if "没有回应" in text]
+    assert len(tries) == 2 and all("connection closed during status response" in text for text in tries)
+    assert "第 1 次" in tries[0] and "第 2 次" in tries[1]
+
+
+def test_server_that_never_answers_fails_its_step_after_its_patience(tmp_path, monkeypatch):
+    from minebot.shell import launch as launch_module
+
+    monkeypatch.setattr(launch_module, "SERVER_PING_FIRST_WAIT_S", 0.05)
+    launcher = _launcher(tmp_path, f"127.0.0.1:{_free_port()}", _free_port(), server_timeout_s=0.5)
+    started = time.monotonic()
+    assert not launcher.run()
+    assert time.monotonic() - started >= 0.5
+    step = launcher.steps[2]
+    assert step.status == "fail" and step.hint
+    tries = [text for tone, text in step.lines if "没有回应" in text]
+    assert len(tries) >= 2 and f"试了 {len(tries) + 1} 次" in step.error
+
+
 def test_client_that_dies_reports_its_log(tmp_path, fake_server):
     launcher = _launcher(tmp_path, fake_server, _free_port())
     crash = tmp_path / "crash.py"
@@ -239,12 +294,6 @@ def test_client_that_dies_reports_its_log(tmp_path, fake_server):
     assert not launcher.run()
     step = launcher.steps[3]
     assert step.status == "fail" and "代码 3" in step.error and "Mixin apply failed" in step.error
-
-
-def test_disposable_world_is_refused_for_remote_servers(tmp_path):
-    launcher = _launcher(tmp_path, "example.com:25565", _free_port())
-    assert not launcher.run()
-    assert launcher.steps[2].status == "fail" and "本地" in launcher.steps[2].error
 
 
 def test_doctor_checks_without_creating_a_session(tmp_path, fake_server, capsys):
@@ -281,7 +330,10 @@ def test_launch_screen_renders_every_phase(tmp_path, fake_server, size):
             assert "正在收尾" in text
 
 
-def test_shell_app_launches_into_the_panel_and_sends_operator_lines(tmp_path, fake_server):
+def test_shell_app_launches_into_the_panel_and_sends_operator_lines(tmp_path, fake_server, monkeypatch):
+    # Two presses of ! cancel only within the arm window; a busy machine can stretch the gap
+    # between two simulated key presses past the real 1.5 s, so the window is widened here.
+    monkeypatch.setattr("minebot.panel.app.CANCEL_ARM_S", 120.0)
     launcher = _launcher(tmp_path, fake_server, _free_port())
 
     async def drive():
@@ -301,7 +353,7 @@ def test_shell_app_launches_into_the_panel_and_sends_operator_lines(tmp_path, fa
             assert app.agent_paused
             await pilot.press("exclamation_mark")
             await pilot.press("exclamation_mark")
-            deadline = time.monotonic() + 5
+            deadline = time.monotonic() + 30
             while time.monotonic() < deadline and len(app.state.operator) < 3:
                 await pilot.pause(0.1)
             assert [entry["content"] for entry in app.state.operator][:3] == ["hi q1", "/pause", "/cancel panel_cancel"]
@@ -334,6 +386,11 @@ def test_read_only_panel_refuses_control(tmp_path):
 
 # ------------------------------------------------------------------ control channel, supervisor, attach
 
+# The supervisor is a fresh interpreter importing the whole app; on a machine running other
+# clients its socket can take far longer than the 15 s a quiet one needs.
+SPAWN_TIMEOUT_S = 120.0
+
+
 def _supervised(tmp_path, server, port, **options):
     from minebot.shell.supervisor import spawn
 
@@ -341,10 +398,11 @@ def _supervised(tmp_path, server, port, **options):
     session = tmp_path / "fake_session.py"
     client.write_text(FAKE_CLIENT)
     session.write_text(FAKE_SESSION)
+    options.setdefault("server_timeout_s", 1)
     launch = LaunchOptions(env_file=_profile(tmp_path, server, port), run_dir=tmp_path / "run",
                            client_timeout_s=20, world_timeout_s=10, agent_timeout_s=20, **options)
     process = spawn(launch, client_command=[sys.executable, str(client)],
-                    session_command=[sys.executable, str(session)])
+                    session_command=[sys.executable, str(session)], timeout_s=SPAWN_TIMEOUT_S)
     return process, launch.run_dir
 
 
@@ -402,7 +460,7 @@ def test_supervisor_resolves_relative_paths_from_the_callers_directory(tmp_path,
     monkeypatch.chdir(tmp_path)
     (tmp_path / "rel.env").write_text("MINEBOT_REAL_BOT=Bot1\n")
     options = LaunchOptions(env_file=Path("rel.env"), run_dir=tmp_path / "run", server="127.0.0.1:1")
-    process = spawn(options)
+    process = spawn(options, timeout_s=SPAWN_TIMEOUT_S)
     try:
         saved, _, _ = read_options(tmp_path / "run" / OPTIONS_NAME)
         assert saved.env_file == tmp_path / "rel.env"
@@ -518,6 +576,12 @@ def test_foreground_panel_cannot_detach(tmp_path, fake_server):
     async def drive():
         app = ShellApp(launcher)
         async with app.run_test(size=(100, 30)) as pilot:
+            # The panel's own hint flash replaces any earlier one when the launch ends, so
+            # the refusal is read after it, not while the launch is still running.
+            deadline = time.monotonic() + 60
+            while app.stage != "panel" and time.monotonic() < deadline:
+                await pilot.pause(0.1)
+            assert app.stage == "panel"
             await pilot.press("ctrl+d")
             assert not app.detached and app.flash is not None and "不能分离" in app.flash[1]
         launcher.shutdown()
@@ -527,26 +591,36 @@ def test_foreground_panel_cannot_detach(tmp_path, fake_server):
 
 # ------------------------------------------------------------------ server profiles and bot accounts
 
-def test_server_profile_supplies_address_account_and_world(tmp_path, fake_server, isolated_config):
+def test_server_profile_supplies_address_and_account(tmp_path, fake_server, isolated_config):
     from minebot.shell.profiles import ServerBook, ServerProfile
 
     book = ServerBook()
-    book.put(ServerProfile("home", fake_server, account="ProfileBot", world="disposable", goal="砍树"))
+    book.put(ServerProfile("home", fake_server, account="ProfileBot", goal="砍树"))
     book.save()
     assert ServerBook().get(None).account == "ProfileBot"
     launcher = _launcher(tmp_path, "127.0.0.1:1", _free_port())
     launcher.options.server = "home"  # `minebot --server home` names a profile
     assert launcher.run(start=0, stop=3), [(s.label, s.error) for s in launcher.steps]
-    assert launcher.server == fake_server and launcher.bot == "ProfileBot" and launcher.disposable
+    assert launcher.server == fake_server and launcher.bot == "ProfileBot"
     assert launcher.options.goal == "砍树" and launcher.profile_name == "home"
-    flagged = _launcher(tmp_path, "127.0.0.1:1", _free_port(), profile="home", bot="FlagBot", disposable=False)
+    flagged = _launcher(tmp_path, "127.0.0.1:1", _free_port(), profile="home", bot="FlagBot")
     assert flagged.run(start=0, stop=3), [(s.label, s.error) for s in flagged.steps]
-    assert flagged.bot == "FlagBot" and not flagged.disposable
+    assert flagged.bot == "FlagBot"
+
+
+def test_a_world_line_left_in_an_old_profile_is_dropped(isolated_config):
+    from minebot.shell.profiles import ServerBook
+
+    isolated_config.mkdir(parents=True)
+    path = isolated_config / "servers.toml"
+    path.write_text('[x]\naddress = "example.com:25565"\nworld = "protected"\n')
+    book = ServerBook()
+    assert book.get("x").address == "example.com:25565"
+    book.save()
+    assert "world" not in path.read_text()
 
 
 @pytest.mark.parametrize("table, message", [
-    ('[x]\naddress = "example.com:25565"\nworld = "disposable"\n', "本地"),
-    ('[x]\naddress = "127.0.0.1:1"\nworld = "shared"\n', "shared"),
     ('[x]\naddress = "127.0.0.1:1"\nwrold = "protected"\n', "wrold"),
     ('default = "y"\n[x]\naddress = "127.0.0.1:1"\n', "default"),
 ])
@@ -914,7 +988,6 @@ def test_client_log_disconnects_and_rejoins_drive_the_connection_state(tmp_path)
     assert launcher.watch_client_log()["state"] == "connected"
 
 
-
 def test_counters_glide_to_new_values_and_mark_the_direction():
     from minebot.panel.motion import DURATION_S, MARK_S, Tweens
 
@@ -930,21 +1003,19 @@ def test_counters_glide_to_new_values_and_mark_the_direction():
 
 
 @pytest.mark.parametrize("width", [90, 120, 200])
-def test_title_row_keeps_the_world_mode_visible_at_every_width(width):
+def test_title_row_keeps_bot_and_health_at_every_width(width):
     from minebot.panel.model import PanelState, apply
     from minebot.panel.views import render
     from minebot.panel.views.common import Frame
 
     state = PanelState()
     apply(state, {"seq": 1, "ts": time.time(), "event": "body_state", "bot": "MineBotCombat", "health": 5, "food": 18})
-    for disposable, label in ((True, "世界:可改动"), (False, "世界:保护")):
-        frame = Frame(state=state, now=time.time(), anim=0.0, live=True,
-                      identity={"server": "127.0.0.1:25566", "version": "26.1.2", "disposable": disposable})
-        row = render(frame, width, 40).plain_rows()[0]
-        assert label in row and "♥5" in row and "MineBotCombat" in row, row
-        if width >= 200:
-            assert "26.1.2" in row and "@127.0.0.1:25566" in row
-
+    frame = Frame(state=state, now=time.time(), anim=0.0, live=True,
+                  identity={"server": "127.0.0.1:25566", "version": "26.1.2"})
+    row = render(frame, width, 40).plain_rows()[0]
+    assert "♥5" in row and "MineBotCombat" in row and "世界:" not in row, row
+    if width >= 200:
+        assert "26.1.2" in row and "@127.0.0.1:25566" in row
 
 
 def test_home_is_found_from_the_environment_or_the_checkout(tmp_path):
@@ -1007,34 +1078,44 @@ def test_client_that_exits_on_its_own_is_started_again(tmp_path, fake_server):
         launcher.shutdown()
 
 
-def test_client_off_the_server_is_started_again_to_rejoin(tmp_path, fake_server):
-    # H5 2026-10-29: a server stall dropped the client; it stayed alive at the
-    # menu and nothing brought the Body back (s7-later-20261029.md §8.15).
+def test_client_out_of_the_world_is_started_again_each_time_the_session_asks(tmp_path, fake_server, monkeypatch):
+    # A server stall dropped the client; its relaunch met the stall again at
+    # login and stayed at the menu. The launcher waited for a disconnect line
+    # the client never wrote, and the Body stayed out for hours.
     from minebot.shell import supervisor as supervisor_module
+    from minebot.shell.control import ControlClient
     from minebot.shell.supervisor import Supervisor
 
     launcher = _launcher(tmp_path, fake_server, _free_port())
+    supervisor = None
     try:
         assert launcher.run(), [(step.label, step.error) for step in launcher.steps]
         supervisor = Supervisor(launcher)
+        supervisor.server.start()
+        session = ControlClient(launcher.run_dir)
+        session.connect()
         first = launcher.client.pid
-        launcher.connection = {"state": "lost", "reason": "Timed out", "since": time.time()}
-        supervisor._rejoin_lost_client()
-        assert supervisor._client_thread is None  # only just lost: left alone
-        launcher.connection["since"] = time.time() - supervisor_module.CLIENT_REJOIN_AFTER_S - 1
-        supervisor._rejoin_lost_client()
+        assert session.request("rejoin_client")["ok"]
         supervisor._client_thread.join(timeout=60)
-        assert launcher.client_alive and launcher.client.pid != first
-        assert len(supervisor._client_restarts) == 1 and launcher.connection["state"] == "rejoining"
-        assert any("掉线" in text and "重新进服" in text for _, _, text in launcher.messages)
-        supervisor._rejoin_lost_client()
-        assert len(supervisor._client_restarts) == 1  # once per loss
+        second = launcher.client.pid
+        assert launcher.client_alive and second != first
+        assert any("重新进服" in text for _, _, text in launcher.messages)
+        refused = session.request("rejoin_client")
+        assert not refused["ok"] and launcher.client.pid == second  # just started: it may still be joining
+        monkeypatch.setattr(supervisor_module, "CLIENT_REJOIN_SETTLE_S", 0.0)
+        supervisor._client_restarts = [time.monotonic()] * supervisor_module.CLIENT_RESTART_LIMIT
+        assert session.request("rejoin_client")["ok"]  # the session paces its asks; no count stops them
+        supervisor._client_thread.join(timeout=60)
+        assert launcher.client_alive and launcher.client.pid not in (first, second)
+        session.close()
     finally:
+        if supervisor is not None:
+            supervisor.server.close()
         launcher.shutdown()
 
 
 def test_stopping_the_client_waits_for_the_game_to_close_its_port(tmp_path, fake_server):
-    # H6 2026-10-29: the forked game JVM outlived the stopped wrapper; the
+    # The forked game JVM outlived the stopped wrapper; the
     # restart found its port open and "reused" a client that died seconds later.
     import subprocess
 

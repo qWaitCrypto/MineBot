@@ -4,6 +4,7 @@ Historical requests stay as recorded; tests apply only these named changes
 and compare everything else byte for byte.
 """
 import copy
+import re
 
 from minebot.app import reflex_question as rq
 
@@ -25,6 +26,19 @@ def main_hand_beside_inventory(request, facts):
     return request
 
 
+def health_measured_beside_health(request, facts):
+    """The fixtures predate the measured health fact (how long since the Body last
+    lost health, from its own samples). It follows the health sentence and nothing else changes."""
+    sentence = rq.health_lost_sentence(facts)
+    body = request["state"].get("body") or ""
+    health = re.match(r"Health is \d+ of 20\.", body)
+    if not sentence or not health:
+        return request
+    request = copy.deepcopy(request)
+    request["state"]["body"] = body[:health.end()] + " " + sentence + body[health.end():]
+    return request
+
+
 def intent_question_while_running(request, intent):
     """While work runs for an intent, next_step is no longer beside keep_going;
     whether the intent is shown is its own request (returned second)."""
@@ -33,26 +47,26 @@ def intent_question_while_running(request, intent):
     return request, rq.done_question(request["state"], intent)
 
 
-def protecting_while_running(request, facts, choice):
-    """A running protective action: only the protection facts, the protective
-    choice again with the running action as one option, no keep_going."""
-    request = copy.deepcopy(request)
-    request["state"] = {key: request["state"][key] for key in rq.PROTECTION_FACTS if request["state"].get(key)}
-    request["questions"] = {"q": {"type": "choice", "instructions": "Choose how the Body protects itself right now.",
-                                  "criteria": rq.protecting_options(facts, choice)}}
-    return request
+def animals_and_totals(expected, facts):
+    """The harmless creatures near the Body are said after the
+    threats, and the inventory carries a total for kinds the game treats as
+    one. All other fields stay as recorded."""
+    import copy
 
+    from minebot.app import reflex_question as rq
 
-def hand_back_logic(request, kind):
-    """When to hand back is said in the question and the call_agent option
-    names the reason (mechanism-map §11.6, 2026-10-30)."""
-    request = copy.deepcopy(request)
-    q = request["questions"]["q"]
-    if "call_agent" in q["criteria"]:
-        q["instructions"] += rq._HANDBACK_LOGIC[kind]
-    for question in request["questions"].values():
-        criteria = question.get("criteria", {})
-        if "call_agent" in criteria:
-            criteria["call_agent"] = criteria["call_agent"].replace(
-                "hand control back to the Agent for a new plan.", rq.HANDBACK_CALL)
-    return request
+    expected = copy.deepcopy(expected)
+    state = expected["state"]
+    inventory = rq._inventory(facts)
+    if "inventory" in state and inventory is not None:
+        state["inventory"] = rq.inventory_words(inventory)
+    animals = rq.animals_sentence(facts)
+    if animals:
+        rebuilt = {}
+        for key, value in state.items():
+            rebuilt[key] = value
+            if key == "threats":
+                rebuilt["animals"] = animals
+        assert "animals" in rebuilt
+        expected["state"] = rebuilt
+    return expected

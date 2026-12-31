@@ -1,0 +1,132 @@
+{
+ "portal_camp": {
+  "changes": [],
+  "profile": {
+   "home": {
+    "area": {
+     "from": [
+      -206,
+      60,
+      140
+     ],
+     "to": [
+      -190,
+      92,
+      156
+     ]
+    },
+    "arrival_positions": [
+     [
+      -195,
+      76,
+      148
+     ],
+     [
+      -198,
+      76,
+      148
+     ]
+    ],
+    "dimension": "minecraft:overworld",
+    "name": "Portal Camp",
+    "note": "Overworld side of the Body's nether portal at (-198,76,147). Bed (-195,76,147) is the respawn point once slept in; chest (-198,76,148) is home storage; furnace (-196,76,148) stands beside it. The Body's own lit shaft with the second furnace and crafting table is 65 blocks away, about (-201..-196, 14..19, 118..130).",
+    "pos": [
+     -198,
+     76,
+     148
+    ],
+    "storage": [
+     {
+      "holds": [
+       "*"
+      ],
+      "note": "The camp chest: everything the Body does not carry. Keep the bag light before a Nether trip.",
+      "pos": [
+       -198,
+       76,
+       148
+      ]
+     }
+    ]
+   },
+   "outposts": [
+    {
+     "dimension": "minecraft:the_nether",
+     "name": "Nether Portal Frame",
+     "note": "Obsidian frame at z 17, x -29..-26: bottom (-28..-27,118), west column (-29,119..121), east column (-26,119..121), top (-28..-27,122). Interior (-28..-27,119..121) is the lit nether_portal. Soul sand valley under the bedrock ceiling. Arrived in the Overworld at (-198, 76, 148).",
+     "pos": [
+      -28,
+      119,
+      17
+     ]
+    }
+   ],
+   "routine": "Overworld: sleep in the camp bed every night, because it is the respawn point. Keep junk in the chest so the bag always has free slots. From now on mine only in a 1x2 tunnel lit every six blocks, never a bare vertical shaft: both underground deaths came from breaking into a dark cave system full of strays. Arm up before going below y 45. Before any Nether trip: three or more pickaxes, twenty torches, blocks to seal with, cooked food and a golden helmet worn; put a sealed two-block camp beside the portal on arrival. In the Nether: never run an open crimson-forest corridor, because a hoglin knocks the Body eleven blocks a hit and a herd killed it once in about thirty seconds; get blocks between and get above the herd instead of fighting. Never enter the Nether without a set respawn point."
+  },
+  "revision": 395
+ },
+ "slope_home": {
+  "changes": [],
+  "profile": {
+   "home": {
+    "area": {
+     "from": [
+      -53,
+      116,
+      -2368
+     ],
+     "to": [
+      -48,
+      119,
+      -2362
+     ]
+    },
+    "arrival_positions": [
+     [
+      -48,
+      118,
+      -2367
+     ],
+     [
+      -47,
+      118,
+      -2366
+     ]
+    ],
+    "dimension": "minecraft:overworld",
+    "name": "山崖草坡的床",
+    "note": "Open grass slope at y118; white bed at [-50,118,-2365] foot and [-49,118,-2365] head. A lit nether portal frame stands at z=-2367, x -52..-49. A crafting table at [-48,118,-2368] and two chests beside the bed.",
+    "pos": [
+     -49.5,
+     118,
+     -2365
+    ],
+    "storage": [
+     {
+      "holds": [
+       "*"
+      ],
+      "note": "junk chest beside the bed: netherrack, gravel, dirt, saplings, leaf litter, moss, seeds, bone, emerald, spare planks, wool, raw mutton",
+      "pos": [
+       -48,
+       118,
+       -2366
+      ]
+     },
+     {
+      "holds": [
+       "*"
+      ],
+      "note": "second junk chest, same use",
+      "pos": [
+       -47,
+       118,
+       -2367
+      ]
+     }
+    ]
+   }
+  },
+  "revision": 490
+ }
+}

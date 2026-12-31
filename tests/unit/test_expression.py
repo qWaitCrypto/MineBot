@@ -1,6 +1,6 @@
-"""F6 expression: cadence gate, registers, honesty data, egress decoration.
+"""Message cadence, tone, evidence and delivery.
 
-brain-cognitive-framework.md §9. The default policy must reproduce today's
+The default policy must reproduce today's
 egress behavior exactly; the gate must only ever suppress rendering (never
 rewrite a message); suppression must always be observable.
 """

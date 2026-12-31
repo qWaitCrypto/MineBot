@@ -63,6 +63,12 @@ class FakePlayerGeneralizationCorpusTests(unittest.TestCase):
             for field in ("world_fixture", "start", "target", "terminal", "mechanisms", "replay", "evidence"):
                 self.assertIn(field, scenario, scenario["id"])
             self.assertTrue(scenario["evidence"], scenario["id"])
+            for observation in scenario["evidence"]:
+                self.assertTrue(observation.strip(), scenario["id"])
+                self.assertNotIn("docs/", observation)
+                self.assertNotIn("logs/", observation)
+            for script in scenario["replay"].get("scripts", []):
+                self.assertTrue((ROOT / script).is_file(), script)
             self.assertIn(scenario["replay"]["status"], {"available", "pending", "debt"})
             if scenario["replay"]["status"] != "available":
                 self.assertTrue(scenario["replay"]["debt"], scenario["id"])
@@ -71,7 +77,7 @@ class FakePlayerGeneralizationCorpusTests(unittest.TestCase):
     def test_corpus_uses_the_fixed_world_reset_and_keeps_coordinate_data_historical(self):
         self.assertEqual(self.data["world_fixture"]["id"], "world-golden")
         self.assertEqual(self.data["world_fixture"]["reset_command"], "tools/reset-world.sh")
-        compound = next(s for s in self.data["scenarios"] if s["id"] == "r45-water-adjacent-tree-approach")
+        compound = next(s for s in self.data["scenarios"] if s["id"] == "water-adjacent-tree-approach")
         self.assertEqual(compound["replay"]["status"], "available")
         self.assertEqual(compound["replay"]["repeat_runs"], 2)
         observed = compound["replay"]["observed"]
@@ -81,10 +87,10 @@ class FakePlayerGeneralizationCorpusTests(unittest.TestCase):
         self.assertIn("budget_exceeded", observed["dry_terminal_reasons"])
         self.assertTrue(observed["dry_zero_progress"])
         self.assertEqual(observed["navigation_fallback_attempts"], 1)
-        self.assertEqual(observed["fallback_profile"], "governed_mobility")
+        self.assertEqual(observed["fallback_profile"], "swim")
         self.assertGreaterEqual(observed["fallback_movement_minimums"]["swim"], 1)
         self.assertGreaterEqual(observed["fallback_movement_minimums"]["ascend"], 1)
-        egress = next(s for s in self.data["scenarios"] if s["id"] == "r37-water-pocket-vertical-egress")
+        egress = next(s for s in self.data["scenarios"] if s["id"] == "water-pocket-vertical-egress")
         self.assertTrue(egress["compound"])
         self.assertEqual(egress["replay"]["status"], "available")
         self.assertEqual(egress["replay"]["repeat_runs"], 2)

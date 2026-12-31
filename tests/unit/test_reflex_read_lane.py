@@ -1,4 +1,5 @@
 """Agent observation does not queue behind a reflex Body action."""
+from minebot.app import commit_next
 import asyncio
 import threading
 from types import SimpleNamespace
@@ -15,9 +16,8 @@ def test_agent_read_completes_while_reflex_writer_is_still_running(holder):
     async def run():
         runtime = AgentRuntime.__new__(AgentRuntime)
         runtime.native_responses = False
-        runtime.background_call = None
         runtime.body_control = BodyControl()
-        runtime.body_control.claim('reflex-test', holder=holder)
+        commit_next.take(runtime.body_control, 'reflex-test', holder=holder)
         runtime.execution_lane = SerialExecutionLane(thread_name='test-reflex-writer')
         runtime._read_lane = SerialExecutionLane(thread_name='test-agent-reader')
         runtime.trace = SimpleNamespace(emit=lambda *args, **kwargs: None)

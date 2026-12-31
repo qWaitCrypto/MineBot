@@ -1,6 +1,6 @@
 ---
 name: end-preparation
-description: Read this once the End portal is found (or nearly) and before jumping in - what to carry, where to set the respawn bed and store spares, and how to come back after a death in the End. Hands over to end-dragon-fight. Mount it on the ladder item that gets ready for the End.
+description: Read this once the End portal is found (or nearly) and before jumping in - what to carry, where to set the respawn bed and store spares, and how to come back after a death in the End. Hands over to end-dragon-fight.
 tools:
   - read_inventory
   - craft_item
@@ -11,6 +11,7 @@ tools:
   - place_block
   - go_to_bed
   - equip_item
+  - move_to
   - read_state
 ---
 
@@ -18,71 +19,70 @@ tools:
 
 ## Purpose
 
-Arrive in the End with what the fight needs, and set things up so that a
-death costs minutes rather than the run. Once the Body is in the End, the only
-way out before the dragon dies is death. Death drops everything on the
-island, and often into the void. Every one of about 24 staged End runs began
-from a fixed test kit. That kit is the best evidence we have for what is
-enough; the Body has never gathered it from zero.
+Arrive with what the fight needs. The arrival platform is one-way. Until
+the dragon dies, death is the only way out. In a one-life challenge, keep
+the supplies you need with you and skip all respawn preparations.
 
 ## Done When
 
 - The inventory holds the kit below, or a version you chose and wrote down,
   with the reasons for what you left out.
-- A bed stands near the stronghold portal, and the Body has slept in it.
-- A chest near that bed holds the second set: spare armour if you have one,
-  a sword, a bow, arrows, blocks and food.
+- If a retry is allowed and worth preparing, a bed near the portal
+  can set your respawn point. A nearby chest can hold spare gear and food.
 - Then mount `end-dragon-fight` on the ladder item that kills the dragon,
   and go in.
 
 ## Approach
 
-1. **The kit the End tests used** (run-1 to run-24 and later):
-   - full diamond armour and a diamond sword;
-   - a diamond pickaxe: a run without one could not dig out of the arrival
-     platform;
-   - a bow and 2 stacks of arrows;
-   - 4 stacks of cobblestone and 2 stacks of obsidian;
-   - 2 water buckets;
-   - 1 stack of cooked meat;
-   - golden apples (16 in the kit);
-   - ender pearls (16 in the kit);
-   - beds, only if you plan the bed route (20 in the kit).
-   No enchanted gear: this Body cannot use the enchanting table yet.
-2. **Make what you lack.** Arrows come from flint, sticks and feathers
-   (chickens). Beds need wool (sheep) and planks. A golden apple is 8 gold
-   ingots and an apple, so gold is the limit; take what you can. Cooked meat
-   comes from animals and a furnace. Do the gathering by day, from home.
-3. **Respawn bed by the stronghold.** Place a bed in a safe, lit room near
-   the portal room, or in the stronghold itself, and sleep in it once
-   (`go_to_bed` at night). Do not use `place_bed_and_sleep` for this. It
-   breaks the bed again afterwards, and then a death sends you to the world
-   spawn, far away.
-4. **Spare chest beside the bed.** `store_items` the second set into it.
-   After an End death you wake there, take the set (`take_items`), equip it
-   (`equip_item`), and walk back to the portal.
-5. **Settings before the jump:** `set_walk_gaze` `look_down: true`. The End
-   is full of endermen. Read `end-dragon-fight` now, while it is calm. It
-   says how to plan the fight, and that a death turns your settings off.
+**Entry.** `move_to(through_portal=True)` crosses the nearest loaded portal
+within 16 blocks. Give `pos` on an observed `end_portal` block to choose the
+portal. The Body finds a lip and steps into an open part. A horizontal
+`xz` walk can build a floor over the opening. Check the arrival dimension
+and the ground beside the arrival point before moving again.
+
+**Example kit.** Full diamond armour, sword and pickaxe, bow and two stacks
+of arrows, four stacks of cobblestone and two of obsidian, two water buckets,
+a stack of cooked meat, 16 golden apples and 16 pearls. The bed route used
+20 beds. A diamond pickaxe lets the Body dig out of a buried arrival
+platform. Extra gear costs preparation time and inventory slots.
+
+**Supplies.** Arrows use flint, sticks and feathers. Beds use wool and
+planks. Each golden apple costs eight gold ingots and an apple.
+
+**Recovery near the portal.** A bed near the stronghold cuts the return
+trip. `go_to_bed(bed_intent="set_spawn")` checks for a respawn message even
+by day. `place_bed_and_sleep` retrieves the bed afterwards, so it cannot
+serve as a lasting spawn. A nearby chest can hold spares for equipping on
+return. A death can drop the carried kit into the void.
+
+**Gaze.** `set_walk_gaze(keep_off_faces=true)` reduces accidental enderman
+aggro. A death resets the gaze setting. `end-dragon-fight` covers the fight
+and terrain.
 
 ## Routes
 
-### A. Sword route (the main one)
-Clear the crystals with arrows and by climbing to the caged ones, then hit
-the dragon's head with the sword while it perches. Needs arrows, blocks to
-pillar, and good armour. See `end-crystals` and `end-dragon-fight`.
+### Sword route
 
-### B. Bed route
-Beds explode in the End. You place one by the perched dragon's head from
-cover and use it. It needs many beds and obsidian cover, and the timing is
-hard. See `end-dragon-beds`. Only plan it if wool was easy to get.
+A perched dragon takes full melee damage on the head. A sword is reusable.
+Armour absorbs part of the damage taken in reach. Open crystals can be hit
+by arrows. A climb to a caged crystal consumes blocks and exposes the
+climber to knockback. Standing crystals can heal either kind of damage
+to the dragon. See `end-crystals` and `end-dragon-fight`.
+
+### Bed route
+
+A bed beside the perched head explodes when used. Each attempt costs a
+bed (three matching wool and three planks), space in the bag, timing and
+cover such as obsidian. The explosion also reaches an exposed player.
+See `end-dragon-beds`.
 
 ## Problems And Handling
 
-- **Not enough of something.** Arrows and blocks matter most, then food,
-  then pearls. Golden apples are a bonus. A short kit is better than a long
-  delay, as long as you have armour, a sword, a bow and arrows, blocks and
-  water.
+- **Supply gaps.** Arrows pay for shots and blocks for climbs. Food
+  supports healing, pearls move the Body and golden apples add absorption.
+  A larger kit takes longer to gather. Armour, a sword, a bow, arrows,
+  blocks and water each occupy space.
+
 - **The inventory is full.** Leave tools you will not use in the End (axe,
   shovel, hoe, spare pickaxes) in the chest.
 - **You died in the End and woke at the world spawn.** The bed by the
@@ -91,14 +91,12 @@ hard. See `end-dragon-beds`. Only plan it if wool was easy to get.
 - **You died in the End and woke at the stronghold bed.** Take the spare
   set, equip it, and check STATE for settings the death turned off (the gaze,
   the movement). Go back in only with a plan for what killed you.
-- **Endermen near the portal room.** Gaze down, and stand under a 2-high
+- **Endermen near the portal room.** Eyes off their faces, and stand under a 2-high
   roof if one gets angry. Read `ender-eyes-stronghold`.
 
 ## Cautions
 
-- Do not jump in with the only set you own. Without a second set, one death
-  ends the attempt.
-- Do not fill the last portal eye and wait beside an open portal at night
-  with no armour on.
-- Count everything from the inventory, not from what you crafted.
+- Losing the only set you own adds the cost of replacing it before another attempt.
+- An open stronghold portal at night leaves any nearby surface approach exposed to mobs.
+- The current inventory is evidence for what the trip can draw on.
 - `wiki_read` "Ender Dragon" and "End" give the version facts (26.1.2).

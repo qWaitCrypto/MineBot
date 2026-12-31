@@ -114,7 +114,7 @@ class BlockApproachTransactionsTests(unittest.TestCase):
         self.assertTrue(result.metrics["already_in_range"])
         self.assertEqual(navigator.calls, [])
 
-    def test_distant_target_uses_complete_pure_movement_stand_domain(self):
+    def test_distant_target_uses_complete_stand_domain(self):
         target = (8, 64, 0)
         body = FakeBody(
             blocks=target_blocks(target),
@@ -132,11 +132,6 @@ class BlockApproachTransactionsTests(unittest.TestCase):
         goal, kwargs = navigator.calls[0]
         self.assertEqual(len(goal.goals), 4)
         config = kwargs["config"]
-        self.assertFalse(config.allow_break)
-        self.assertEqual(config.max_break_steps, 0)
-        self.assertFalse(config.allow_place)
-        self.assertFalse(config.allow_pillar)
-        self.assertFalse(config.allow_downward)
 
     def test_distant_high_target_uses_a_lower_stand_within_interaction_reach(self):
         target = (8, 75, 0)
@@ -286,3 +281,14 @@ class BlockApproachTransactionsTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_cancelled_approach_does_not_retire_target_or_rescan_during_takeover():
+    pos = (8, 64, 0)
+    body = FakeBody(blocks=target_blocks(pos), find_blocks=[
+        {"x": 8, "y": 64, "z": 0, "type": "minecraft:oak_log"}])
+    navigator = SequencedNavigator(body, [(False, "cancel_requested")])
+    result = BlockApproachTransactions(body, navigator).get_to_block(block_types=("oak_log",))
+    assert result.reason == "get_to_block_navigation_cancel_requested"
+    assert result.metrics["candidate_blacklist"] == []
+    assert len(result.metrics["searches"]) == len(navigator.calls) == 1

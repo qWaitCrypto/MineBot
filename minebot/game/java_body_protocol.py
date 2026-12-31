@@ -6,7 +6,7 @@ protocol — with no I/O. A transport shell feeds decoded JSON objects in and
 sends built requests out; unit tests and the cross-language fixture suite
 drive the same state machine directly.
 
-Contract reference: docs/design-docs/fakeplayer-java-body-protocol.md.
+Protocol examples live in tests/protocol_fixtures/.
 Wire note: the transport stamps ``seq``/``server_tick``/``sent_at_ms`` onto
 response frames at the connection level; on ``EVENT`` frames ``seq`` is the
 per-bot event sequence instead. The frame ``type`` disambiguates.
@@ -14,7 +14,7 @@ per-bot event sequence instead. The frame ``type`` disambiguates.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import json
 from uuid import UUID
 
@@ -70,12 +70,9 @@ class EventGap:
 
 @dataclass(frozen=True)
 class ServerProposal:
-    """A server-initiated MUTATION_PROPOSAL awaiting a governance verdict.
+    """A server-initiated MUTATION_PROPOSAL awaiting a verdict.
 
-    Fail-closed contract: not answering is a denial after the frozen timeout,
-    so a consumer that cannot decide simply does nothing wrong by staying
-    silent — but it must never answer allow without the real governance
-    decision.
+    Not answering is a denial after the frozen timeout.
     """
 
     proposal_id: str
@@ -154,15 +151,13 @@ class JavaBodyProtocol:
         allow_ascend: bool | None = None,
         allow_descend: bool | None = None,
         allow_swim: bool | None = None,
+        aquatic_traversal: bool | None = None,
         max_fall_depth: int | None = None,
         max_water_drop_depth: int | None = None,
-        allow_break: bool = False,
-        break_budget: int | None = None,
-        break_context: str | None = None,
-        denied_mutations: list[list[int]] | None = None,
     ) -> dict:
         self._require_capability("NAVIGATE")
-        body: dict = {"bot_name": bot_name, "action_id": action_id, "goal": dict(goal)}
+        # The walk may break what is in the way, as a player does.
+        body: dict = {"bot_name": bot_name, "action_id": action_id, "goal": dict(goal), "allow_break": True}
         if timeout_ticks is not None:
             body["timeout_ticks"] = timeout_ticks
         if final_reach_distance is not None:
@@ -176,21 +171,12 @@ class JavaBodyProtocol:
             ("allow_ascend", allow_ascend),
             ("allow_descend", allow_descend),
             ("allow_swim", allow_swim),
+            ("aquatic_traversal", aquatic_traversal),
             ("max_fall_depth", max_fall_depth),
             ("max_water_drop_depth", max_water_drop_depth),
         ):
             if value is not None:
                 body[name] = value
-        if allow_break:
-            if break_budget is None or break_budget <= 0:
-                raise ValueError("governed NAVIGATE requires a positive break_budget")
-            if not break_context:
-                raise ValueError("governed NAVIGATE requires break_context")
-            body["allow_break"] = True
-            body["break_budget"] = break_budget
-            body["break_context"] = break_context
-            if denied_mutations:
-                body["denied_mutations"] = [list(pos) for pos in denied_mutations]
         return self._request("NAVIGATE", body)
 
     def follow_entity(
@@ -385,6 +371,7 @@ class JavaBodyProtocol:
         *,
         max_steps: int | None = None,
         max_clear_fall: int | None = None,
+        enter_cavity: bool = False,
         timeout_ticks: int | None = None,
     ) -> dict:
         self._require_capability("DIG_DOWN")
@@ -397,6 +384,8 @@ class JavaBodyProtocol:
             body["max_steps"] = max_steps
         if max_clear_fall is not None:
             body["max_clear_fall"] = max_clear_fall
+        if enter_cavity:
+            body["enter_cavity"] = True
         if timeout_ticks is not None:
             body["timeout_ticks"] = timeout_ticks
         return self._request("DIG_DOWN", body)
@@ -406,13 +395,10 @@ class JavaBodyProtocol:
         bot_name: str,
         action_id: str,
         *,
-        max_mutations: int | None = None,
         timeout_ticks: int | None = None,
     ) -> dict:
         self._require_capability("ASCEND")
         body: dict = {"bot_name": bot_name, "action_id": action_id}
-        if max_mutations is not None:
-            body["max_mutations"] = max_mutations
         if timeout_ticks is not None:
             body["timeout_ticks"] = timeout_ticks
         return self._request("ASCEND", body)

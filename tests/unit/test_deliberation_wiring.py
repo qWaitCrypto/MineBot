@@ -1,6 +1,6 @@
-"""F1 identity-activation wiring: per-turn classification telemetry + routing.
+"""Per-turn classification, tracing and routing.
 
-brain-cognitive-framework.md §4 (P1 construction). With no routing policy
+With no routing policy
 the runtime must behave exactly as before (primary model, full context
 profile) while emitting the ``turn_decision_context`` trace event; a
 provided policy must change model selection and the compiled context

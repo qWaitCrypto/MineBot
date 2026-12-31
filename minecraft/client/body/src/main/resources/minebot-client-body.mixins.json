@@ -9,10 +9,17 @@
     "VerticalInteractionMixin",
     "MenuSyncMixin",
     "AttentionMixin",
+    "WalkPlacementCostMixin",
+    "WalkPlacementMixin",
     "ObserverMouseMixin",
     "MiningProgressAccessor",
     "WorldEditMixin",
-    "ShieldBlockMixin"
+    "ShieldBlockMixin",
+    "FishingHookAccessor",
+    "FlowingFluidAccessor",
+    "UseItemGazeMixin",
+    "LookCameraMixin",
+    "LookRendererMixin"
   ],
   "injectors": {
     "defaultRequire": 1

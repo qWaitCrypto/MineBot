@@ -1,4 +1,4 @@
-"""Model-response batch -> one atomic progress commit (autonomy-engine.md §5).
+"""Model-response batch -> one atomic progress commit.
 
 Extracted verbatim from ``app/runner.py``. This is the framework-binding seam
 that decides *when* one complete tool batch is ready to be judged; it is not a
@@ -9,19 +9,14 @@ The SDK can execute a tool batch concurrently, so settlement must wait for
 every member: propagating a ``ProgressAbort`` on the first completed sibling
 would cancel evidence the authority has not seen yet.
 
-Body-mutating calls of one response are mutually exclusive by side effect
-(decision-layer §8 contract 1). They are serialised, not rejected: each one
+Body-mutating calls of one response are mutually exclusive by side effect. They are serialised, not rejected: each one
 starts after the earlier ones in the model's order have returned (settled, or
-moved to the background with a receipt), and each gets its own real result
-(dragon-unit-tests-20261030.md §6.y.22 item 4).
+moved to the background with a receipt), and each gets its own real result.
 """
 
 from __future__ import annotations
 
-import asyncio
-import json
-import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -32,11 +27,9 @@ from minebot.contract import (
     BodyState,
     JsonObject,
     ProgressAbort,
-    ProgressStopReason,
     dominant_progress_abort,
 )
 from minebot.contract.tool_trace import (
-    canonical_args_hash_from_json as _canonical_args_hash_from_json,
     canonical_tool_arguments_from_json as _canonical_tool_arguments,
     tool_tactic_signature_from_json,
 )
@@ -63,8 +56,6 @@ class _ProgressEpochMember:
     claimed: bool = False
     # Body turn: set once this call has returned to the model (result or
     # background receipt), so the next Body call of the same response starts.
-    body_turn_done: bool = False
-    body_turn: asyncio.Event | None = field(default=None, repr=False, compare=False)
     status: str = "pending"
     success: bool | None = None
     reason: str = ""
@@ -137,11 +128,6 @@ def _collapsed_epoch_progress_steps(
             neutral=True,
         ),
     )
-
-
-# How long a queued Body call waits for an earlier call of the same response
-# that the SDK has not invoked yet before going on without it.
-UNCLAIMED_BODY_TURN_GRACE_S = 0.5
 
 
 class ProgressEpochAdapter:
@@ -276,59 +262,6 @@ class ProgressEpochAdapter:
         member.claimed = True
         return member
 
-    def current_epoch_id(self) -> str | None:
-        """The model response whose calls run now."""
-        return self._active.epoch_id if self._active is not None else None
-
-    async def wait_body_turn(self, member: _ProgressEpochMember) -> None:
-        """Wait until every earlier Body call of this response has returned.
-
-        The SDK may start the calls of one response together; the Body does
-        one thing at a time, so they run in the order the model wrote them.
-        An earlier call the SDK never invokes (not claimed within a short
-        grace) does not hold the queue.
-        """
-        epoch = self._active
-        if epoch is None or not member.body_mutating or not any(m is member for m in epoch.members):
-            return
-        earlier = [m for m in epoch.members if m.body_mutating and m.order < member.order]
-        started = time.monotonic()
-        waited_for: list[str] = []
-        for prior in earlier:
-            while not prior.body_turn_done:
-                if prior.tool_call_id not in waited_for:
-                    waited_for.append(prior.tool_call_id)
-                event = self._body_turn_event(prior)
-                if prior.claimed:
-                    await event.wait()
-                    continue
-                try:
-                    await asyncio.wait_for(event.wait(), timeout=UNCLAIMED_BODY_TURN_GRACE_S)
-                except asyncio.TimeoutError:
-                    if not prior.claimed and not prior.body_turn_done:
-                        self.release_body_turn(prior)
-                        self.runtime.trace.emit(
-                            "progress_epoch_body_turn_skipped", epoch_id=epoch.epoch_id,
-                            tool_call_id=prior.tool_call_id, tool=prior.tool_name, reason="not_invoked")
-        if waited_for:
-            self.runtime.trace.emit(
-                "progress_epoch_body_queued", epoch_id=epoch.epoch_id, tool_call_id=member.tool_call_id,
-                tool=member.tool_name, after=waited_for, waited_s=round(time.monotonic() - started, 3))
-
-    def release_body_turn(self, member: _ProgressEpochMember) -> None:
-        """This Body call has returned: the next one of the response may start."""
-        member.body_turn_done = True
-        if member.body_turn is not None:
-            member.body_turn.set()
-
-    @staticmethod
-    def _body_turn_event(member: _ProgressEpochMember) -> asyncio.Event:
-        if member.body_turn is None:
-            member.body_turn = asyncio.Event()
-            if member.body_turn_done:
-                member.body_turn.set()
-        return member.body_turn
-
     def rejection_steps(
         self,
         member: _ProgressEpochMember,
@@ -439,8 +372,6 @@ class ProgressEpochAdapter:
         if epoch is None or epoch.finalized:
             return None
         for member in epoch.members:
-            # Nothing of this response waits behind a call that will not run.
-            self.release_body_turn(member)
             if member.status != "pending":
                 continue
             member.status = "cancelled"
@@ -545,6 +476,19 @@ class ProgressEpochAdapter:
         }
         cursor: int | None = None
         archive_abort: ProgressAbort | None = None
+        take_failures = getattr(self.archive, "take_failures", None)
+        if callable(take_failures):
+            # An earlier epoch's write failed after it settled (the archive
+            # writes off the event loop): the stop it would have raised then.
+            for failed_epoch_id, operation, error_type in take_failures():
+                archive_abort = ProgressAbort("progress epoch persistence failed")
+                self.runtime.trace.emit(
+                    "progress_epoch_archive_failed",
+                    epoch_id=failed_epoch_id,
+                    operation=operation,
+                    error_type=error_type,
+                    reported_at_epoch_id=epoch.epoch_id,
+                )
         if self.archive is not None:
             try:
                 stored = self.archive.store(record)

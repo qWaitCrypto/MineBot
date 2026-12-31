@@ -8,6 +8,7 @@ from minebot.app.body_capability_tools import (
     BODY_TRANSACTION_CLOSURE,
     _read_nearby_blocks_tool,
     _read_nearby_entities_tool,
+    _reflex_put_out_fire_tool,
 )
 from minebot.app.body_tool_catalog import (
     BODY_OBJECTIVE_PROVIDER_TABLE,
@@ -29,7 +30,6 @@ from minebot.body import (
     BlockWork,
     CombatTransactions,
     ContainerTransactions,
-    ExplorationTransactions,
     FurnaceTransactions,
     InteractionTransactions,
     InventoryTransactions,
@@ -45,9 +45,8 @@ from minebot.body.storage import StorageTransactions
 from minebot.brain.lifecycle import LifecycleState
 from minebot.brain.modes import ModeRuntime
 from minebot.brain.registry import RegisteredTool, ToolRegistry, ToolSidecar
-from minebot.contract import Region, StructureRiskAssessment, StructureRiskLevel, ToolResult, PerceptionResult
+from minebot.contract import ToolResult, PerceptionResult
 from minebot.game import ScarpetBody
-from minebot.game.governance import GovernancePolicy
 from minebot.game.composite_body import CompositeBody
 from minebot.game.java_body import JavaBody
 from minebot.game.java_body_adapter import JavaBodyClient
@@ -59,7 +58,6 @@ TRANSACTION_CLASSES = (
     BlockWork,
     CombatTransactions,
     ContainerTransactions,
-    ExplorationTransactions,
     FurnaceTransactions,
     InteractionTransactions,
     InventoryTransactions,
@@ -84,12 +82,38 @@ def _registry():
     return build_phase1_registry(
         _body(),
         Phase1RuntimeConfig(
-            natural_region=Region("test", (-64, -64, -64), (64, 320, 64))
         ),
     )
 
 
 class BodyCapabilityRegistryClosureTests(unittest.TestCase):
+    def test_putting_out_fire_stops_after_the_pour_for_a_fresh_decision(self):
+        from minebot.game.real_client_body import _wire_action_for
+
+        body = Mock()
+        body.get_state.side_effect = [Mock(inventory_counts={'water_bucket': 1}), Mock(inventory_counts={'bucket': 1})]
+        body.execute.return_value = Mock(ok=True, accepted=True, complete=True, error=None, data={"poured": True})
+        tool = _reflex_put_out_fire_tool(body)
+        result = tool.callable({"stand": [0, 64, 0]})
+        actions = [call.args[0] for call in body.execute.call_args_list]
+        self.assertTrue(result.success)
+        self.assertEqual(len(actions), 1)
+        wire = _wire_action_for(actions[0])
+        self.assertIsNotNone(wire)
+        self.assertEqual(wire['name'], 'useItem')
+        self.assertEqual(wire['params']['item'], 'water_bucket')
+        self.assertEqual(wire['params']['look_at'], [0.5, 65.0, 0.5])
+        self.assertTrue(wire['params']['extinguish_self'])
+        self.assertEqual(result.reason, "water_poured")
+        self.assertEqual(result.metrics["inventory_changed"], {"bucket": 1, "water_bucket": -1})
+
+    def test_click_without_emptying_the_water_bucket_is_not_a_pour(self):
+        body = Mock()
+        body.get_state.return_value.inventory_counts = {'water_bucket': 1}
+        body.execute.return_value = Mock(ok=True, accepted=True, complete=True, data={})
+        result = _reflex_put_out_fire_tool(body).callable({'stand': [-3, 12, 7]})
+        self.assertFalse(result.success)
+
     def test_nearby_blocks_exposes_decision_sample_and_exact_detail_path(self):
         body = _body()
         blocks = [{"x": i, "y": 64, "z": 0, "type": "minecraft:stone"} for i in range(12)]
@@ -111,8 +135,6 @@ class BodyCapabilityRegistryClosureTests(unittest.TestCase):
         self.assertEqual(summary["detail_path"], ["metrics", "data", "blocks"])
         self.assertEqual(result.metrics["data"]["blocks"], blocks)
 
-
-
     def test_nearby_entities_keeps_each_selected_interaction_target(self):
         body = _body()
         entities = [{"id": str(i), "type": "minecraft:sheep", "pos": [i, 70, 12],
@@ -127,6 +149,36 @@ class BodyCapabilityRegistryClosureTests(unittest.TestCase):
         self.assertEqual(payload["summary"]["entities"], entities)
         self.assertFalse(payload["summary"]["entities_complete"])
         self.assertEqual(payload["summary"]["detail_path"], ["metrics", "data", "entities"])
+
+    def test_program_reads_the_distance_used_by_the_nearest_first_query(self):
+        from minebot.app.body_program import Result
+
+        # The program asked b.get("distance", 99) <= 3.5. The Box
+        # measurement can occur after the generic 12-field preview limit.
+        entities = [
+            {"id": "a", "type": "blaze", "pos": [3, 69, 5], "dist2": 16.0,
+             **{f"extra_{i}": i for i in range(14)}, "nearest_dist": 3.18, "in_sight": True, "health": 6},
+            {"id": "b", "type": "item", "dist2": 49.0, **{f"extra_{i}": i for i in range(14)},
+             "item": "bread", "item_count": 3, "tracked_s": 57, "left_behind": True},
+            {"id": "c", "type": "cow", "nearest_dist": 0.0, "dist2": 4.0, "in_sight": False},
+            {"id": "d", "type": "horse", "dist2": -1.0, "nearest_dist": False},
+        ]
+        body = _body()
+        body.perceive.return_value = PerceptionResult(
+            bot="Bot1", scope="nearbyEntities", type="perception", ok=True, complete=True, data={"entities": entities})
+        tool = _read_nearby_entities_tool(body)
+        payload = _model_tool_payload(tool.name, tool.callable({}).to_payload(), trace_ref="near", projector=tool.projector)
+        a, b, c, d = Result.from_payload(tool.name, payload).got["entities"]
+        self.assertLessEqual(a.get("distance", 99), 3.5)
+        self.assertEqual((a["distance"], a["nearest_dist"], a["dist2"]), (3.18, 3.18, 16.0))
+        self.assertTrue(a["in_sight"])
+        self.assertEqual(a["health"], 6)
+        self.assertEqual(b["distance"], 7.0)
+        self.assertEqual((b["item"], b["item_count"], b["tracked_s"], b["left_behind"]), ("bread", 3, 57, True))
+        self.assertEqual(c["distance"], 0.0)
+        self.assertFalse(c["in_sight"])
+        self.assertNotIn("distance", d)
+        self.assertNotIn("distance", entities[0])
 
     def test_java_designated_collect_projects_missing_tool_as_strategy_terminal(self):
         body = Mock()
@@ -163,7 +215,9 @@ class BodyCapabilityRegistryClosureTests(unittest.TestCase):
                          canonical_body_tool_names(stage="base"))
         self.assertNotIn("__reflex_look_at", registry.model_names())
         bindings = registry.canonical_bindings()
-        self.assertEqual(len(bindings), 48)
+        self.assertEqual(len(bindings), 53)
+        self.assertFalse(registry.sidecar('search_history').can_mutate_body)
+        self.assertTrue({'read_blocks', 'scan'} <= {binding.tool_name for binding in bindings})
         self.assertNotIn("trade_with_piglin", registry)
         self.assertEqual(
             {binding.intent for binding in bindings},
@@ -179,7 +233,6 @@ class BodyCapabilityRegistryClosureTests(unittest.TestCase):
             goal_text="collect wood",
             model_provider=None,
             config=Phase1RuntimeConfig(
-                natural_region=Region("test", (-64, -64, -64), (64, 320, 64))
             ),
         )
         try:
@@ -188,7 +241,8 @@ class BodyCapabilityRegistryClosureTests(unittest.TestCase):
                 for binding in parts.registry.canonical_bindings()
                 if binding.intent.startswith("body:")
             ]
-            self.assertEqual(len(body_bindings), 50)
+            self.assertEqual(len(body_bindings), 55)
+            self.assertIn('search_history', parts.registry.names())
             self.assertNotIn("trade_with_piglin", parts.registry)
             self.assertEqual(
                 {binding.tool_name for binding in body_bindings},
@@ -202,7 +256,6 @@ class BodyCapabilityRegistryClosureTests(unittest.TestCase):
         registry = build_phase1_registry(
             _body(),
             Phase1RuntimeConfig(
-                natural_region=Region("test", (-64, -64, -64), (64, 320, 64)),
                 body_provider="real_client",
             ),
         )
@@ -211,11 +264,11 @@ class BodyCapabilityRegistryClosureTests(unittest.TestCase):
         self.assertLessEqual(client_names, set(registry.names()))
         bound = {binding.tool_name: binding for binding in registry.canonical_bindings()}
         # Every model-visible Body tool has exactly one catalogued intent.
-        internal = {"__reflex_look_at", "__reflex_leave_lava", "__reflex_step", "__reflex_cushion_fall", "__reflex_use_item"}
+        internal = {"__approach_any", "__reflex_look_at", "__reflex_step", "__reflex_cushion_fall", "__reflex_use_item", "__reflex_put_out_fire"}
         self.assertEqual(set(bound), set(registry.names()) - internal)
         self.assertFalse(internal & set(registry.model_names()))
         self.assertTrue(all(bound[name].implementation == "real_client" for name in client_names))
-        # Native mining stays reachable only behind the governed collection tools.
+        # Native mining stays reachable only behind the collection tools.
         self.assertNotIn("mine_resource", registry)
         self.assertIn("collect_block_domain", registry)
 
@@ -230,7 +283,7 @@ class BodyCapabilityRegistryClosureTests(unittest.TestCase):
 
     def test_raise_shield_uses_the_observed_entity_target_string(self):
         tool = _registry().get("raise_shield")
-        self.assertEqual(tool.input_schema["required"], ["target"])
+        self.assertNotIn("target", tool.input_schema.get("required", []))
         self.assertEqual(tool.input_schema["properties"]["target"]["type"], "string")
         self.assertNotIn("entity_id", tool.input_schema["properties"])
 
@@ -243,7 +296,11 @@ class BodyCapabilityRegistryClosureTests(unittest.TestCase):
         tool = _read_nearby_entities_tool(body)
 
         tool.callable({"hostile_only": True, "radius": 64})
-        body.perceive.assert_called_with("nearbyHostiles", {"radius": 32, "limit": 32})
+        body.perceive.assert_called_with("nearbyHostiles", {"radius": 64, "limit": 32})
+        tool.callable({"hostile_only": True, "radius": 96})
+        body.perceive.assert_called_with("nearbyHostiles", {"radius": 64, "limit": 32})
+        tool.callable({"hostile_only": True, "match": "zombie"})
+        body.perceive.assert_called_with("nearbyHostiles", {"radius": 64, "limit": 32, "match": "zombie"})
         tool.callable({"radius": 64})
         body.perceive.assert_called_with("nearbyEntities", {"radius": 64, "limit": 32})
 
@@ -253,116 +310,6 @@ class BodyCapabilityRegistryClosureTests(unittest.TestCase):
         tool.name = "build_structure"
         with self.assertRaises(ValueError):
             catalog.register(tool)
-
-    def test_governance_confirmation_is_support_tool_not_a_duplicate_player_intent(self):
-        class AmbiguousRisk:
-            def assess(self, pos, block_type, context, *, bot_placements=None):
-                return StructureRiskAssessment(
-                    pos=pos,
-                    block_type=block_type,
-                    level=StructureRiskLevel.AMBIGUOUS,
-                    score=0.4,
-                    complete=True,
-                    sampled_cells=63,
-                    signals=("local_axis_symmetry",),
-                )
-
-        body = _body()
-        policy = GovernancePolicy(
-            structure_risk_assessor=AmbiguousRisk(),
-            require_structure_assessment=True,
-            bot_name="Bot1",
-        )
-        parts = build_phase1_agent_runtime(
-            body=body,
-            goal_text="collect stone",
-            model_provider=None,
-            config=Phase1RuntimeConfig(
-                natural_region=Region("test", (-64, -64, -64), (64, 320, 64)),
-                governance_policy=policy,
-            ),
-        )
-        try:
-            decision = policy.can_break(
-                (0, 64, 0),
-                "stone",
-                "direct",
-                bot="Bot1",
-            )
-            challenge_id = decision.details["governance_confirmation"]["challenge_id"]
-            for _ in range(3):
-                parts.authority.next_generation()
-            confirmation = parts.registry.get("confirm_governance_scope").callable(
-                {
-                    "challenge_id": challenge_id,
-                    "purpose": "collect natural stone for the active goal",
-                }
-            )
-            allowed = policy.can_break((1, 64, 0), "stone", "direct", bot="Bot1")
-
-            self.assertTrue(confirmation.success)
-            self.assertEqual(confirmation.reason, "governance_scope_confirmed")
-            self.assertTrue(allowed.allowed)
-            self.assertEqual(allowed.reason, "allowed_governance_scope")
-            self.assertNotIn(
-                "body:confirm_governance_scope",
-                {binding.intent for binding in parts.registry.canonical_bindings()},
-            )
-            manifest = {row["name"]: row for row in tool_manifest(parts.registry)}
-            self.assertEqual(manifest["confirm_governance_scope"]["source"], "governance.policy")
-            self.assertFalse(manifest["confirm_governance_scope"]["body_mutating"])
-        finally:
-            parts.runtime.close()
-
-    def test_governance_confirmation_is_invalidated_when_durable_task_changes(self):
-        class AmbiguousRisk:
-            def assess(self, pos, block_type, context, *, bot_placements=None):
-                return StructureRiskAssessment(
-                    pos=pos,
-                    block_type=block_type,
-                    level=StructureRiskLevel.AMBIGUOUS,
-                    score=0.4,
-                    complete=True,
-                    sampled_cells=63,
-                    signals=("local_axis_symmetry",),
-                )
-
-        store = RuntimeStateStore(":memory:")
-        workspace = TaskWorkspace(store, RuntimeScope("server", "world", "Bot1"))
-        workspace.start("collect stone", source="test")
-        body = _body()
-        policy = GovernancePolicy(
-            structure_risk_assessor=AmbiguousRisk(),
-            require_structure_assessment=True,
-            bot_name="Bot1",
-        )
-        parts = build_phase1_agent_runtime(
-            body=body,
-            goal_text="collect stone",
-            model_provider=None,
-            config=Phase1RuntimeConfig(
-                natural_region=Region("test", (-64, -64, -64), (64, 320, 64)),
-                governance_policy=policy,
-                task_workspace=workspace,
-            ),
-        )
-        try:
-            first = policy.can_break((0, 64, 0), "stone", "direct", bot="Bot1")
-            confirmed = policy.confirm_scope(
-                first.details["governance_confirmation"]["challenge_id"],
-                "collect natural stone for the active task",
-            )
-            self.assertTrue(confirmed["confirmed"])
-            self.assertTrue(policy.can_break((1, 64, 0), "stone", "direct", bot="Bot1").allowed)
-
-            workspace.replace("collect sand", source="test")
-            after_replacement = policy.can_break((1, 64, 0), "stone", "direct", bot="Bot1")
-
-            self.assertFalse(after_replacement.allowed)
-            self.assertEqual(after_replacement.reason, "governance_confirmation_required")
-        finally:
-            parts.runtime.close()
-            store.close()
 
     def test_uncatalogued_player_tool_is_rejected_before_registration(self):
         registry = ToolRegistry()
@@ -406,7 +353,7 @@ class BodyCapabilityRegistryClosureTests(unittest.TestCase):
             "visible",
             {"type": "object", "properties": {}},
             lambda _params: ToolResult(True, "visible", False),
-            ToolSidecar("visible_tool", mutating=False),
+            ToolSidecar("visible_tool", mutating=False, agent=True),
         )
         internal = RegisteredTool(
             "internal_leaf",
@@ -521,24 +468,12 @@ class BodyCapabilityRegistryClosureTests(unittest.TestCase):
                 self.assertTrue(manifest[name]["body_scope"])
                 self.assertTrue(manifest[name]["terminal_truth"])
 
-    def test_exploration_cursor_contract_requires_the_same_target_descriptor(self):
-        tool = _registry().get("explore_for")
-
-        self.assertIn("target descriptor must remain unchanged", tool.description)
-        cursor_schema = tool.input_schema["properties"]["resume_cursor"]
-        self.assertIn("exact target descriptor", cursor_schema["description"])
-        self.assertEqual(
-            cursor_schema["required"],
-            ["query_signature", "dimension", "coverage_revision"],
-        )
-
     def test_java_recipe_tool_accepts_no_uncertainty_as_complete_truth(self):
         server = FakeBodyServer()
         body = JavaBody(JavaBodyClient("Bot", lambda: server), "Bot")
         registry = build_phase1_registry(
             body,
             Phase1RuntimeConfig(
-                natural_region=Region("test", (-64, -64, -64), (64, 320, 64)),
                 body_provider="java",
             ),
         )
@@ -566,8 +501,7 @@ class BodyCapabilityRegistryClosureTests(unittest.TestCase):
         self.assertIn("never invent a coordinate", move)
         self.assertIn("go_to_surface", move)
         self.assertIn("does not prove line of sight", move)
-        self.assertIn("one deliberately selected exact coordinate", mine)
-        self.assertIn("Never use it to acquire a resource quantity", mine)
+        self.assertIn("Mine the block at an exact coordinate", mine)
         self.assertIn("collect_resource owns discovery, alternative targets", mine)
 
         self.assertEqual(
@@ -579,7 +513,6 @@ class BodyCapabilityRegistryClosureTests(unittest.TestCase):
     def test_body_epoch_tools_project_decision_grade_evidence(self):
         registry = _registry()
         resource = registry.get("collect_block_domain")
-        explore = registry.get("explore_for")
 
         self.assertIsNotNone(resource.projector)
         resource_summary = resource.projector(
@@ -601,21 +534,6 @@ class BodyCapabilityRegistryClosureTests(unittest.TestCase):
         self.assertEqual(resource_summary["last_failure"]["evidence"]["failure_detail"],
                          "replan_budget_exhausted:arrival_unstable")
 
-        self.assertIsNotNone(explore.projector)
-        explore_summary = explore.projector(
-            "unloaded_boundary",
-            {
-                "budget": {"max_regions": 4, "regions_consumed": 2},
-                "blocks": [{"pos": [1, 64, 1]}],
-                "entities": [],
-                "candidate_failures": [{"reason": "unloaded_boundary"}],
-                "continuation": {"tool": "explore_for"},
-            },
-        )
-        self.assertEqual(explore_summary["budget"]["regions_consumed"], 2)
-        self.assertEqual(explore_summary["candidate_count"], 1)
-        self.assertTrue(explore_summary["unloaded_boundary"])
-        self.assertEqual(explore_summary["continuation"]["tool"], "explore_for")
 
     def test_all_modes_receive_the_same_shared_tool_pool(self):
         registry = _registry()
@@ -673,7 +591,6 @@ class JavaBodyProviderRegistryTests(unittest.TestCase):
         composite = build_phase1_registry(
             composite_body,
             Phase1RuntimeConfig(
-                natural_region=Region("test", (-64, -64, -64), (64, 320, 64)),
                 body_provider="composite",
             ),
         )
@@ -681,7 +598,6 @@ class JavaBodyProviderRegistryTests(unittest.TestCase):
         java = build_phase1_registry(
             java_body,
             Phase1RuntimeConfig(
-                natural_region=Region("test", (-64, -64, -64), (64, 320, 64)),
                 body_provider="java",
             ),
         )
@@ -726,7 +642,6 @@ class JavaBodyProviderRegistryTests(unittest.TestCase):
         registry = build_phase1_registry(
             body,
             Phase1RuntimeConfig(
-                natural_region=Region("test", (-64, -64, -64), (64, 320, 64)),
                 body_provider="composite",
             ),
         )
@@ -760,25 +675,109 @@ class JavaBodyProviderRegistryTests(unittest.TestCase):
             goal_text="collect 3 raw iron",
             model_provider=None,
             config=Phase1RuntimeConfig(
-                natural_region=Region("test", (-64, -64, -64), (64, 320, 64))
             ),
         )
         try:
             registered = set(parts.registry.names())
-            model_visible = set(parts.registry.model_names())
+            program = set(parts.registry.program_names())
             sdk_tools = {tool.name for tool in parts.runtime.agent.tools}
 
             self.assertIn("collect_block_domain", registered)
-            self.assertNotIn("collect_block_domain", model_visible)
+            self.assertNotIn("collect_block_domain", program)
             self.assertNotIn("collect_block_domain", sdk_tools)
-            self.assertIn("collect_resource", model_visible)
-            self.assertIn("collect_resource", sdk_tools)
+            self.assertIn("collect_resource", program)
+            self.assertNotIn("collect_resource", sdk_tools)
             self.assertEqual(
                 set(parts.registry.get("collect_resource").input_schema["properties"]),
-                {"item", "count", "avoid", "retry_unreachable"},
+                {"item", "count", "avoid", "retry_unreachable", "auto_prerequisites"},
             )
             manifest = {row["name"]: row for row in tool_manifest(parts.registry)}
             self.assertFalse(manifest["collect_block_domain"]["model_visible"])
             self.assertTrue(manifest["collect_resource"]["model_visible"])
         finally:
             parts.runtime.close()
+
+
+def test_entity_report_shows_the_observation_without_changing_live_results():
+    from minebot.app.body_program import Result, _report_value
+
+    entities = [dict(id="c8", type="cow", pos=[3.15, 67, -2.5], health=6, in_sight=False)]
+    result = Result(True, "nearby_entities_read", tool="read_nearby_entities", handle="e17",
+                    got=dict(entities=entities, entities_complete=False, sampled_at_ms=241))
+    report = _report_value(result)
+    assert report["entities"] == entities and report["returned"] == 1
+    assert not report["entities_complete"] and report["sampled_at_ms"] == 241 and report["handle"] == "e17"
+    assert "entities" not in result.compact()
+    empty = Result(True, tool="read_nearby_entities", got={"entities": [], "entities_complete": True})
+    assert empty.report()["entities"] == [] and empty.report()["entities_complete"]
+    assert "entities" not in Result(False, tool="read_nearby_entities", got={}).report()
+
+
+def test_explicit_survey_and_program_facts_keep_the_same_measured_entity_fields():
+    from copy import deepcopy
+
+    from minebot.app.body_program import Result, program_facts
+    from minebot.app.projection import encoded_chars
+
+    # A program read the phase. The generic preview ended long before it.
+    padding = {f"observed_{i}": i for i in range(20)}
+    dragon = dict(id="d", type="ender_dragon", health=171.5, pos=[0, 68, 2], **padding,
+                  nearest_dist=3.2, phase_id=6, phase="SittingScanning (#6)", head_pos=[5, 66, 2],
+                  weak_part={"part": "head"}, projectiles_glance=True,
+                  blow_by_item={"stone_sword": {"hurt": 2.0}})
+    sheep = dict(id="s", type="sheep", pos=[9, 64, 2], **padding, properties={"sheared": False, "color": "red"})
+    other = dict(id="u", type="other", **padding, unanticipated={"data": [{"x": i} for i in range(15)]})
+    entities = [dict(type="arrow", id=str(n), pos=[0, 64, n]) for n in range(120)] + [dragon, sheep, other]
+    for reverse in (False, True):
+        rows = [dict(reversed(list(row.items()))) if reverse else deepcopy(row) for row in entities]
+        body = _body()
+        body.perceive.return_value = PerceptionResult(
+            bot="Bot1", scope="nearbyEntities", type="perception", ok=True, complete=False,
+            data={"entities": rows, "coverage": {"limit": 123}})
+        tool = _read_nearby_entities_tool(body)
+        raw = tool.callable({"limit": 123}).to_payload()
+        shown = _model_tool_payload(tool.name, raw, trace_ref="survey", projector=tool.projector)
+        r = Result.from_read(tool.name, shown, raw)
+        assert r.got["entities"] == program_facts({"entities": rows})["entities"]
+        report = r.report()
+        assert report["returned"] == len(rows) and report["entities_complete"] is False
+        assert encoded_chars(report) < 2800
+        by_id = {item["id"]: item for item in report["entities"]}
+        for key in ("phase", "phase_id", "projectiles_glance", "head_pos"):
+            assert by_id["d"][key] == dragon[key]
+        assert by_id["s"]["properties"] == sheep["properties"]
+        r.got["entities"][-3]["head_pos"][1] = 0
+        r.got["entities"][-1]["unanticipated"]["data"].clear()
+        assert rows == entities and raw["metrics"]["data"]["entities"] == entities
+
+
+def test_an_entity_sample_preserves_distinct_kinds_behind_a_crowd_without_acting_on_them():
+    from minebot.app.body_program import Result, _report_value
+    from minebot.app.projection import encoded_chars
+
+    entities = [dict(id=f"shot-{i}", type="arrow", pos=[i / 10, 63, 0]) for i in range(122)] + [
+        dict(id="a", type="item", item="feather", item_count=3, left_behind=True),
+        dict(id="b", type="item", item="redstone", item_count=12, tracked_s=62, pos=[19.9999, 64, -0.001]),
+        dict(id="c", type="sheep", pos=[21, 63, 14], health=6, distance=20.5, in_sight=False)]
+    result = Result(True, tool="read_nearby_entities", got={"entities": entities, "entities_complete": True})
+    report = _report_value(result)
+    shown = report["entities"]
+    assert report["returned"] == len(entities) == len(shown) + report["entities_omitted"]
+    assert shown[0] == entities[0] and shown[-3:] == entities[-3:]
+    assert encoded_chars(report) < 2800 and "entities_sample" not in report
+    assert result.got["entities"] == entities and len(entities) == 125
+
+
+def test_blocked_melee_report_keeps_the_last_target_and_barrier():
+    from minebot.app.body_program import Result
+
+    metrics = {"target_id": "blaze-id", "target_last_pos": [134.5, 61, 269.5],
+               "target_distance": 3.66, "blocks_to_break": 1, "allow_break": False,
+               "attacks": 0, "kills": 0}
+    raw = {"reason": "not_reachable_without_breaking", "success": False, "metrics": metrics}
+    payload = _model_tool_payload("engage_entity", raw, trace_ref="blocked-melee")
+    result = Result.from_payload("engage_entity", payload)
+    report = result.report()
+    for k, v in metrics.items():
+        assert report[k] == v
+    assert not report["ok"]

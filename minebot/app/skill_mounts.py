@@ -1,17 +1,16 @@
-"""Skills mounted on plan-ladder items (agent-skills-v2-20261105.md §2.1).
+"""Skills mounted on plan-ladder items.
 
 A ladder item (a life-profile project) names Skills in ``skills``. The mounted
 set is the union of those names over the items on the ladder, in the order
 they were first mounted. A mount appends one conversation message carrying the
-Skill's full body; an unmount appends one line. History is never edited, and
+Skill's guidance with its template references; an unmount appends one line. History is never edited, and
 the instructions never carry a body, so a mount change costs no cached prefix.
 The compactor puts still-mounted bodies back after any part of the history it
 summarises (``context_compaction.py``).
 
-A ``delegate_work`` plan may carry ``skills`` too (dragon-unit-tests-20261030.md
-§6.y.22 item 2): they are mounted the same way while the plan runs, held by
-``plan:<activity id>``, and unmount when it ends unless a ladder item or
-another running plan still holds them. The caps cover everything mounted.
+The Skills of the first PLANNED_ITEMS live ladder items mount ahead
+(planned_mounts), wherever those items take the Body, as far as the caps
+leave room after the ladder and the plans.
 
 The Agent chooses every mount; the program only checks names and caps.
 """
@@ -26,9 +25,11 @@ from minebot.app.life_profile import (
     MAX_MOUNTED_SKILL_CHARS,
     MAX_MOUNTED_SKILLS,
     SkillMountError,
+    has_ways,
     mounted_skill_names,
     off_ladder,
 )
+from minebot.app.skills import _without_templates, skill_ladder_items
 from minebot.brain.context import skill_mounted_message, skill_unmounted_message
 
 
@@ -71,7 +72,7 @@ def skill_mount_check(source: _SkillSource) -> Callable[[list[str], list[str]], 
         chars = 0
         for name in mounted:
             document = _document(source, name)
-            chars += len(str(getattr(document, "body", "") or "")) if document is not None else 0
+            chars += len(_mounted_body(document)) if document is not None else 0
         if chars > MAX_MOUNTED_SKILL_CHARS:
             raise SkillMountError(
                 "skill_mount_chars_exceeded",
@@ -81,37 +82,68 @@ def skill_mount_check(source: _SkillSource) -> Callable[[list[str], list[str]], 
     return check
 
 
-PLAN_HOLDER_PREFIX = "plan:"
-
-
-def plan_holder(activity_id: str) -> str:
-    return f"{PLAN_HOLDER_PREFIX}{activity_id}"
-
-
-def merged_mounts(*groups: Iterable[tuple[str, str]]) -> list[tuple[str, str]]:
-    """One (name, holder) per Skill: the first holder in group order keeps it."""
-    held: dict[str, str] = {}
-    for group in groups:
-        for name, holder in group:
-            held.setdefault(str(name), str(holder))
-    return list(held.items())
-
-
 def ladder_mounts(projects: Iterable[Mapping[str, Any]],
-                  state_of: Callable[[Mapping[str, Any]], Mapping[str, Any]]) -> list[tuple[str, str]]:
-    """(name, item id) mounted by the items still on the ladder: waiting, running, set aside.
+                  state_of: Callable[[Mapping[str, Any]], Mapping[str, Any]],
+                  dimension: str | None = "overworld") -> list[tuple[str, str]]:
+    """(name, item id) mounted by the items still on the ladder, whatever their
+    run state, with the Body in this dimension (mounted_skill_names).
 
     An item that finished stays in ``projects`` until the Agent's next write;
     it is already off the ladder, as LADDER shows it, so its Skills unmount.
     """
+    return mounted_skill_names(_live(projects, state_of), dimension)
+
+
+def _live(projects: Iterable[Mapping[str, Any]],
+          state_of: Callable[[Mapping[str, Any]], Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    """The items still on the ladder, in ladder order."""
     live = []
     for item in projects:
         if not isinstance(item, Mapping):
             continue
-        run = state_of(item) if isinstance(item.get("work"), Mapping) else {}
+        run = state_of(item) if has_ways(item) else {}
         if off_ladder(item, run or {}) is None:
             live.append(item)
-    return mounted_skill_names(live)
+    return live
+
+
+def _mounted_body(document: Any) -> str:
+    body = str(getattr(document, "body", "") or "")
+    items = skill_ladder_items(body)
+    if not items:
+        return body
+    refs = ", ".join(f"{document.name}/{key}" for key in items)
+    return _without_templates(body).rstrip() + f"\n\nLadder templates for update_life_project: {refs}."
+
+
+def skill_chars(source: _SkillSource, name: str) -> int:
+    """The characters of a Skill's body as it would be mounted; 0 when it cannot be."""
+    document = _document(source, name)
+    return len(_mounted_body(document)) if document is not None else 0
+
+
+# The live ladder items whose Skills mount ahead of the Body (planned_mounts).
+PLANNED_ITEMS = 3
+
+
+def planned_mounts(projects: Iterable[Mapping[str, Any]],
+                   state_of: Callable[[Mapping[str, Any]], Mapping[str, Any]],
+                   held: Iterable[tuple[str, str]],
+                   chars_of: Callable[[str], int]) -> list[tuple[str, str]]:
+    """(name, item id) of the Skills the first PLANNED_ITEMS live ladder items hold, in any dimension,
+    as far as the caps leave room after what is held; a Skill that does not fit waits until its item's
+    dimension mounts it."""
+    names = {name for name, _holder in held}
+    chars = sum(chars_of(name) for name in names)
+    planned: list[tuple[str, str]] = []
+    for name, item_id in mounted_skill_names(_live(projects, state_of)[:PLANNED_ITEMS], None):
+        size = chars_of(name)
+        if name in names or len(names) >= MAX_MOUNTED_SKILLS or chars + size > MAX_MOUNTED_SKILL_CHARS:
+            continue
+        names.add(name)
+        chars += size
+        planned.append((name, item_id))
+    return planned
 
 
 class SkillMounts:
@@ -138,7 +170,7 @@ class SkillMounts:
             if announce:
                 self.deliver(skill_unmounted_message(name))
             self.emit("skill_unmounted", name=name, item_id=mount.item_id, chars=mount.chars,
-                      announced=announce, **_plan_fields(mount.item_id))
+                      announced=announce)
         for name, item_id in wanted:
             if name in self._mounted:
                 continue
@@ -146,15 +178,14 @@ class SkillMounts:
             if document is None or not getattr(document, "loadable", True):
                 # Checked when written; a Skill file that went away since is
                 # reported, never silently swapped.
-                self.emit("skill_mount_unavailable", name=name, item_id=item_id, **_plan_fields(item_id))
+                self.emit("skill_mount_unavailable", name=name, item_id=item_id)
                 continue
-            body = str(document.body)
+            body = _mounted_body(document)
             mount = Mount(name, item_id, skill_mounted_message(name, item_id, body), len(body))
             self._mounted[name] = mount
             if announce:
                 self.deliver(mount.text)
-            self.emit("skill_mounted", name=name, item_id=item_id, chars=mount.chars, announced=announce,
-                      **_plan_fields(item_id))
+            self.emit("skill_mounted", name=name, item_id=item_id, chars=mount.chars, announced=announce)
 
     def mounted(self) -> list[Mount]:
         return list(self._mounted.values())
@@ -167,12 +198,5 @@ class SkillMounts:
                 "mounted_skill_chars": sum(mount.chars for mount in self._mounted.values())}
 
 
-def _plan_fields(holder: str) -> dict[str, str]:
-    """Trace fields naming the plan that holds a mount, if a plan does."""
-    if str(holder).startswith(PLAN_HOLDER_PREFIX):
-        return {"holder": "plan", "plan_id": str(holder)[len(PLAN_HOLDER_PREFIX):]}
-    return {}
-
-
-__all__ = ["Mount", "PLAN_HOLDER_PREFIX", "SkillMounts", "ladder_mounts", "merged_mounts", "plan_holder",
-           "skill_mount_check"]
+__all__ = ["Mount", "SkillMounts", "ladder_mounts",
+           "planned_mounts", "skill_chars", "skill_mount_check"]

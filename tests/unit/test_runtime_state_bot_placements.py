@@ -45,6 +45,7 @@ class BotPlacementTests(unittest.TestCase):
             first = RuntimeStateStore(path)
             try:
                 observation = self.observe(store=first)
+                first.flush()  # the observation's deferred write, before this test edits the schema
                 first._connection.execute("DROP TABLE bot_placements")
                 first._connection.execute(
                     "UPDATE minebot_schema SET version = 20 WHERE singleton = 1"

@@ -1,25 +1,8 @@
-"""LifecycleController — owned seam ④: one ACTIVE entry, symmetric resume/yield.
+"""Control entry into ACTIVE and provide paired yield and resume transitions.
 
-The prior agent's root defect was **five back doors into ACTIVE** plus a
-**recovery asymmetry** (a stop side with no resume side, so a NaN/death recovery
-silently failed to continue the task). This controller pins exactly one entry
-into ACTIVE and makes yield/resume symmetric.
-
-```
-INIT → IDLE ↔ ACTIVE → YIELDED
-                ↕          ↓
-            INTERRUPTED → RESUMING
-                ↕
-            RECOVERING  (NaN / death / disconnect)
-```
-
-This is the **thin** version (``agent-layer-architecture.md`` §10): the FSM enum,
-the single-entry guard, and the resume/yield symmetry exist and are
-unit-testable. ``RECOVERING`` exposes the return-of-control hook; the strategic
-"should we continue?" call is the LLM's (yield-to-human, ``agent-loop.md``), not
-the controller's.
-
-Framework-agnostic: imports only the stdlib.
+After an interruption, invalid state, death or disconnect, recovery can
+return control through the same resume path. The Agent decides whether
+to continue the task.
 """
 
 from __future__ import annotations

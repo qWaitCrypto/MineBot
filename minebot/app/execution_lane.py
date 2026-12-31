@@ -1,8 +1,6 @@
 """Serialized Body execution lane and its typed failures.
 
-Extracted verbatim from ``app/runner.py`` (brain-cognitive-framework.md §12
-H1/B): the lane is spine machinery with no capability knowledge, so it reads
-and tests better beside the runner than inside it. Behavior is unchanged.
+Lane scheduling is independent of the capabilities of individual tools.
 
 One physical writer means one lane: every mutating tool call runs on this
 single worker thread, and cancellation is cooperative so a Body request can
@@ -33,6 +31,7 @@ class SerialExecutionLane:
     """Run synchronous Body work off-loop and serialize it per runtime."""
 
     def __init__(self, *, thread_name: str = "minebot-body") -> None:
+        self._thread_name = thread_name
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix=thread_name)
         self._control_executor = ThreadPoolExecutor(
             max_workers=1,
@@ -102,17 +101,26 @@ class SerialExecutionLane:
             raise
 
     def request_cancel(self, reason: str) -> int:
-        """Signal every running or queued callback without violating serialization."""
+        """Cancel every running or queued callback and retire its thread.
+
+        The cancelled callback unwinds on its own thread to its next
+        checkpoint; the next admitted callback starts on a fresh thread at
+        once instead of queueing behind that unwinding. Serialization of Body
+        writes holds through the claim generation: a retired callback's next
+        Body write is refused (registry.execute_tool, RealClientBody.execute).
+        """
 
         with self._lock:
             pending = list(self._futures.items())
-        cancellation_scope_count = sum(
-            not future.done() for future, _cancellation in pending
-        )
+            running = [future for future, _cancellation in pending if not future.done()]
+            if running and not self._closed:
+                retired = self._executor
+                self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix=self._thread_name)
+                retired.shutdown(wait=False)
         for future, cancellation in pending:
             cancellation.cancel(reason)
             future.cancel()
-        return cancellation_scope_count
+        return len(running)
 
     async def run_control(self, callback: Callable[..., Any], *args: object) -> Any:
         """Run an out-of-band Body control call that may preempt the writer."""

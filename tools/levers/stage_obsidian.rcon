@@ -1,0 +1,32 @@
+# Staged world for the obsidian route of collect_resource (item obsidian).
+# One rcon command per line; lines starting with # are notes. Replace BOT with
+# the Bot's player name (MINEBOT_REAL_BOT) before sending.
+#
+# The scene: a flat stone area at y 99 around x 1000, z 1000; a still 3x3 lava
+# pool (nine sources) one deep at x 1000..1002, z 1000..1002 on a stone floor; an
+# open 3x3 water pond 20 blocks east at x 1020..1022; the Bot 10 blocks west of
+# the pool with an empty bucket and a diamond pickaxe, and nothing else.
+#
+# Then ask for collect_resource {"item": "obsidian", "count": 9}. Expected: the
+# bucket fills at the pond (water_bucket +1), one pour from the pool's rim turns
+# the nine sources, the water is scooped back, nine obsidian are mined, and the
+# Bot ends with 9 obsidian and a water bucket, never having stood beside lava,
+# and no water is left on the floor around the pool.
+# A count of 10 ends with 9 and stopped_because no_safe_lava_source.
+# The fills need loaded chunks.
+forceload add 972 972 1030 1030
+time set 1000
+weather clear
+difficulty peaceful
+kill @e[type=item,x=1000,y=100,z=1000,distance=..64]
+fill 972 96 972 1030 99 1030 minecraft:stone
+fill 972 100 972 1030 104 1030 minecraft:air
+fill 972 105 972 1030 112 1030 minecraft:air
+fill 1000 99 1000 1002 99 1002 minecraft:lava
+fill 1020 99 1000 1022 99 1002 minecraft:water
+clear BOT
+effect clear BOT
+gamemode survival BOT
+tp BOT 990.5 100 1001.5 -90 0
+give BOT minecraft:bucket 1
+give BOT minecraft:diamond_pickaxe 1

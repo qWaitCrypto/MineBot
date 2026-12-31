@@ -8,7 +8,6 @@ from minebot.body.interaction_support import ensure_interaction_range
 from minebot.body.navigation import NavigationRunConfig, SERVER_GOAL_SET_LIMIT
 from minebot.body.use import UseTransactions
 from minebot.contract import Action, BodyState, Event, PerceptionResult, Result, ToolResult
-from minebot.game.governance import GovernancePolicy, Region
 from minebot.game.navigation import GoalComposite
 from tests.unit._body_batch_helper import batch_block_cells_from_blockat
 
@@ -95,6 +94,7 @@ class FakeInteractionBody:
         events=None,
         accepted=True,
         look_success=True,
+        after_use=None,
         handoff_terminal_receipt=None,
     ):
         self.entities = list(entities)
@@ -102,6 +102,7 @@ class FakeInteractionBody:
         self.states = list(states)
         self.accepted = accepted
         self.look_success = look_success
+        self.after_use = after_use
         self.handoff_terminal_receipt = handoff_terminal_receipt
         self.events = list(events or [])
         self.actions: list[Action] = []
@@ -165,6 +166,8 @@ class FakeInteractionBody:
 
     def execute(self, action: Action) -> Result:
         self.actions.append(action)
+        if action.name == 'useItem' and self.after_use is not None:
+            self.states = [self.after_use]
         return Result(
             id=action.id,
             bot="Bot1",
@@ -329,7 +332,7 @@ class InteractionRuntimeTests(unittest.TestCase):
     def test_open_door_look_target_lies_on_the_swung_panel(self):
         # The hinge is on the placer's left or right; the open panel lies
         # along that edge. Vanilla DoorBlock: facing north + left hinge ->
-        # x 0..3/16 (life-stage c3 aimed at x 0.9 and missed 20 times).
+        # x 0..3/16 (aiming at x 0.9 missed 20 times).
         pos = (2, 64, 0)
         expected = {
             ("east", "left"): (2.5, 64.5, 0.1), ("east", "right"): (2.5, 64.5, 0.9),
@@ -359,6 +362,55 @@ class InteractionRuntimeTests(unittest.TestCase):
 
         self.assertFalse(result.success)
         self.assertEqual(result.reason, "search_entity_not_found")
+
+    def test_watch_entity_aims_at_observed_target_and_returns_evidence(self):
+        body = FakeInteractionBody(
+            entities=[{"id": "e1", "type": "minecraft:enderman", "name": None,
+                       "pos": [8.0, 64.0, 0.0], "health": 40.0}],
+            block_states={}, states=[state_at((0, 64, 0))])
+        result = InteractionTransactions(body).watch_entity(
+            target_id="e1", hold_s=0, timeout_s=5)
+
+        self.assertTrue(result.success)
+        self.assertEqual(result.reason, "gaze_held")
+        self.assertEqual(result.metrics["target"]["id"], "e1")
+        self.assertEqual([action.name for action in body.actions], ["lookAt"])
+        self.assertEqual(body.actions[0].params["target"], [8.0, 65.0, 0.0])
+
+    def test_watch_reports_obstruction_and_observed_aggression_at_eye_height(self):
+        for sight, angry, reason in ((False, False, "gaze_obstructed"), (True, False, "aggression_not_observed"),
+                                     (True, True, "aggression_observed")):
+            body = FakeInteractionBody(entities=[{"id": "a", "type": "mob", "pos": [4, 64, 0], "eye_height": 2.55,
+                                                       "aggressive": angry, "in_sight": sight}],
+                                       block_states={}, states=[state_at((0, 64, 0))])
+            result = InteractionTransactions(body).watch_entity(target_id="a", hold_s=5 if angry else 0,
+                                                                  until_aggressive=True)
+            self.assertEqual(result.reason, reason)
+            self.assertEqual(result.success, angry)
+            self.assertEqual(result.metrics["distance_change"], 0)
+            self.assertEqual(body.actions[0].params["target"], [4, 66.55, 0])
+            self.assertEqual(len(body.actions), 1)
+
+    def test_watch_entity_distinguishes_visible_but_out_of_gaze_range(self):
+        body = FakeInteractionBody(
+            entities=[{"id": "e1", "type": "minecraft:enderman", "name": None,
+                       "pos": [65.0, 64.0, 0.0], "health": 40.0}],
+            block_states={}, states=[state_at((0, 64, 0))])
+        result = InteractionTransactions(body).watch_entity(
+            entity_types=("enderman",), hold_s=1, timeout_s=5)
+
+        self.assertFalse(result.success)
+        self.assertEqual(result.reason, "target_out_of_gaze_range")
+        self.assertEqual(result.metrics["gaze_range"], 64.0)
+        self.assertEqual(body.actions, [])
+
+    def test_watch_entity_reports_no_visible_target_without_claiming_search(self):
+        body = FakeInteractionBody(entities=[], block_states={}, states=[state_at((0, 64, 0))])
+        result = InteractionTransactions(body).watch_entity(entity_types=("enderman",), hold_s=0)
+
+        self.assertFalse(result.success)
+        self.assertEqual(result.reason, "entity_not_visible")
+        self.assertEqual(result.metrics["samples"], 0)
 
     def test_search_for_entity_requires_navigation_when_target_out_of_range(self):
         body = FakeInteractionBody(
@@ -642,14 +694,6 @@ class InteractionRuntimeTests(unittest.TestCase):
         self.assertEqual(len(goal.goals), SERVER_GOAL_SET_LIMIT)
         config = navigation_kwargs["config"]
         self.assertIsInstance(config, NavigationRunConfig)
-        self.assertFalse(config.allow_break)
-        self.assertEqual(config.max_break_steps, 0)
-        self.assertFalse(config.allow_place)
-        self.assertEqual(config.max_place_steps, 0)
-        self.assertFalse(config.allow_pillar)
-        self.assertEqual(config.max_pillar_steps, 0)
-        self.assertFalse(config.allow_downward)
-        self.assertEqual(config.max_downward_steps, 0)
         self.assertGreaterEqual(result.metrics["final_distance"], 2.0)
         self.assertLessEqual(result.metrics["final_distance"], 4.5)
 
@@ -781,10 +825,36 @@ class InteractionRuntimeTests(unittest.TestCase):
         body = FakeInteractionBody(entities=[], block_states={}, states=[state_at((0, 64, 0), sleeping=False)])
         runtime = InteractionTransactions(body)
 
-        result = runtime.go_to_bed(search_radius=8)
+        result = runtime.go_to_bed(search_radius=8, bed_intent='approach')
 
         self.assertFalse(result.success)
         self.assertEqual(result.reason, "bed_not_found")
+
+    def test_go_to_bed_not_found_says_the_box_it_read_whole(self):
+        body = FakeInteractionBody(entities=[], block_states={}, states=[state_at((10.7, 64, -3.2), sleeping=False)])
+
+        result = InteractionTransactions(body).go_to_bed(search_radius=64, bed_intent='approach')
+
+        self.assertEqual(result.reason, "bed_not_found")
+        self.assertEqual(result.metrics["searched_from"], [10, 64, -4])
+        self.assertEqual(result.metrics["y_radius"], 16)
+
+    def test_go_to_bed_not_found_past_unloaded_chunks_names_no_box(self):
+        class PartBody(FakeInteractionBody):
+            def perceive(self, scope, params):
+                found = super().perceive(scope, params)
+                if scope != "findBlocks":
+                    return found
+                return PerceptionResult(bot="Bot1", scope="findBlocks", type="perception", ok=True, complete=False,
+                                        data={"blocks": []}, uncertainty=[{"reason": "unloaded_boundary"}],
+                                        next=None, error=None)
+
+        body = PartBody(entities=[], block_states={}, states=[state_at((0, 64, 0), sleeping=False)])
+
+        result = InteractionTransactions(body).go_to_bed(search_radius=64, bed_intent='approach')
+
+        self.assertEqual(result.reason, "bed_not_found")
+        self.assertNotIn("searched_from", result.metrics)
 
     def test_go_to_bed_requires_navigation_when_bed_out_of_range(self):
         body = FakeInteractionBody(
@@ -808,7 +878,7 @@ class InteractionRuntimeTests(unittest.TestCase):
         )
         runtime = InteractionTransactions(body)
 
-        result = runtime.go_to_bed(search_radius=12)
+        result = runtime.go_to_bed(search_radius=12, bed_intent='approach')
 
         self.assertFalse(result.success)
         self.assertEqual(result.reason, "bed_navigation_missing")
@@ -832,16 +902,16 @@ class InteractionRuntimeTests(unittest.TestCase):
                 (8, 63, -1): ("minecraft:stone", "SOLID"),
             },
             states=[
-                state_at((0, 64, 0), sleeping=False),
-                state_at((0, 64, 0), sleeping=False),
-                state_at((5, 64, 0), sleeping=False),
-                state_at((5, 64, 0), sleeping=True),
+                state_at((0, 64, 0), sleeping=False, time=18000),
+                state_at((0, 64, 0), sleeping=False, time=18000),
+                state_at((5, 64, 0), sleeping=False, time=18000),
             ],
+            after_use=state_at((5, 64, 0), sleeping=True, time=18000),
         )
         navigator = FakeInteractionNavigator([ToolResult(success=True, reason="arrived", can_retry=False)])
         runtime = InteractionTransactions(body, navigator=navigator)
 
-        result = runtime.go_to_bed(search_radius=12)
+        result = runtime.go_to_bed(search_radius=12, night_skip_s=0)
 
         self.assertTrue(result.success)
         self.assertEqual(result.reason, "sleeping")
@@ -865,15 +935,15 @@ class InteractionRuntimeTests(unittest.TestCase):
         self.assertFalse(result.success)
         self.assertEqual(result.reason, "bed_not_entered")
 
-    def test_go_to_bed_reports_not_night_when_use_succeeds_outside_sleep_window(self):
+    def test_go_to_bed_reports_ticks_when_use_is_just_before_sleep_window(self):
         body = FakeInteractionBody(
             entities=[],
             block_states={
                 (2, 64, 0): ("minecraft:red_bed", "SOLID"),
             },
             states=[
-                state_at((0, 64, 0), sleeping=False, time=6000),
-                state_at((0, 64, 0), sleeping=False, time=6000),
+                state_at((0, 64, 0), sleeping=False, time=12540),
+                state_at((0, 64, 0), sleeping=False, time=12540),
             ],
         )
         runtime = InteractionTransactions(body)
@@ -882,6 +952,60 @@ class InteractionRuntimeTests(unittest.TestCase):
 
         self.assertFalse(result.success)
         self.assertEqual(result.reason, "bed_not_night")
+        self.assertEqual(result.metrics["ticks_to_sleep"], 2)
+        self.assertIn("2 ticks", result.metrics["deciding_fact"])
+
+    def test_go_to_bed_does_not_call_a_failed_click_daytime(self):
+        body = FakeInteractionBody(
+            entities=[],
+            block_states={(2, 64, 0): ("minecraft:red_bed", "SOLID")},
+            states=[state_at((0, 64, 0), sleeping=False, time=12540),
+                    state_at((0, 64, 0), sleeping=False, time=12540)],
+        )
+        runtime = InteractionTransactions(body)
+        runtime._use_empty_hand = lambda **_kwargs: ToolResult(False, "click_rejected", True)
+
+        result = runtime.go_to_bed(search_radius=8, bed_intent="set_spawn")
+
+        assert result.reason == "bed_use_failed:click_rejected"
+        assert "ticks_to_sleep" not in result.metrics
+
+
+    def test_go_to_bed_records_respawn_point_even_when_sleep_does_not_happen(self):
+        class Said(FakeInteractionBody):
+            seen = {"seq": 1, "key": "block.minecraft.set_spawn"}
+
+            def get_reflex_facts(self):
+                return {"spawn_message": dict(self.seen)}
+
+            def perceive_use(self):
+                self.seen = {"seq": 2, "key": "block.minecraft.set_spawn", "pos": [2, 64, 0]}
+
+        body = Said(
+            entities=[],
+            block_states={(2, 64, 0): ("minecraft:red_bed", "SOLID")},
+            states=[
+                state_at((0, 64, 0), sleeping=False, time=6000),
+                state_at((0, 64, 0), sleeping=False, time=6000),
+            ],
+        )
+        runtime = InteractionTransactions(body)
+        original = runtime._use_empty_hand
+
+        def use(**kwargs):
+            result = original(**kwargs)
+            body.perceive_use()
+            return result
+
+        runtime._use_empty_hand = use
+
+        result = runtime.go_to_bed(search_radius=8, bed_intent="set_spawn")
+
+        self.assertTrue(result.success)
+        self.assertEqual(result.reason, "spawn_set")
+        self.assertIs(result.metrics["spawn_set"], True)
+        self.assertIs(result.metrics["slept"], False)
+
 
     def test_go_to_bed_reports_occupied_when_bed_stays_occupied_at_night(self):
         body = FakeInteractionBody(
@@ -940,6 +1064,32 @@ class InteractionRuntimeTests(unittest.TestCase):
         find_blocks_calls = [params for scope, params in body.perceptions if scope == "findBlocks"]
         self.assertGreaterEqual(len(find_blocks_calls), 2)
         self.assertTrue(all(isinstance(call["type"], str) for call in find_blocks_calls))
+
+    def test_a_clear_bed_already_in_reach_needs_no_walk(self):
+        body = FakeInteractionBody(entities=[], block_states={
+            (0, 64, 0): ("white_bed", "SOLID", {"part": "foot", "facing": "west"}),
+            (-1, 64, 0): ("white_bed", "SOLID", {"part": "head", "facing": "west"}),
+            (1, 64, 0): ("dirt", "SOLID"),
+        }, states=[state_at((1.44, 65.0, .7), time=6000)])
+        nav = FakeInteractionNavigator([])
+        result = InteractionTransactions(body, navigator=nav).go_to_bed(bed_intent="approach")
+        self.assertTrue(result.success)
+        self.assertEqual(nav.calls, [])
+        self.assertFalse(result.metrics["approach"]["navigated"])
+
+    def test_bed_approach_keeps_both_halves_out_of_the_stands_and_path_breaks(self):
+        for start in ((-6.5, 64, .5), (6.5, 64, .5)):
+            body = FakeInteractionBody(entities=[], block_states={
+                (0, 64, 0): ("white_bed", "SOLID", {"part": "foot", "facing": "west"}),
+                (-1, 64, 0): ("white_bed", "SOLID", {"part": "head", "facing": "west"}),
+            }, states=[state_at(start, time=6000)])
+            nav = FakeInteractionNavigator([ToolResult(False, "no_route_found", False)])
+            result = InteractionTransactions(body, navigator=nav).go_to_bed(search_radius=12, bed_intent="approach")
+            self.assertFalse(result.success)
+            expected = {(0, 64, 0), (-1, 64, 0)}
+            self.assertEqual(set(nav.calls[0][1]["config"].protect_blocks), expected)
+            for step in result.metrics["attempts"]:
+                self.assertTrue(expected.isdisjoint(map(tuple, step["goals"])))
 
     def test_go_to_bed_looks_at_bed_head_when_target_is_foot(self):
         body = FakeInteractionBody(
@@ -1041,23 +1191,6 @@ class InteractionRuntimeTests(unittest.TestCase):
         self.assertEqual(use.calls[0]["expected_block_types"], ("oak_door",))
         self.assertEqual(use.calls[0]["look_target"], (2.5, 64.5, 0.5))
         self.assertIsNone(use.calls[0]["navigation_arrival_radius"])
-
-    def test_open_openable_respects_governance_protection(self):
-        body = FakeInteractionBody(
-            entities=[],
-            block_states={(2, 64, 0): ("minecraft:oak_door", "SOLID")},
-            states=[state_at((0, 64, 0))],
-        )
-        policy = GovernancePolicy(protected_regions=[Region("base", (0, 0, -1), (5, 100, 1))])
-        use = FakeUseTransaction(ToolResult(success=True, reason="completed", can_retry=False))
-        runtime = InteractionTransactions(body, use=use, governance=policy)
-
-        result = runtime.open_openable(pos=(2, 64, 0))
-
-        self.assertFalse(result.success)
-        self.assertEqual(result.reason, "openable_denied")
-        self.assertEqual(result.metrics["legality"]["reason"], "protected_region")
-        self.assertEqual(use.calls, [])
 
     def test_open_openable_uses_gate_center_look_target(self):
         body = FakeInteractionBody(
@@ -1177,23 +1310,6 @@ class InteractionRuntimeTests(unittest.TestCase):
         self.assertEqual(use.calls[0]["item"], "minecraft:diamond_hoe")
         self.assertEqual(use.calls[0]["expected_block_types"], ("farmland",))
 
-    def test_till_farmland_respects_governance_protection(self):
-        body = FakeInteractionBody(
-            entities=[],
-            block_states={(2, 64, 0): ("minecraft:dirt", "SOLID")},
-            states=[state_at((0, 64, 0))],
-        )
-        policy = GovernancePolicy()
-        use = FakeUseTransaction(ToolResult(success=True, reason="completed", can_retry=False))
-        runtime = InteractionTransactions(body, use=use, governance=policy)
-
-        result = runtime.till_farmland(hoe_item="minecraft:diamond_hoe", pos=(2, 64, 0))
-
-        self.assertFalse(result.success)
-        self.assertEqual(result.reason, "till_denied")
-        self.assertEqual(result.metrics["legality"]["reason"], "unknown_provenance")
-        self.assertEqual(use.calls, [])
-
     def test_sow_crop_rejects_non_farmland_target(self):
         body = FakeInteractionBody(
             entities=[],
@@ -1241,25 +1357,6 @@ class InteractionRuntimeTests(unittest.TestCase):
         self.assertEqual(result.reason, "sown")
         self.assertEqual(result.metrics["target"], {"pos": [2, 64, 0], "type": "farmland", "properties": {"moisture": "7"}})
         self.assertEqual(result.metrics["observe_pos"], [2, 65, 0])
-
-    def test_sow_crop_respects_governance_protection(self):
-        body = FakeInteractionBody(
-            entities=[],
-            block_states={
-                (2, 64, 0): ("minecraft:farmland", "SOLID", {"moisture": "7"}),
-                (2, 65, 0): ("minecraft:air", "CLEAR"),
-            },
-            states=[state_at((0, 64, 0))],
-        )
-        policy = GovernancePolicy()
-        use = UseTransactions(body)
-        runtime = InteractionTransactions(body, use=use, governance=policy)
-
-        result = runtime.sow_crop(seed_item="minecraft:wheat_seeds", farmland_pos=(2, 64, 0))
-
-        self.assertFalse(result.success)
-        self.assertEqual(result.reason, "sow_denied")
-        self.assertEqual(result.metrics["legality"]["reason"], "unknown_provenance")
 
     def test_activate_switch_reports_not_found(self):
         body = FakeInteractionBody(entities=[], block_states={}, states=[state_at((0, 64, 0))])
@@ -1318,8 +1415,8 @@ class InteractionRuntimeTests(unittest.TestCase):
         self.assertIn((1, 64, 0), stands)
 
     def test_a_source_under_a_two_block_bank_is_reached_from_the_bank(self):
-        """eval-20261020-m1 run-2: an empty bucket at river water two blocks
-        under the bank top found no stand (use_no_stand_point 10 times)."""
+        """An empty bucket at river water two blocks under the bank top found
+        no stand (use_no_stand_point again and again)."""
         water = (0, 62, 0)
         body = FakeInteractionBody(
             entities=[],
@@ -1340,6 +1437,34 @@ class InteractionRuntimeTests(unittest.TestCase):
         )
         self.assertEqual(len(goals), 1)
         self.assertNotEqual(getattr(result, "reason", None), "use_no_stand_point")
+
+    def test_a_block_set_in_rock_is_reached_from_a_stand_dug_beside_it(self):
+        """A furnace placed in the wall of a one-wide shaft had nothing beside it to
+        stand on: furnace_no_stand_point again and again. A player digs in beside it."""
+        target = (0, 64, 0)
+        rock = {(x, y, z): ("minecraft:stone", "SOLID")
+                for x in range(-3, 4) for y in range(56, 72) for z in range(-3, 4)}
+        for y in range(56, 72):
+            rock[(-1, y, 0)] = ("minecraft:air", "CLEAR")
+        rock[target] = ("minecraft:furnace", "SOLID")
+        body = FakeInteractionBody(entities=[], block_states=rock, states=[state_at((-0.5, 50, 0.5))])
+        goals = []
+
+        class Navigator:
+            def navigate_to(self, goal, **_kwargs):
+                goals.append(goal)
+                return ToolResult(False, "navigation_test_stop", True)
+
+        result = ensure_interaction_range(
+            body, Navigator(), target, timeout_s=1.0,
+            missing_reason="furnace_navigation_missing", failure_prefix="furnace_navigation_failed",
+            no_stand_reason="furnace_no_stand_point",
+        )
+        self.assertEqual(result.reason, "furnace_navigation_failed:navigation_test_stop")
+        self.assertEqual(len(goals), 1)
+        stands = {child.pos for child in goals[0].goals}
+        self.assertIn((1, 64, 0), stands)
+        self.assertNotIn((-1, 64, 0), stands)
 
     def test_ensure_interaction_range_accepts_current_valid_stand_without_navigation(self):
         body = FakeInteractionBody(
@@ -1419,23 +1544,6 @@ class InteractionRuntimeTests(unittest.TestCase):
         self.assertEqual(use.calls[0]["expected_properties"]["powered"], "true")
         self.assertEqual(use.calls[0]["look_target"], (2.5, 64.5, 0.5))
         self.assertEqual(use.calls[0]["navigation_arrival_radius"], 0.25)
-
-    def test_activate_switch_respects_governance_protection(self):
-        body = FakeInteractionBody(
-            entities=[],
-            block_states={(2, 64, 0): ("minecraft:lever", "SOLID", {"powered": "false", "face": "wall"})},
-            states=[state_at((0, 64, 0))],
-        )
-        policy = GovernancePolicy()
-        use = FakeUseTransaction(ToolResult(success=True, reason="completed", can_retry=False))
-        runtime = InteractionTransactions(body, use=use, governance=policy)
-
-        result = runtime.activate_switch(pos=(2, 64, 0))
-
-        self.assertFalse(result.success)
-        self.assertEqual(result.reason, "switch_denied")
-        self.assertEqual(result.metrics["legality"]["reason"], "unknown_provenance")
-        self.assertEqual(use.calls, [])
 
     def test_deactivate_switch_reports_already_unpowered(self):
         body = FakeInteractionBody(
@@ -1536,23 +1644,6 @@ class InteractionRuntimeTests(unittest.TestCase):
         self.assertTrue(result.can_retry)
         self.assertTrue(result.metrics["waited_for_release"])
 
-    def test_deactivate_switch_respects_governance_protection(self):
-        body = FakeInteractionBody(
-            entities=[],
-            block_states={(2, 64, 0): ("minecraft:lever", "SOLID", {"powered": "true", "face": "wall"})},
-            states=[state_at((0, 64, 0))],
-        )
-        policy = GovernancePolicy()
-        use = FakeUseTransaction(ToolResult(success=True, reason="completed", can_retry=False))
-        runtime = InteractionTransactions(body, use=use, governance=policy)
-
-        result = runtime.deactivate_switch(pos=(2, 64, 0))
-
-        self.assertFalse(result.success)
-        self.assertEqual(result.reason, "switch_denied")
-        self.assertEqual(result.metrics["legality"]["reason"], "unknown_provenance")
-        self.assertEqual(use.calls, [])
-
     def test_harvest_and_resow_requires_farmland(self):
         body = FakeInteractionBody(
             entities=[],
@@ -1637,26 +1728,6 @@ class InteractionRuntimeTests(unittest.TestCase):
         self.assertEqual(result.metrics["harvest"]["reason"], "collected")
         self.assertEqual(result.metrics["resow"]["reason"], "sown")
 
-    def test_harvest_and_resow_respects_governance_protection(self):
-        body = FakeInteractionBody(
-            entities=[],
-            block_states={
-                (2, 64, 0): ("minecraft:farmland", "SOLID", {"moisture": "7"}),
-                (2, 65, 0): ("minecraft:wheat", "SOLID", {"age": "7"}),
-            },
-            states=[state_at((0, 64, 0))],
-        )
-        policy = GovernancePolicy()
-        work = FakeWorkTransaction(ToolResult(success=True, reason="collected", can_retry=False))
-        runtime = InteractionTransactions(body, work=work, governance=policy)
-
-        result = runtime.harvest_and_resow(farmland_pos=(2, 64, 0))
-
-        self.assertFalse(result.success)
-        self.assertEqual(result.reason, "harvest_denied")
-        self.assertEqual(result.metrics["legality"]["reason"], "unknown_provenance")
-        self.assertEqual(work.calls, [])
-
     def test_harvest_and_resow_surfaces_resow_failure_truthfully(self):
         body = FakeInteractionBody(
             entities=[],
@@ -1697,6 +1768,20 @@ class InteractionRuntimeTests(unittest.TestCase):
         self.assertFalse(result.success)
         self.assertEqual(result.reason, "receiver_not_found")
         self.assertEqual(inventory.calls, [])
+
+    def test_handoff_rechecks_a_receiver_who_walked_away(self):
+        class MovingReceiver(FakeInteractionBody):
+            def perceive(self, scope, params):
+                result = super().perceive(scope, params)
+                if scope == "nearbyEntities":
+                    self.entities = [player_entity(pos=(8.0, 64.0, 0.0), dist2=64.0)]
+                return result
+
+        body = MovingReceiver(entities=[player_entity(pos=(2.0, 64.0, 0.0), dist2=4.0)],
+                              block_states={}, states=[state_at((0, 64, 0))])
+        result = InteractionTransactions(body).give_player(receiver_name="Receiver", item="diamond", count=1)
+        self.assertEqual(result.reason, "receiver_navigation_missing")
+        self.assertFalse(body.actions)
 
     def test_give_player_requires_navigation_when_receiver_out_of_range(self):
         body = FakeInteractionBody(
@@ -1915,3 +2000,89 @@ class InteractionRuntimeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_use_approach_refuses_a_route_that_digs_beyond_its_allowance_naming_the_target():
+    target = (-227, 56, -35)
+    shaft = [[-228, y, -35] for y in range(70, 56, -1)]
+    navigator = FakeInteractionNavigator([ToolResult(False, "dig_needed", True, metrics={
+        "navigation": {"dig_needed": {"count": 14, "allowed": 2, "straight_down": True, "cells": shaft}}})])
+
+    class Far:
+        def get_state(self):
+            return state_at((-227.5, 71, -35.5))
+
+    result = ensure_interaction_range(
+        Far(), navigator, target, timeout_s=5, missing_reason="use_navigation_missing",
+        failure_prefix="use_navigation_failed", no_stand_reason="use_no_stand_point",
+        stand_points=[(-228, 57, -35), (-226, 57, -35)])
+
+    assert navigator.calls[0][1]["config"].max_dig == 2
+    assert navigator.calls[0][1]["config"].protect_blocks == (target,)
+    assert result.success is False
+    assert result.reason == "use_navigation_failed:dig_needed"
+    assert result.can_retry is False
+    assert result.metrics["target"] == [-227, 56, -35]
+    assert result.metrics["dig_needed"]["count"] == 14
+    assert result.metrics["dig_needed"]["straight_down"] is True
+    assert result.metrics["dig_needed"]["cells"][0] == "-228,70,-35"
+    assert "digging 14 blocks" in result.next_suggestion and "-227,56,-35" in result.next_suggestion
+    # The stand it walked for is said with the cells, so the dig can be the Agent's own walk there.
+    assert result.metrics["stand_target"] in ([-228, 57, -35], [-226, 57, -35])
+    assert ",".join(map(str, result.metrics["stand_target"])) in result.next_suggestion
+    assert "move_to has no such approach limit" in result.next_suggestion
+    assert "No interaction was sent" in result.next_suggestion
+    assert "through an opening" in result.next_suggestion
+
+
+def test_watch_program_receipt_distinguishes_closing_from_aggression():
+    from minebot.app.body_capability_tools import _watch_entity_tool
+    from minebot.app.body_program import Result as ProgramResult
+    from minebot.app.runner import _model_tool_payload
+
+    class Closing(FakeInteractionBody):
+        def perceive(self, scope, params):
+            if scope == "nearbyEntities" and self.actions:
+                self.entities = [{"id": "b", "type": "mob", "pos": [1, 64, 0]},
+                                 {"id": "a", "type": "mob", "pos": [3, 64, 0], "aggressive": True, "in_sight": True}]
+            return super().perceive(scope, params)
+
+    body = Closing(entities=[{"id": "a", "type": "mob", "pos": [6, 64, 0], "aggressive": False, "in_sight": True}],
+                   block_states={}, states=[state_at((0, 64, 0))])
+    tool = _watch_entity_tool(InteractionTransactions(body))
+    raw = tool.callable({"entity_types": ["mob"], "until_aggressive": True, "hold_s": 1}).to_payload()
+    shown = _model_tool_payload("watch_entity", raw, trace_ref="watch", projector=tool.projector)
+    report = ProgramResult.from_payload("watch_entity", shown).report()
+    assert report["target"]["id"] == "a" and report["first_target"]["aggressive"] is False
+    assert report["aggressive"] and report["distance_change"] == -3
+
+
+def test_watch_counts_only_elapsed_gaze_under_outer_deadline():
+    from types import SimpleNamespace
+
+    body = FakeInteractionBody(entities=[{"id": "a", "pos": [6, 64, 0], "type": "mob"}],
+                               block_states={}, states=[state_at((0, 64, 0))])
+    now = [0.]
+    clock = SimpleNamespace(monotonic=lambda: now[0], sleep=lambda s: now.__setitem__(0, now[0] + s))
+    with patch("minebot.body.interaction.time", clock), patch(
+            "minebot.body.interaction.remaining_s", lambda limit=15: min(limit, 8 - now[0])):
+        result = InteractionTransactions(body).watch_entity(target_id="a", timeout_s=15, hold_s=5)
+    assert result.success and now[0] == result.metrics["hold_s"] == 5
+
+
+def test_search_keeps_the_original_entity_when_another_one_moves_closer():
+    first = {"id": "a", "pos": [2, 64, 0], "type": "sheep"}
+    other = {"id": "b", "pos": [1, 64, 0], "type": "sheep"}
+    body = SequencedEntityBody(entity_batches=[[first], [other, first]], block_states={},
+                               states=[state_at((0, 64, 0))])
+    result = InteractionTransactions(body).search_for_entity(entity_types=("sheep",))
+    assert result.success and result.metrics["target"]["id"] == "a"
+
+
+def test_search_zero_vertical_tolerance_does_not_accept_a_target_one_level_up():
+    from minebot.app.body_capability_tools import _search_for_entity_tool
+    body = FakeInteractionBody(entities=[{"id": "a", "pos": [2, 65, 0], "type": "sheep"}],
+                               block_states={}, states=[state_at((0, 64, 0))])
+    search = _search_for_entity_tool(InteractionTransactions(body)).callable
+    assert search({"entity_types": ["sheep"]}).success
+    assert search({"entity_types": ["sheep"], "vertical_tolerance": 0}).reason == "search_entity_navigation_missing"

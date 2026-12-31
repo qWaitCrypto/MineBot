@@ -12,6 +12,7 @@ is used for each variant, so the only difference between rows is the layout.
              CURRENT_CONTEXT item that changes every step
     plain    no trailing item: the previous request is a pure prefix
     keyed    live layout with prompt_cache_key set
+    dev      live layout with the trailing item sent as a developer message
 
     $ python tools/cache_ab_probe.py --env-file ~/.config/minebot/provider-xxx.env \
           --history /path/to/conversation_items.json [--steps 5] [--variants repeat,live,plain,keyed]
@@ -104,6 +105,8 @@ async def run_variant(client, model, variant, history, steps, effort) -> list[tu
             items = [*history, fixed_context]
         elif variant == "plain":
             items = [*history, begin, *generated]
+        elif variant == "dev":
+            items = [*history, *generated, {**context_item(step), "role": "developer"}]
         else:  # live, keyed
             items = [*history, *generated, context_item(step)]
         out, tokens, cached = await one(client, model, items, key=key, effort=effort)
@@ -123,7 +126,7 @@ async def main() -> None:
     parser.add_argument("--history", required=True, help="JSON list of conversation items")
     parser.add_argument("--steps", type=int, default=5)
     parser.add_argument("--chars", type=int, default=90_000)
-    parser.add_argument("--variants", default="repeat,live,plain,keyed")
+    parser.add_argument("--variants", default="repeat,live,plain,keyed,dev")
     parser.add_argument("--effort", default="low")
     args = parser.parse_args()
 

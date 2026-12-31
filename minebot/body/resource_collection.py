@@ -12,7 +12,6 @@ from minebot.body.block_approach import (
 )
 from minebot.body.block_work import (
     BlockWork,
-    _governance_needs_inspection,
     _mining_reach_distance,
     _mining_stand_sort_key,
 )
@@ -26,32 +25,28 @@ from minebot.body.navigation import (
     NavigationRunConfig,
     NavigationTransactions,
     dry_land_navigation_config,
-    governed_mobility_navigation_config,
-    navigation_governed_mobility_upgrade_reason,
-    navigation_governed_mobility_upgrade_allowed,
+    aquatic_navigation_config,
+    navigation_swim_upgrade_reason,
+    navigation_swim_upgrade_allowed,
     load_limited_navigation_config,
-    navigation_surface_egress_fallback_allowed,
     navigation_zero_progress,
 )
 from minebot.body.reach import ReachIntent, block_reach_domains, round_robin_reach_goals
 from minebot.body.world_read import read_block_facts
 from minebot.contract import (
     Body,
-    BreakContext,
     Position,
     ToolResult,
-    governance_confirmation_from,
     is_candidate_skip,
 )
-from minebot.game.navigation import GoalComposite, GoalNear
+from minebot.game.navigation import NAVIGATION_INTERRUPTED, GoalComposite, GoalNear
 
 
 DesignatedCollector = Callable[
     [Position, str, tuple[str, ...], int, float],
     ToolResult,
 ]
-BoundedMobilityEgress = Callable[[float, int], ToolResult]
-BoundedVerticalDescent = Callable[[int, float, int], ToolResult]
+VerticalDescent = Callable[[int, float], ToolResult]
 
 
 @dataclass(frozen=True)
@@ -72,6 +67,8 @@ class ResourceCollectionConfig:
     avoid: tuple[Position, ...] = ()
     # Try again the targets that proved unreachable earlier in this task.
     retry_unreachable: bool = False
+    # A scope's box ({"lo": [x, y, z], "hi": [x, y, z]}): only the cells inside it are collected.
+    within: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -92,8 +89,7 @@ class ResourceCollectionTransactions:
         work: BlockWork,
         *,
         mobility_egress: Callable[[float], ToolResult] | None = None,
-        bounded_mobility_egress: BoundedMobilityEgress | None = None,
-        bounded_vertical_descent: BoundedVerticalDescent | None = None,
+        vertical_descent: VerticalDescent | None = None,
         designated_collector: DesignatedCollector | None = None,
         batch_collector: Callable[..., ToolResult | None] | None = None,
     ) -> None:
@@ -101,8 +97,7 @@ class ResourceCollectionTransactions:
         self.navigator = navigator
         self.work = work
         self.mobility_egress = mobility_egress
-        self.bounded_mobility_egress = bounded_mobility_egress
-        self.bounded_vertical_descent = bounded_vertical_descent
+        self.vertical_descent = vertical_descent
         self.designated_collector = designated_collector
         self.batch_collector = batch_collector
 
@@ -164,7 +159,6 @@ class ResourceCollectionTransactions:
         planning_admitted: set[Position] = set()
         mutation_attempts = 0
         candidate_blacklist: set[Position] = set()
-        navigation_mutation_blacklist: set[Position] = set()
         # Some failures invalidate only the exact target that was attempted.
         # Keep those separate from the spatial-cluster blacklist used for
         # route/stand failures so an occluded block does not erase a viable
@@ -174,13 +168,11 @@ class ResourceCollectionTransactions:
         attempts: list[dict[str, object]] = []
         searches: list[dict[str, object]] = []
         navigation_failures: list[str] = []
-        inspection_candidates: list[dict[str, object]] = []
         mobility_egress_attempted = False
         vertical_descent_attempted = False
         pending_targets: tuple[NearbyBlockTarget, ...] = ()
         tree_pending_targets: tuple[NearbyBlockTarget, ...] = ()
         tree_retargets_discovered = 0
-        initial_egress: dict[str, object] | None = None
         search_resume_cursors: dict[str, object | None] | None = None
 
         def reconcile_collected(reported_delta: int = 0) -> int:
@@ -198,85 +190,9 @@ class ResourceCollectionTransactions:
 
         def terminal(**kwargs: object) -> ToolResult:
             return self._terminal(
-                initial_egress=initial_egress,
                 planning_admitted=planning_admitted,
                 **kwargs,
             )
-
-        dry_egress = self.work.egress_to_dry(timeout_s=cfg.segment_timeout_s)
-        if not dry_egress.success:
-            initial_egress = {"dry": dry_egress.to_payload()}
-            surface_recovery_allowed = (
-                dry_egress.reason == "dry_egress_not_liquid"
-                or navigation_surface_egress_fallback_allowed(dry_egress.reason)
-            )
-            if self.bounded_mobility_egress is not None and surface_recovery_allowed:
-                mobility_egress = self.bounded_mobility_egress(
-                    cfg.segment_timeout_s,
-                    cfg.mutation_budget - mutation_attempts,
-                )
-                mutation_attempts += _reported_mutations(mobility_egress)
-                mobility_egress_attempted = True
-                initial_egress["mobility"] = mobility_egress.to_payload()
-                if mobility_egress.success:
-                    initial_egress["selected_profile"] = "bounded_vertical_egress"
-                else:
-                    return terminal(
-                        success=False,
-                        reason=f"resource_{dry_egress.reason}",
-                        can_retry=dry_egress.can_retry,
-                        block_types=normalized_blocks,
-                        expected_drops=normalized_drops,
-                        remaining_count=remaining_count,
-                        collected=collected,
-                        candidate_blacklist=candidate_blacklist,
-                        patch_blacklist=patch_blacklist,
-                        attempts=attempts,
-                        searches=searches,
-                        config=cfg,
-                        started=started,
-                        last_failure=initial_egress,
-                    )
-            elif self.mobility_egress is not None and surface_recovery_allowed:
-                mobility_egress = self.mobility_egress(cfg.segment_timeout_s)
-                mobility_egress_attempted = True
-                initial_egress["mobility"] = mobility_egress.to_payload()
-                if mobility_egress.success:
-                    initial_egress["selected_profile"] = "governed_mobility"
-                else:
-                    return terminal(
-                        success=False,
-                        reason=f"resource_{dry_egress.reason}",
-                        can_retry=dry_egress.can_retry,
-                        block_types=normalized_blocks,
-                        expected_drops=normalized_drops,
-                        remaining_count=remaining_count,
-                        collected=collected,
-                        candidate_blacklist=candidate_blacklist,
-                        patch_blacklist=patch_blacklist,
-                        attempts=attempts,
-                        searches=searches,
-                        config=cfg,
-                        started=started,
-                        last_failure=initial_egress,
-                    )
-            else:
-                return terminal(
-                    success=False,
-                    reason=f"resource_{dry_egress.reason}",
-                    can_retry=dry_egress.can_retry,
-                    block_types=normalized_blocks,
-                    expected_drops=normalized_drops,
-                    remaining_count=remaining_count,
-                    collected=collected,
-                    candidate_blacklist=candidate_blacklist,
-                    patch_blacklist=patch_blacklist,
-                    attempts=attempts,
-                    searches=searches,
-                    config=cfg,
-                    started=started,
-                    last_failure=dry_egress.to_payload(),
-                )
 
         while collected < remaining_count:
             if output_window_exhausted():
@@ -330,13 +246,7 @@ class ResourceCollectionTransactions:
                     (not pending_targets and not tree_pending_targets)
                     or search.reason != "resource_candidates_not_found"
                 ):
-                    reason = (
-                        "needs_inspection"
-                        if inspection_candidates and search.reason == "resource_candidates_not_found"
-                        else "resource_domain_partial_exhausted"
-                        if collected > 0
-                        else search.reason
-                    )
+                    reason = "resource_domain_partial_exhausted" if collected > 0 else search.reason
                     return terminal(
                         success=False,
                         reason=reason,
@@ -352,7 +262,6 @@ class ResourceCollectionTransactions:
                         config=cfg,
                         started=started,
                         last_failure=search.to_payload(),
-                        inspection_candidates=inspection_candidates,
                     )
                 search = NearbyBlockSearch(
                     targets=[],
@@ -424,7 +333,6 @@ class ResourceCollectionTransactions:
                     else "resource_candidate_domain_exhausted",
                     navigation_failures=navigation_failures,
                     mutation_attempts=mutation_attempts,
-                    inspection_pending=bool(inspection_candidates),
                 )
                 return terminal(
                     success=False,
@@ -441,7 +349,6 @@ class ResourceCollectionTransactions:
                     config=cfg,
                     started=started,
                     navigation_failures=navigation_failures,
-                    inspection_candidates=inspection_candidates,
                 )
 
             domain = _build_stand_domain(self.body, active, max_goals=cfg.max_goals)
@@ -473,10 +380,6 @@ class ResourceCollectionTransactions:
                 replace(
                     NavigationRunConfig(),
                     segment_timeout_s=cfg.segment_timeout_s,
-                    max_break_steps=min(
-                        self.work.MINE_APPROACH_MAX_BREAK_STEPS,
-                        cfg.mutation_budget - mutation_attempts,
-                    ),
                 )
             )
             navigation_budget = _candidate_navigation_budget(
@@ -496,12 +399,9 @@ class ResourceCollectionTransactions:
             )
             nav_config = dry_land_navigation_config(nav_base_config)
             before_navigation = self.body.get_state().pos
-            navigation_mutation_blacklist_before = set(navigation_mutation_blacklist)
             navigation = self.navigator.navigate_to(
                 goal,
-                break_context=BreakContext.COLLECT_APPROACH,
                 config=nav_config,
-                mutation_blacklist=navigation_mutation_blacklist,
                 continuation_check=navigation_continuation_check,
             )
             after_navigation = self.body.get_state().pos
@@ -519,12 +419,6 @@ class ResourceCollectionTransactions:
                 "navigation_time_slice_s": navigation_slice_s,
                 "navigation_candidate_wall_s": navigation_budget["candidate_wall_s"],
                 "navigation_max_segments": navigation_budget["max_segments"],
-                "navigation_mutation_blacklist_before": [
-                    list(pos) for pos in sorted(navigation_mutation_blacklist_before)
-                ],
-                "navigation_mutation_blacklist_after": [
-                    list(pos) for pos in sorted(navigation_mutation_blacklist)
-                ],
             }
 
             trigger_zero_progress = navigation_zero_progress(
@@ -534,26 +428,23 @@ class ResourceCollectionTransactions:
             )
             if (
                 not navigation.success
-                and navigation_governed_mobility_upgrade_allowed(
+                and navigation_swim_upgrade_allowed(
                     navigation,
                     before_navigation,
                     after_navigation,
                 )
             ):
-                fallback_config = governed_mobility_navigation_config(nav_base_config)
+                fallback_config = aquatic_navigation_config(nav_base_config)
                 fallback_before = self.body.get_state().pos
-                fallback_mutation_blacklist_before = set(navigation_mutation_blacklist)
                 fallback = self.navigator.navigate_to(
                     goal,
-                    break_context=BreakContext.COLLECT_APPROACH,
                     config=fallback_config,
-                    mutation_blacklist=navigation_mutation_blacklist,
                     continuation_check=navigation_continuation_check,
                 )
                 fallback_after = self.body.get_state().pos
                 attempt["navigation_fallback"] = {
                     "attempted": True,
-                    "profile": "governed_mobility",
+                    "profile": "swim",
                     "trigger": navigation.reason,
                     "trigger_zero_progress": trigger_zero_progress,
                     "trigger_partial_progress": not trigger_zero_progress,
@@ -565,24 +456,14 @@ class ResourceCollectionTransactions:
                         fallback_before,
                         fallback_after,
                     ),
-                    "mutation_blacklist_before": [
-                        list(pos) for pos in sorted(fallback_mutation_blacklist_before)
-                    ],
-                    "mutation_blacklist_after": [
-                        list(pos) for pos in sorted(navigation_mutation_blacklist)
-                    ],
                 }
                 navigation = fallback
-                mutation_attempts += _reported_mutations(fallback)
                 selected_goal = _selected_goal(navigation, domain.goals)
                 selected_targets = domain.targets_by_goal.get(selected_goal, ())
                 attempt["selected_goal"] = list(selected_goal)
                 attempt["selected_targets"] = [list(target.pos) for target in selected_targets]
                 attempt["navigation"] = navigation.to_payload()
-                attempt["navigation_profile"] = "governed_mobility"
-                attempt["navigation_mutation_blacklist_after"] = [
-                    list(pos) for pos in sorted(navigation_mutation_blacklist)
-                ]
+                attempt["navigation_profile"] = "swim"
 
             if navigation.success and navigation.reason == "arrived" and selected_targets:
                 readiness = _verify_interaction_ready(self.body, selected_targets)
@@ -643,14 +524,7 @@ class ResourceCollectionTransactions:
                     last_failure=navigation.to_payload(),
                 )
 
-            if navigation.reason in {
-                "preempted",
-                "body_missing",
-                "death",
-                "respawned",
-                "progress_yielded",
-                "survival_hazard_unresolved",
-            }:
+            if navigation.reason in NAVIGATION_INTERRUPTED or navigation.reason == "survival_hazard_unresolved":
                 attempts.append(attempt)
                 return terminal(
                     success=False,
@@ -784,9 +658,8 @@ class ResourceCollectionTransactions:
                     navigation.reason == "no_path"
                     and designated_recovery_reason in {None, "no_path"}
                     and not mobility_egress_attempted
-                    and self.bounded_mobility_egress is not None
+                    and self.mobility_egress is not None
                     and recovery_target is not None
-                    and mutation_attempts < cfg.mutation_budget
                 ):
                     before_egress = self.body.get_state()
                     rank_before = _ascend_recovery_rank(
@@ -795,9 +668,7 @@ class ResourceCollectionTransactions:
                     )
                     if rank_before is not None:
                         mobility_egress_attempted = True
-                        remaining_mutations = cfg.mutation_budget - mutation_attempts
-                        egress = self.bounded_mobility_egress(30.0, remaining_mutations)
-                        mutation_attempts += _reported_mutations(egress)
+                        egress = self.mobility_egress(30.0)
                         after_egress = self.body.get_state()
                         rank_after = _ascend_recovery_rank(
                             after_egress.pos,
@@ -825,7 +696,6 @@ class ResourceCollectionTransactions:
                             "rank_after": list(rank_after) if rank_after is not None else None,
                             "rank_reduced": rank_reduced,
                             "target_preserved": target_preserved,
-                            "mutation_budget": remaining_mutations,
                             "mutations_completed": _reported_mutations(egress),
                             "final_pos": list(after_egress.pos),
                             "distance": _distance_between(before_egress.pos, after_egress.pos),
@@ -855,9 +725,8 @@ class ResourceCollectionTransactions:
                     and designated_recovery_reason in {None, "no_path"}
                     and not component_recovery_succeeded
                     and not vertical_descent_attempted
-                    and self.bounded_vertical_descent is not None
+                    and self.vertical_descent is not None
                     and recovery_target is not None
-                    and mutation_attempts < cfg.mutation_budget
                 ):
                     before_descent = self.body.get_state()
                     rank_before = _descent_recovery_rank(
@@ -866,18 +735,8 @@ class ResourceCollectionTransactions:
                     )
                     if rank_before is not None:
                         vertical_descent_attempted = True
-                        remaining_mutations = cfg.mutation_budget - mutation_attempts
                         target_y = recovery_target.pos[1] + 1
-                        max_steps = min(
-                            remaining_mutations,
-                            max(1, int(before_descent.pos[1]) - target_y),
-                        )
-                        descent = self.bounded_vertical_descent(
-                            target_y,
-                            30.0,
-                            max_steps,
-                        )
-                        mutation_attempts += _reported_mutations(descent)
+                        descent = self.vertical_descent(target_y, 30.0)
                         after_descent = self.body.get_state()
                         rank_after = _descent_recovery_rank(
                             after_descent.pos,
@@ -902,8 +761,6 @@ class ResourceCollectionTransactions:
                             "rank_after": list(rank_after) if rank_after is not None else None,
                             "rank_reduced": rank_reduced,
                             "target_preserved": target_preserved,
-                            "mutation_budget": remaining_mutations,
-                            "max_steps": max_steps,
                             "mutations_completed": _reported_mutations(descent),
                             "final_pos": list(after_descent.pos),
                             "result": descent.to_payload(),
@@ -1050,7 +907,6 @@ class ResourceCollectionTransactions:
                 mutation_attempts += 1
                 mined = self.work.mine_block_collect(
                     target.pos,
-                    context=BreakContext.COLLECT,
                     dry=dry,
                     expected_drops=normalized_drops,
                     target_block_types=normalized_blocks,
@@ -1158,18 +1014,8 @@ class ResourceCollectionTransactions:
                     "no_path",
                     "excavation_budget_exhausted",
                     "pickup_not_observed",
-                    "governance_denied",
                 }
             ):
-                if _governance_needs_inspection(mined.reason):
-                    inspection_candidates.append(
-                        {
-                            "target": list(target.pos),
-                            "block_type": target.block_type,
-                            "reason": mined.reason,
-                            "metrics": dict(mined.metrics or {}),
-                        }
-                    )
                 if mined.reason in {
                     "target_occluded",
                     "pickup_not_observed",
@@ -1315,8 +1161,6 @@ class ResourceCollectionTransactions:
         started: float,
         last_failure: dict[str, object] | None = None,
         navigation_failures: list[str] | None = None,
-        inspection_candidates: list[dict[str, object]] | None = None,
-        initial_egress: dict[str, object] | None = None,
         planning_admitted: set[Position] | None = None,
     ) -> ToolResult:
         admitted = planning_admitted or set()
@@ -1356,21 +1200,8 @@ class ResourceCollectionTransactions:
         }
         if last_failure is not None:
             metrics["last_failure"] = last_failure
-        if initial_egress is not None:
-            metrics["initial_egress"] = initial_egress
         if navigation_failures:
             metrics["navigation_failure_reasons"] = list(navigation_failures)
-        if inspection_candidates:
-            metrics["inspection"] = {
-                "state": "needs_inspection",
-                "candidate_count": len(inspection_candidates),
-                "candidates": inspection_candidates,
-                "next": "supply sparse structural/Vision evidence, then recheck exact target coordinates",
-            }
-        confirmation = governance_confirmation_from(metrics)
-        if not success and can_retry and confirmation is not None:
-            metrics["governance_confirmation"] = confirmation
-            reason = "governance_confirmation_required"
         return ToolResult(success, reason, can_retry, metrics=metrics)
 
 
@@ -1616,15 +1447,8 @@ def _candidate_exhaustion_terminal_reason(
     *,
     navigation_failures: list[str],
     mutation_attempts: int,
-    inspection_pending: bool = False,
 ) -> str:
     """Preserve a route-only resource failure without relabeling other budgets."""
-
-    if inspection_pending and fallback_reason in {
-        "resource_candidate_domain_exhausted",
-        "resource_domain_partial_exhausted",
-    }:
-        return "needs_inspection"
 
     if (
         mutation_attempts == 0
@@ -1698,7 +1522,7 @@ def _candidate_navigation_budget(
 def _is_no_path_route_failure(reason: str) -> bool:
     if reason == "no_path":
         return True
-    if not navigation_governed_mobility_upgrade_reason(reason):
+    if not navigation_swim_upgrade_reason(reason):
         return False
     value = str(reason or "")
     if value.startswith("recovery_exhausted:"):
@@ -1720,9 +1544,7 @@ def _build_stand_domain(
             target=target.pos,
             interaction_radius=BlockWork.MINE_INTERACTION_RANGE,
             vertical_offsets=(1, 0, -1),
-            movement_profile="resource_collection",
-            mutation_profile="governed_break",
-            clearance_profile="governed",
+            clearance_profile="dig_through",
             require_line_of_sight=True,
             terminal_predicate="resource_stand_domain",
         )
@@ -1741,9 +1563,7 @@ def _build_stand_domain(
                         target=target.pos,
                         interaction_radius=BlockWork.MINE_INTERACTION_RANGE,
                         vertical_offsets=None,
-                        movement_profile="resource_collection",
-                        mutation_profile="governed_break",
-                        clearance_profile="governed",
+                        clearance_profile="dig_through",
                         require_line_of_sight=True,
                         terminal_predicate="resource_stand_domain_vertical",
                     ),
@@ -1852,7 +1672,7 @@ def _is_patch_resource(block_type: str) -> bool:
 
 
 def _is_patch_blocker(reason: str) -> bool:
-    return "not_natural_breakable" in reason or reason in {"no_path", "stuck", "deviated"}
+    return reason in {"no_path", "stuck", "deviated"}
 
 
 def _same_patch(left: Position, right: Position) -> bool:

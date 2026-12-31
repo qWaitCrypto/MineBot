@@ -1,0 +1,752 @@
+{
+  "17621": {
+    "health": 9.633331,
+    "health_before": 17.133331,
+    "vital_age_s": 7.973469282966107,
+    "choice_effect": {
+      "label": "engage_entity",
+      "health": 12.133331,
+      "oxygen": 300.0,
+      "age_s": 1.2630726899951696
+    },
+    "position": [
+      -5.9,
+      -3.0,
+      -63.8
+    ],
+    "armor": {
+      "head": "",
+      "chest": "",
+      "legs": "",
+      "feet": ""
+    },
+    "selected_item": "iron_sword",
+    "offhand_item": "",
+    "drops_beside": [],
+    "exposure_here": {
+      "cell": [
+        -7,
+        -3,
+        -64
+      ],
+      "sources": [
+        {
+          "id": "0e7d14de-7f8b-4aaa-bb99-03336cd50068",
+          "name": "zombie",
+          "way": "melee",
+          "earliest_s": 0.44,
+          "health": 2.5,
+          "via": "walk",
+          "from_cell": [
+            -7,
+            -2,
+            -62
+          ]
+        },
+        {
+          "id": "490b4486-2849-4df1-afee-c0b2e2c5acc1",
+          "name": "zombie_villager",
+          "way": "melee",
+          "earliest_s": 0.62,
+          "health": 2.5,
+          "via": "walk",
+          "from_cell": [
+            -7,
+            -2,
+            -62
+          ]
+        },
+        {
+          "id": "41de598c-f3c7-4dfb-99bb-e835d2e039b0",
+          "name": "zombie",
+          "way": "melee",
+          "earliest_s": 0.88,
+          "health": 2.5,
+          "via": "walk",
+          "from_cell": [
+            -7,
+            -2,
+            -62
+          ]
+        },
+        {
+          "id": "ba206d3d-064c-4711-9208-7da3ffb7ebfc",
+          "name": "zombie",
+          "way": "melee",
+          "earliest_s": 1.06,
+          "health": 2.5,
+          "via": "walk",
+          "from_cell": [
+            -7,
+            -2,
+            -62
+          ]
+        },
+        {
+          "id": "f00cc9f5-3809-4eea-a8b2-40d239284201",
+          "name": "zombie",
+          "way": "melee",
+          "earliest_s": 1.31,
+          "health": 2.5,
+          "via": "walk",
+          "from_cell": [
+            -7,
+            -2,
+            -62
+          ]
+        }
+      ],
+      "earliest_s": 0.44,
+      "health_in_horizon": 120.0,
+      "horizon_s": 10.0
+    },
+    "snapshot_seq": 1840151762478080,
+    "switch_gap_s": 0.48,
+    "exposure_cost": {
+      "age_ticks": 8
+    },
+    "inventory": {
+      "iron_sword": 1,
+      "shield": 1
+    },
+    "entities": [
+      {
+        "id": "490b4486-2849-4df1-afee-c0b2e2c5acc1",
+        "type": "zombie_villager",
+        "name": "Zombie Villager",
+        "health": 19.06,
+        "max_health": 20.0,
+        "dist2": 12.330838883459583,
+        "pos": [-6.05078125, -2.0, -60.47216796875],
+        "nearest_dist": 3.06,
+        "in_sight": true,
+        "hostile": true,
+        "strikes_for": 2.5,
+        "body_blow": {
+          "hurt": 5.9,
+          "every_s": 0.63,
+          "blows_to_kill": 4,
+          "kill_s": 2.5,
+          "weapon_blows_left": 248
+        },
+        "blow_by_item": {
+          "iron_sword": {
+            "hurt": 5.9,
+            "every_s": 0.63,
+            "blows_to_kill": 4,
+            "kill_s": 2.5,
+            "weapon_blows_left": 248
+          }
+        }
+      },
+      {
+        "id": "0e7d14de-7f8b-4aaa-bb99-03336cd50068",
+        "type": "zombie",
+        "name": "Zombie",
+        "health": 11.292226,
+        "max_health": 20.0,
+        "dist2": 16.10735631223119,
+        "pos": [-6.699789200361982, -1.1920022027454276, -60.33554051049282],
+        "nearest_dist": 3.24,
+        "in_sight": true,
+        "hostile": true,
+        "strikes_for": 2.5,
+        "body_blow": {
+          "hurt": 5.9,
+          "every_s": 0.63,
+          "blows_to_kill": 2,
+          "kill_s": 1.3,
+          "weapon_blows_left": 248
+        },
+        "blow_by_item": {
+          "iron_sword": {
+            "hurt": 5.9,
+            "every_s": 0.63,
+            "blows_to_kill": 2,
+            "kill_s": 1.3,
+            "weapon_blows_left": 248
+          }
+        }
+      },
+      {
+        "id": "ba206d3d-064c-4711-9208-7da3ffb7ebfc",
+        "type": "zombie",
+        "name": "Zombie",
+        "health": 19.06,
+        "max_health": 20.0,
+        "dist2": 17.494932643353152,
+        "pos": [-6.055585696373457, -1.9996985918209877, -59.77678313078704],
+        "nearest_dist": 3.76,
+        "in_sight": true,
+        "hostile": true,
+        "strikes_for": 2.5,
+        "body_blow": {
+          "hurt": 5.9,
+          "every_s": 0.63,
+          "blows_to_kill": 4,
+          "kill_s": 2.5,
+          "weapon_blows_left": 248
+        },
+        "blow_by_item": {
+          "iron_sword": {
+            "hurt": 5.9,
+            "every_s": 0.63,
+            "blows_to_kill": 4,
+            "kill_s": 2.5,
+            "weapon_blows_left": 248
+          }
+        }
+      },
+      {
+        "id": "41de598c-f3c7-4dfb-99bb-e835d2e039b0",
+        "type": "zombie",
+        "name": "Zombie",
+        "health": 16.064,
+        "max_health": 20.0,
+        "dist2": 18.65460252431432,
+        "pos": [-6.699999988079071, -2.0, -59.70458984375],
+        "nearest_dist": 3.86,
+        "in_sight": true,
+        "hostile": true,
+        "strikes_for": 2.5,
+        "body_blow": {
+          "hurt": 5.9,
+          "every_s": 0.63,
+          "blows_to_kill": 3,
+          "kill_s": 1.9,
+          "weapon_blows_left": 248
+        },
+        "blow_by_item": {
+          "iron_sword": {
+            "hurt": 5.9,
+            "every_s": 0.63,
+            "blows_to_kill": 3,
+            "kill_s": 1.9,
+            "weapon_blows_left": 248
+          }
+        }
+      },
+      {
+        "id": "f00cc9f5-3809-4eea-a8b2-40d239284201",
+        "type": "zombie",
+        "name": "Zombie",
+        "health": 20.0,
+        "max_health": 20.0,
+        "dist2": 26.793781683537283,
+        "pos": [-6.455078125, -1.0, -59.09033203125],
+        "nearest_dist": 4.47,
+        "in_sight": true,
+        "hostile": true,
+        "strikes_for": 2.5,
+        "body_blow": {
+          "hurt": 5.9,
+          "every_s": 0.63,
+          "blows_to_kill": 4,
+          "kill_s": 2.5,
+          "weapon_blows_left": 248
+        },
+        "blow_by_item": {
+          "iron_sword": {
+            "hurt": 5.9,
+            "every_s": 0.63,
+            "blows_to_kill": 4,
+            "kill_s": 2.5,
+            "weapon_blows_left": 248
+          }
+        }
+      }
+    ],
+    "life_profile": {
+      "rules": [
+        {
+          "call": {
+            "arguments": {
+              "target": "nearest_hostile"
+            },
+            "tool": "engage_entity"
+          },
+          "then": "kill it with the stone sword before it can do more",
+          "when": "a zombie, skeleton or spider is within 3 blocks of the Body and nothing solid stands between them",
+          "where": {
+            "all": [
+              {
+                "tool": "sword"
+              },
+              {
+                "hostiles": "any",
+                "within": 3
+              }
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "17671": {
+    "health": 4.6333313,
+    "health_before": 17.133331,
+    "vital_age_s": 7.979478938039392,
+    "choice_effect": {
+      "label": "move_away",
+      "health": 9.633331,
+      "oxygen": 300.0,
+      "age_s": 2.0685849920264445
+    },
+    "position": [
+      -6.8,
+      -4.4,
+      -65.6
+    ],
+    "armor": {
+      "head": "",
+      "chest": "",
+      "legs": "",
+      "feet": ""
+    },
+    "selected_item": "iron_sword",
+    "offhand_item": "",
+    "fall": {
+      "fallen": 0.1,
+      "ground_below": 2.6,
+      "lands_on": "deepslate",
+      "landing_cell": [
+        -8,
+        -8,
+        -66
+      ]
+    },
+    "drops_beside": [],
+    "exposure_here": {
+      "cell": [
+        -7,
+        -5,
+        -66
+      ],
+      "sources": [
+        {
+          "id": "0e7d14de-7f8b-4aaa-bb99-03336cd50068",
+          "name": "zombie",
+          "way": "melee",
+          "earliest_s": 0.44,
+          "health": 2.5,
+          "via": "walk",
+          "from_cell": [
+            -6,
+            -5,
+            -65
+          ]
+        },
+        {
+          "id": "490b4486-2849-4df1-afee-c0b2e2c5acc1",
+          "name": "zombie_villager",
+          "way": "melee",
+          "earliest_s": 0.44,
+          "health": 2.5,
+          "via": "walk",
+          "from_cell": [
+            -7,
+            -5,
+            -65
+          ]
+        },
+        {
+          "id": "41de598c-f3c7-4dfb-99bb-e835d2e039b0",
+          "name": "zombie",
+          "way": "melee",
+          "earliest_s": 0.88,
+          "health": 2.5,
+          "via": "walk",
+          "from_cell": [
+            -7,
+            -5,
+            -65
+          ]
+        },
+        {
+          "id": "f00cc9f5-3809-4eea-a8b2-40d239284201",
+          "name": "zombie",
+          "way": "melee",
+          "earliest_s": 0.88,
+          "health": 2.5,
+          "via": "walk",
+          "from_cell": [
+            -7,
+            -5,
+            -65
+          ]
+        },
+        {
+          "id": "ba206d3d-064c-4711-9208-7da3ffb7ebfc",
+          "name": "zombie",
+          "way": "melee",
+          "earliest_s": 0.88,
+          "health": 2.5,
+          "via": "walk",
+          "from_cell": [
+            -6,
+            -5,
+            -65
+          ]
+        }
+      ],
+      "earliest_s": 0.44,
+      "health_in_horizon": 125.0,
+      "horizon_s": 10.0
+    },
+    "snapshot_seq": 1840151765373952,
+    "switch_gap_s": 0.48,
+    "exposure_cost": {
+      "age_ticks": 5
+    },
+    "inventory": {
+      "iron_sword": 1,
+      "shield": 1
+    },
+    "entities": [
+      {
+        "id": "0e7d14de-7f8b-4aaa-bb99-03336cd50068",
+        "type": "zombie",
+        "name": "Zombie",
+        "health": 11.292226,
+        "max_health": 20.0,
+        "dist2": 4.438920125534509,
+        "pos": [-5.443766276041666, -4.0, -64.083740234375],
+        "nearest_dist": 1.64,
+        "in_sight": true,
+        "hostile": true,
+        "strikes_for": 2.5,
+        "body_blow": {
+          "hurt": 5.9,
+          "every_s": 0.63,
+          "blows_to_kill": 2,
+          "kill_s": 1.3,
+          "weapon_blows_left": 247
+        },
+        "blow_by_item": {
+          "iron_sword": {
+            "hurt": 5.9,
+            "every_s": 0.63,
+            "blows_to_kill": 2,
+            "kill_s": 1.3,
+            "weapon_blows_left": 247
+          }
+        }
+      },
+      {
+        "id": "490b4486-2849-4df1-afee-c0b2e2c5acc1",
+        "type": "zombie_villager",
+        "name": "Zombie Villager",
+        "health": 13.155999,
+        "max_health": 20.0,
+        "dist2": 8.09999491927534,
+        "pos": [-6.076985677083334, -3.0, -63.29581705729167],
+        "nearest_dist": 2.09,
+        "in_sight": true,
+        "hostile": true,
+        "strikes_for": 2.5,
+        "body_blow": {
+          "hurt": 5.9,
+          "every_s": 0.63,
+          "blows_to_kill": 3,
+          "kill_s": 1.9,
+          "weapon_blows_left": 247
+        },
+        "blow_by_item": {
+          "iron_sword": {
+            "hurt": 5.9,
+            "every_s": 0.63,
+            "blows_to_kill": 3,
+            "kill_s": 1.9,
+            "weapon_blows_left": 247
+          }
+        }
+      },
+      {
+        "id": "41de598c-f3c7-4dfb-99bb-e835d2e039b0",
+        "type": "zombie",
+        "name": "Zombie",
+        "health": 16.064,
+        "max_health": 20.0,
+        "dist2": 9.006318909773258,
+        "pos": [-6.637532552083334, -3.0, -63.01546223958333],
+        "nearest_dist": 2.32,
+        "in_sight": true,
+        "hostile": true,
+        "strikes_for": 2.5,
+        "body_blow": {
+          "hurt": 5.9,
+          "every_s": 0.63,
+          "blows_to_kill": 3,
+          "kill_s": 1.9,
+          "weapon_blows_left": 247
+        },
+        "blow_by_item": {
+          "iron_sword": {
+            "hurt": 5.9,
+            "every_s": 0.63,
+            "blows_to_kill": 3,
+            "kill_s": 1.9,
+            "weapon_blows_left": 247
+          }
+        }
+      },
+      {
+        "id": "f00cc9f5-3809-4eea-a8b2-40d239284201",
+        "type": "zombie",
+        "name": "Zombie",
+        "health": 20.0,
+        "max_health": 20.0,
+        "dist2": 12.99161113400596,
+        "pos": [-6.425981579825972, -3.0, -62.35927734772365],
+        "nearest_dist": 2.98,
+        "in_sight": true,
+        "hostile": true,
+        "strikes_for": 2.5,
+        "body_blow": {
+          "hurt": 5.9,
+          "every_s": 0.63,
+          "blows_to_kill": 4,
+          "kill_s": 2.5,
+          "weapon_blows_left": 247
+        },
+        "blow_by_item": {
+          "iron_sword": {
+            "hurt": 5.9,
+            "every_s": 0.63,
+            "blows_to_kill": 4,
+            "kill_s": 2.5,
+            "weapon_blows_left": 247
+          }
+        }
+      },
+      {
+        "id": "ba206d3d-064c-4711-9208-7da3ffb7ebfc",
+        "type": "zombie",
+        "name": "Zombie",
+        "health": 19.06,
+        "max_health": 20.0,
+        "dist2": 14.59214964290464,
+        "pos": [-5.696370442708334, -2.277669270833333, -62.69270833333333],
+        "nearest_dist": 2.82,
+        "in_sight": true,
+        "hostile": true,
+        "strikes_for": 2.5,
+        "body_blow": {
+          "hurt": 5.9,
+          "every_s": 0.63,
+          "blows_to_kill": 4,
+          "kill_s": 2.5,
+          "weapon_blows_left": 247
+        },
+        "blow_by_item": {
+          "iron_sword": {
+            "hurt": 5.9,
+            "every_s": 0.63,
+            "blows_to_kill": 4,
+            "kill_s": 2.5,
+            "weapon_blows_left": 247
+          }
+        }
+      }
+    ],
+    "life_profile": {
+      "rules": [
+        {
+          "call": {
+            "arguments": {
+              "target": "nearest_hostile"
+            },
+            "tool": "engage_entity"
+          },
+          "then": "kill it with the stone sword before it can do more",
+          "when": "a zombie, skeleton or spider is within 3 blocks of the Body and nothing solid stands between them",
+          "where": {
+            "all": [
+              {
+                "tool": "sword"
+              },
+              {
+                "hostiles": "any",
+                "within": 3
+              }
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "65240": {
+    "health": 2.0,
+    "health_before": 5.375,
+    "vital_age_s": 7.074212979001459,
+    "choice_effect": {
+      "label": "engage_entity",
+      "health": 3.125,
+      "oxygen": 300.0,
+      "age_s": 1.6306983079994097
+    },
+    "position": [
+      -64.7,
+      -7.0,
+      42.5
+    ],
+    "armor": {
+      "head": "iron_helmet",
+      "chest": "iron_chestplate",
+      "legs": "iron_leggings",
+      "feet": "iron_boots"
+    },
+    "selected_item": "iron_sword",
+    "offhand_item": "",
+    "drops_beside": [],
+    "exposure_here": {
+      "cell": [
+        -65,
+        -8,
+        42
+      ],
+      "sources": [
+        {
+          "id": "fb0d8f12-3d20-4567-b508-d2a77c83ca8b",
+          "name": "zombie",
+          "way": "melee",
+          "earliest_s": 0.0,
+          "health": 1.13,
+          "via": "walk",
+          "from_cell": [
+            -63,
+            -9,
+            42
+          ]
+        },
+        {
+          "id": "33cb8547-547b-4c9d-85e5-2926731232f9",
+          "name": "zombie",
+          "way": "melee",
+          "earliest_s": 0.44,
+          "health": 1.13,
+          "via": "walk",
+          "from_cell": [
+            -63,
+            -9,
+            42
+          ]
+        },
+        {
+          "id": "743a6348-7eea-4aa1-97c9-0217e8ce667a",
+          "name": "zombie",
+          "way": "melee",
+          "earliest_s": 0.88,
+          "health": 1.13,
+          "via": "walk",
+          "from_cell": [
+            -63,
+            -9,
+            42
+          ]
+        }
+      ],
+      "earliest_s": 0.0,
+      "health_in_horizon": 34.88,
+      "horizon_s": 10.0
+    },
+    "snapshot_seq": 1840154621164544,
+    "switch_gap_s": 0.42,
+    "exposure_cost": {
+      "age_ticks": 8
+    },
+    "inventory": {
+      "iron_sword": 1,
+      "shield": 1
+    },
+    "entities": [
+      {
+        "id": "fb0d8f12-3d20-4567-b508-d2a77c83ca8b",
+        "type": "zombie",
+        "name": "Zombie",
+        "health": 4.0050535,
+        "max_health": 20.0,
+        "dist2": 6.605752764923587,
+        "pos": [-62.73344227729253, -8.65347534942214, 42.50019556145557],
+        "nearest_dist": 2.13,
+        "in_sight": true,
+        "hostile": true,
+        "strikes_for": 2.5,
+        "body_blow": {
+          "hurt": 5.9,
+          "every_s": 0.63,
+          "blows_to_kill": 1,
+          "kill_s": 0.6,
+          "weapon_blows_left": 47
+        },
+        "blow_by_item": {
+          "iron_sword": {
+            "hurt": 5.9,
+            "every_s": 0.63,
+            "blows_to_kill": 1,
+            "kill_s": 0.6,
+            "weapon_blows_left": 47
+          }
+        }
+      },
+      {
+        "id": "33cb8547-547b-4c9d-85e5-2926731232f9",
+        "type": "zombie",
+        "name": "Zombie",
+        "health": 19.136673,
+        "max_health": 20.0,
+        "dist2": 11.180271730782346,
+        "pos": [-61.509765625, -8.0, 42.500104982241375],
+        "nearest_dist": 2.97,
+        "in_sight": true,
+        "hostile": true,
+        "strikes_for": 2.5,
+        "body_blow": {
+          "hurt": 5.9,
+          "every_s": 0.63,
+          "blows_to_kill": 4,
+          "kill_s": 2.5,
+          "weapon_blows_left": 47
+        },
+        "blow_by_item": {
+          "iron_sword": {
+            "hurt": 5.9,
+            "every_s": 0.63,
+            "blows_to_kill": 4,
+            "kill_s": 2.5,
+            "weapon_blows_left": 47
+          }
+        }
+      },
+      {
+        "id": "743a6348-7eea-4aa1-97c9-0217e8ce667a",
+        "type": "zombie",
+        "name": "Zombie",
+        "health": 19.136673,
+        "max_health": 20.0,
+        "dist2": 17.261922036586398,
+        "pos": [-60.667724609375, -8.0, 42.50035073436525],
+        "nearest_dist": 3.79,
+        "in_sight": true,
+        "hostile": true,
+        "strikes_for": 2.5,
+        "body_blow": {
+          "hurt": 5.9,
+          "every_s": 0.63,
+          "blows_to_kill": 4,
+          "kill_s": 2.5,
+          "weapon_blows_left": 47
+        },
+        "blow_by_item": {
+          "iron_sword": {
+            "hurt": 5.9,
+            "every_s": 0.63,
+            "blows_to_kill": 4,
+            "kill_s": 2.5,
+            "weapon_blows_left": 47
+          }
+        }
+      }
+    ]
+  }
+}

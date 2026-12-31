@@ -86,7 +86,7 @@ class PersistentToolObservationArchive:
         try:
             record = self._state_store.create_tool_observation(
                 self.scope, tool_name=tool_name, tool_call_id=tool_call_id,
-                result=safe_result, complete=complete, placement_edits=edits)
+                result=safe_result, complete=complete, placement_edits=edits, defer_placements=True)
         except Exception:
             if not edits:
                 raise

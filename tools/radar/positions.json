@@ -1,0 +1,891 @@
+[
+  {
+    "id": "r9923-overworld-01",
+    "world": "r9923",
+    "dimension": "overworld",
+    "x": 52,
+    "y": -32,
+    "z": 444,
+    "yaw": -90,
+    "tags": [
+      "built",
+      "cave",
+      "cliff",
+      "drop",
+      "lava",
+      "open",
+      "terrain",
+      "water"
+    ]
+  },
+  {
+    "id": "r9923-overworld-02",
+    "world": "r9923",
+    "dimension": "overworld",
+    "x": 292,
+    "y": 71,
+    "z": 324,
+    "yaw": 0,
+    "tags": [
+      "built",
+      "cliff",
+      "drop",
+      "lava",
+      "open",
+      "terrain",
+      "tree"
+    ]
+  },
+  {
+    "id": "r9923-overworld-03",
+    "world": "r9923",
+    "dimension": "overworld",
+    "x": 108,
+    "y": 26,
+    "z": 92,
+    "yaw": 90,
+    "tags": [
+      "cave",
+      "cliff",
+      "drop",
+      "roof",
+      "terrain",
+      "water"
+    ]
+  },
+  {
+    "id": "r9923-overworld-04",
+    "world": "r9923",
+    "dimension": "overworld",
+    "x": 280,
+    "y": 73,
+    "z": 280,
+    "yaw": 180,
+    "tags": [
+      "cave",
+      "cliff",
+      "drop",
+      "open",
+      "terrain",
+      "tree",
+      "water"
+    ]
+  },
+  {
+    "id": "r9923-overworld-05",
+    "world": "r9923",
+    "dimension": "overworld",
+    "x": 12,
+    "y": 14,
+    "z": 212,
+    "yaw": -90,
+    "tags": [
+      "built",
+      "cave",
+      "cliff",
+      "drop",
+      "open",
+      "terrain",
+      "water"
+    ]
+  },
+  {
+    "id": "r9923-overworld-06",
+    "world": "r9923",
+    "dimension": "overworld",
+    "x": 280,
+    "y": 74,
+    "z": 344,
+    "yaw": 0,
+    "tags": [
+      "cave",
+      "cliff",
+      "drop",
+      "open",
+      "terrain"
+    ]
+  },
+  {
+    "id": "r9923-overworld-07",
+    "world": "r9923",
+    "dimension": "overworld",
+    "x": 276,
+    "y": 65,
+    "z": 340,
+    "yaw": 90,
+    "tags": [
+      "cave",
+      "cliff",
+      "drop",
+      "open",
+      "terrain"
+    ]
+  },
+  {
+    "id": "r9923-overworld-08",
+    "world": "r9923",
+    "dimension": "overworld",
+    "x": 284,
+    "y": 71,
+    "z": 340,
+    "yaw": 180,
+    "tags": [
+      "cave",
+      "cliff",
+      "drop",
+      "open",
+      "terrain"
+    ]
+  },
+  {
+    "id": "r9923-overworld-09",
+    "world": "r9923",
+    "dimension": "overworld",
+    "x": 280,
+    "y": -16,
+    "z": 72,
+    "yaw": -90,
+    "tags": [
+      "cave",
+      "cliff",
+      "open",
+      "terrain",
+      "water"
+    ]
+  },
+  {
+    "id": "r9923-overworld-10",
+    "world": "r9923",
+    "dimension": "overworld",
+    "x": 120,
+    "y": -42,
+    "z": -24,
+    "yaw": 0,
+    "tags": [
+      "cave",
+      "cliff",
+      "drop",
+      "lava",
+      "open",
+      "terrain",
+      "water"
+    ]
+  },
+  {
+    "id": "r9923-overworld-11",
+    "world": "r9923",
+    "dimension": "overworld",
+    "x": 276,
+    "y": 72,
+    "z": 348,
+    "yaw": 90,
+    "tags": [
+      "cave",
+      "cliff",
+      "drop",
+      "open",
+      "terrain"
+    ]
+  },
+  {
+    "id": "r9923-overworld-12",
+    "world": "r9923",
+    "dimension": "overworld",
+    "x": 276,
+    "y": 73,
+    "z": 276,
+    "yaw": 180,
+    "tags": [
+      "cave",
+      "cliff",
+      "drop",
+      "open",
+      "terrain",
+      "tree",
+      "water"
+    ]
+  },
+  {
+    "id": "r9923-overworld-13",
+    "world": "r9923",
+    "dimension": "overworld",
+    "x": 300,
+    "y": 75,
+    "z": 324,
+    "yaw": -90,
+    "tags": [
+      "built",
+      "cliff",
+      "drop",
+      "lava",
+      "open",
+      "terrain",
+      "tree"
+    ]
+  },
+  {
+    "id": "r9923-overworld-14",
+    "world": "r9923",
+    "dimension": "overworld",
+    "x": 284,
+    "y": 72,
+    "z": 348,
+    "yaw": 0,
+    "tags": [
+      "cave",
+      "cliff",
+      "drop",
+      "open",
+      "terrain"
+    ]
+  },
+  {
+    "id": "r9923-overworld-15",
+    "world": "r9923",
+    "dimension": "overworld",
+    "x": 284,
+    "y": -5,
+    "z": 76,
+    "yaw": 90,
+    "tags": [
+      "cave",
+      "cliff",
+      "drop",
+      "terrain",
+      "water"
+    ]
+  },
+  {
+    "id": "r9923-the_nether-01",
+    "world": "r9923",
+    "dimension": "the_nether",
+    "x": 88,
+    "y": 128,
+    "z": -248,
+    "yaw": -90,
+    "tags": [
+      "open",
+      "terrain"
+    ]
+  },
+  {
+    "id": "r9923-the_nether-02",
+    "world": "r9923",
+    "dimension": "the_nether",
+    "x": 84,
+    "y": 128,
+    "z": -252,
+    "yaw": 0,
+    "tags": [
+      "open",
+      "terrain"
+    ]
+  },
+  {
+    "id": "r9923-the_nether-03",
+    "world": "r9923",
+    "dimension": "the_nether",
+    "x": 92,
+    "y": 128,
+    "z": -252,
+    "yaw": 90,
+    "tags": [
+      "open",
+      "terrain"
+    ]
+  },
+  {
+    "id": "r9923-the_nether-04",
+    "world": "r9923",
+    "dimension": "the_nether",
+    "x": 84,
+    "y": 128,
+    "z": -244,
+    "yaw": 180,
+    "tags": [
+      "open",
+      "terrain"
+    ]
+  },
+  {
+    "id": "r9923-the_nether-05",
+    "world": "r9923",
+    "dimension": "the_nether",
+    "x": 92,
+    "y": 128,
+    "z": -244,
+    "yaw": -90,
+    "tags": [
+      "open",
+      "terrain"
+    ]
+  },
+  {
+    "id": "r9923-the_nether-06",
+    "world": "r9923",
+    "dimension": "the_nether",
+    "x": 248,
+    "y": 128,
+    "z": 104,
+    "yaw": 0,
+    "tags": [
+      "open",
+      "terrain"
+    ]
+  },
+  {
+    "id": "r9923-the_nether-07",
+    "world": "r9923",
+    "dimension": "the_nether",
+    "x": 244,
+    "y": 128,
+    "z": 100,
+    "yaw": 90,
+    "tags": [
+      "open",
+      "terrain"
+    ]
+  },
+  {
+    "id": "r9923-the_nether-08",
+    "world": "r9923",
+    "dimension": "the_nether",
+    "x": 252,
+    "y": 128,
+    "z": 100,
+    "yaw": 180,
+    "tags": [
+      "open",
+      "terrain"
+    ]
+  },
+  {
+    "id": "r9923-the_nether-09",
+    "world": "r9923",
+    "dimension": "the_nether",
+    "x": 244,
+    "y": 128,
+    "z": 108,
+    "yaw": -90,
+    "tags": [
+      "open",
+      "terrain"
+    ]
+  },
+  {
+    "id": "r9923-the_nether-10",
+    "world": "r9923",
+    "dimension": "the_nether",
+    "x": 252,
+    "y": 128,
+    "z": 108,
+    "yaw": 0,
+    "tags": [
+      "open",
+      "terrain"
+    ]
+  },
+  {
+    "id": "r9923-the_nether-11",
+    "world": "r9923",
+    "dimension": "the_nether",
+    "x": 312,
+    "y": 128,
+    "z": -248,
+    "yaw": 90,
+    "tags": [
+      "open",
+      "terrain"
+    ]
+  },
+  {
+    "id": "r9923-the_nether-12",
+    "world": "r9923",
+    "dimension": "the_nether",
+    "x": 308,
+    "y": 128,
+    "z": -252,
+    "yaw": 180,
+    "tags": [
+      "open",
+      "terrain"
+    ]
+  },
+  {
+    "id": "r9923-the_nether-13",
+    "world": "r9923",
+    "dimension": "the_nether",
+    "x": 316,
+    "y": 128,
+    "z": -252,
+    "yaw": -90,
+    "tags": [
+      "open",
+      "terrain"
+    ]
+  },
+  {
+    "id": "r9923-the_nether-14",
+    "world": "r9923",
+    "dimension": "the_nether",
+    "x": 308,
+    "y": 128,
+    "z": -244,
+    "yaw": 0,
+    "tags": [
+      "open",
+      "terrain"
+    ]
+  },
+  {
+    "id": "r9923-the_nether-15",
+    "world": "r9923",
+    "dimension": "the_nether",
+    "x": 316,
+    "y": 128,
+    "z": -244,
+    "yaw": 90,
+    "tags": [
+      "open",
+      "terrain"
+    ]
+  },
+  {
+    "id": "r9947-overworld-01",
+    "world": "r9947",
+    "dimension": "overworld",
+    "x": 68,
+    "y": 68,
+    "z": 436,
+    "yaw": -90,
+    "tags": [
+      "cave",
+      "cliff",
+      "drop",
+      "lava",
+      "open",
+      "terrain",
+      "water"
+    ]
+  },
+  {
+    "id": "r9947-overworld-02",
+    "world": "r9947",
+    "dimension": "overworld",
+    "x": 292,
+    "y": 21,
+    "z": 364,
+    "yaw": 0,
+    "tags": [
+      "cave",
+      "cliff",
+      "drop",
+      "lava",
+      "roof",
+      "terrain",
+      "water"
+    ]
+  },
+  {
+    "id": "r9947-overworld-03",
+    "world": "r9947",
+    "dimension": "overworld",
+    "x": 132,
+    "y": 68,
+    "z": 572,
+    "yaw": 90,
+    "tags": [
+      "cave",
+      "cliff",
+      "drop",
+      "terrain",
+      "tree"
+    ]
+  },
+  {
+    "id": "r9947-overworld-04",
+    "world": "r9947",
+    "dimension": "overworld",
+    "x": 104,
+    "y": -13,
+    "z": 504,
+    "yaw": 180,
+    "tags": [
+      "built",
+      "cave",
+      "cliff",
+      "drop",
+      "terrain"
+    ]
+  },
+  {
+    "id": "r9947-overworld-05",
+    "world": "r9947",
+    "dimension": "overworld",
+    "x": 100,
+    "y": 65,
+    "z": 500,
+    "yaw": -90,
+    "tags": [
+      "built",
+      "cave",
+      "cliff",
+      "drop",
+      "open",
+      "terrain"
+    ]
+  },
+  {
+    "id": "r9947-overworld-06",
+    "world": "r9947",
+    "dimension": "overworld",
+    "x": 56,
+    "y": 120,
+    "z": 664,
+    "yaw": 0,
+    "tags": [
+      "cliff",
+      "drop",
+      "lava",
+      "open",
+      "terrain"
+    ]
+  },
+  {
+    "id": "r9947-overworld-07",
+    "world": "r9947",
+    "dimension": "overworld",
+    "x": 60,
+    "y": 125,
+    "z": 660,
+    "yaw": 90,
+    "tags": [
+      "cliff",
+      "drop",
+      "lava",
+      "open",
+      "terrain"
+    ]
+  },
+  {
+    "id": "r9947-overworld-08",
+    "world": "r9947",
+    "dimension": "overworld",
+    "x": 52,
+    "y": 120,
+    "z": 660,
+    "yaw": 180,
+    "tags": [
+      "cliff",
+      "open",
+      "terrain"
+    ]
+  },
+  {
+    "id": "r9947-overworld-09",
+    "world": "r9947",
+    "dimension": "overworld",
+    "x": 132,
+    "y": 64,
+    "z": 428,
+    "yaw": -90,
+    "tags": [
+      "cave",
+      "cliff",
+      "drop",
+      "open",
+      "terrain",
+      "water"
+    ]
+  },
+  {
+    "id": "r9947-overworld-10",
+    "world": "r9947",
+    "dimension": "overworld",
+    "x": 60,
+    "y": 123,
+    "z": 668,
+    "yaw": 0,
+    "tags": [
+      "cliff",
+      "drop",
+      "lava",
+      "open",
+      "terrain"
+    ]
+  },
+  {
+    "id": "r9947-overworld-11",
+    "world": "r9947",
+    "dimension": "overworld",
+    "x": 52,
+    "y": 124,
+    "z": 668,
+    "yaw": 90,
+    "tags": [
+      "cliff",
+      "drop",
+      "open",
+      "terrain"
+    ]
+  },
+  {
+    "id": "r9947-overworld-12",
+    "world": "r9947",
+    "dimension": "overworld",
+    "x": 140,
+    "y": -15,
+    "z": 420,
+    "yaw": 180,
+    "tags": [
+      "cave",
+      "cliff",
+      "drop",
+      "terrain"
+    ]
+  },
+  {
+    "id": "r9947-overworld-13",
+    "world": "r9947",
+    "dimension": "overworld",
+    "x": 108,
+    "y": 64,
+    "z": 500,
+    "yaw": -90,
+    "tags": [
+      "built",
+      "cave",
+      "cliff",
+      "drop",
+      "open",
+      "terrain",
+      "water"
+    ]
+  },
+  {
+    "id": "r9947-overworld-14",
+    "world": "r9947",
+    "dimension": "overworld",
+    "x": 248,
+    "y": 112,
+    "z": 696,
+    "yaw": 0,
+    "tags": [
+      "cave",
+      "cliff",
+      "open",
+      "terrain"
+    ]
+  },
+  {
+    "id": "r9947-overworld-15",
+    "world": "r9947",
+    "dimension": "overworld",
+    "x": 140,
+    "y": -29,
+    "z": 428,
+    "yaw": 90,
+    "tags": [
+      "cave",
+      "cliff",
+      "drop",
+      "roof",
+      "terrain"
+    ]
+  },
+  {
+    "id": "r9947-the_nether-01",
+    "world": "r9947",
+    "dimension": "the_nether",
+    "x": -184,
+    "y": 128,
+    "z": -72,
+    "yaw": -90,
+    "tags": [
+      "open",
+      "terrain"
+    ]
+  },
+  {
+    "id": "r9947-the_nether-02",
+    "world": "r9947",
+    "dimension": "the_nether",
+    "x": -188,
+    "y": 128,
+    "z": -76,
+    "yaw": 0,
+    "tags": [
+      "open",
+      "terrain"
+    ]
+  },
+  {
+    "id": "r9947-the_nether-03",
+    "world": "r9947",
+    "dimension": "the_nether",
+    "x": -180,
+    "y": 128,
+    "z": -76,
+    "yaw": 90,
+    "tags": [
+      "open",
+      "terrain"
+    ]
+  },
+  {
+    "id": "r9947-the_nether-04",
+    "world": "r9947",
+    "dimension": "the_nether",
+    "x": -188,
+    "y": 128,
+    "z": -68,
+    "yaw": 180,
+    "tags": [
+      "open",
+      "terrain"
+    ]
+  },
+  {
+    "id": "r9947-the_nether-05",
+    "world": "r9947",
+    "dimension": "the_nether",
+    "x": -180,
+    "y": 128,
+    "z": -68,
+    "yaw": -90,
+    "tags": [
+      "open",
+      "terrain"
+    ]
+  },
+  {
+    "id": "r9947-the_nether-06",
+    "world": "r9947",
+    "dimension": "the_nether",
+    "x": -8,
+    "y": 128,
+    "z": -56,
+    "yaw": 0,
+    "tags": [
+      "open",
+      "terrain"
+    ]
+  },
+  {
+    "id": "r9947-the_nether-07",
+    "world": "r9947",
+    "dimension": "the_nether",
+    "x": -12,
+    "y": 128,
+    "z": -60,
+    "yaw": 90,
+    "tags": [
+      "open",
+      "terrain"
+    ]
+  },
+  {
+    "id": "r9947-the_nether-08",
+    "world": "r9947",
+    "dimension": "the_nether",
+    "x": -4,
+    "y": 128,
+    "z": -60,
+    "yaw": 180,
+    "tags": [
+      "open",
+      "terrain"
+    ]
+  },
+  {
+    "id": "r9947-the_nether-09",
+    "world": "r9947",
+    "dimension": "the_nether",
+    "x": -12,
+    "y": 128,
+    "z": -52,
+    "yaw": -90,
+    "tags": [
+      "open",
+      "terrain"
+    ]
+  },
+  {
+    "id": "r9947-the_nether-10",
+    "world": "r9947",
+    "dimension": "the_nether",
+    "x": -4,
+    "y": 128,
+    "z": -52,
+    "yaw": 0,
+    "tags": [
+      "open",
+      "terrain"
+    ]
+  },
+  {
+    "id": "r9947-the_nether-11",
+    "world": "r9947",
+    "dimension": "the_nether",
+    "x": 376,
+    "y": 128,
+    "z": -24,
+    "yaw": 90,
+    "tags": [
+      "open",
+      "terrain"
+    ]
+  },
+  {
+    "id": "r9947-the_nether-12",
+    "world": "r9947",
+    "dimension": "the_nether",
+    "x": 372,
+    "y": 128,
+    "z": -28,
+    "yaw": 180,
+    "tags": [
+      "open",
+      "terrain"
+    ]
+  },
+  {
+    "id": "r9947-the_nether-13",
+    "world": "r9947",
+    "dimension": "the_nether",
+    "x": 380,
+    "y": 128,
+    "z": -28,
+    "yaw": -90,
+    "tags": [
+      "open",
+      "terrain"
+    ]
+  },
+  {
+    "id": "r9947-the_nether-14",
+    "world": "r9947",
+    "dimension": "the_nether",
+    "x": 372,
+    "y": 128,
+    "z": -20,
+    "yaw": 0,
+    "tags": [
+      "open",
+      "terrain"
+    ]
+  },
+  {
+    "id": "r9947-the_nether-15",
+    "world": "r9947",
+    "dimension": "the_nether",
+    "x": 380,
+    "y": 128,
+    "z": -20,
+    "yaw": 90,
+    "tags": [
+      "open",
+      "terrain"
+    ]
+  }
+]

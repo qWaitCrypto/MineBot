@@ -1,6 +1,6 @@
-"""F4 volition: stance wake gating and campaign artifact invariants.
+"""Stance wake conditions and campaign state.
 
-brain-cognitive-framework.md §7. Two rules dominate these tests: a campaign
+Two rules dominate these tests: a campaign
 is an artifact and never an engine, and an ungranted stance changes nothing
 about which Body events wake the model.
 """

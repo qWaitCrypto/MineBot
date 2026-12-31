@@ -19,28 +19,28 @@ repeat a stale action, or to turn routine errors into durable memory.
 
 ## Method
 
-1. Re-read the task, checkpoint, and authoritative Body state. Treat pre-crash
-   or preemption-era action results as stale until world truth confirms them.
-2. Classify the typed blocker: transport, owner preemption, mobility, approach,
-   missing prerequisite, governance refusal, or terminal impossibility.
-3. Search durable memory only when a stable place, obstacle, or prior method
-   could materially change the next attempt. Re-observe mutable world facts.
-4. Resume the objective after a Body reflex completes. Do not create a competing
-   action while another owner controls the Body.
-5. Select a materially different approach only when evidence supports it.
+Compare the original goal with current Body evidence. An interruption can
+leave partial effects, so the current position, inventory and terminal
+results determine what work remains. A new program waiting for active
+protection still has to wait on its first Body function.
+
+A stalled item carries the outcome of its last attempt. You can revise
+its target, references or conditions, take over directly, or set it aside.
+Pausing an item removes its work from the ladder while you deliberate.
 
 ## Evidence Of Success
 
-Use fresh Body state, inventory delta, action terminal events, and explicit task
-checkpoints. Recovery is complete only when the original objective has current
-terminal evidence or an honest typed blocker.
+Check the original objective against fresh Body state, inventory changes
+and action results. A blocker describes what prevented an attempt.
 
 ## Failure And Adaptation
 
-If no viable next action exists, checkpoint or yield with the exact blocker.
-Do not extend an internal retry loop or rename repeated failure as progress.
+A failure with `canRetry=false` (`r.can_retry` is `False` in
+Python) says an unchanged retry has no useful path. While the attempt
+memory matches the failure, the same call returns `same_as_before` without dispatch.
+The program can try another method, choose a different target, or end the program.
 
 ## Boundaries
 
-Recovery never bypasses player-block governance, authoritative terminal truth,
-the single Body owner, or the admitted task lifetime.
+Recovery never bypasses authoritative terminal truth, the single Body owner,
+or the admitted task lifetime.

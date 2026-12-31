@@ -1,4 +1,4 @@
-"""Focused wording and lifetime proofs for threat and death facts F1--F3."""
+"""Check how the Agent sees threat and death facts and when those facts expire."""
 
 from minebot.app import reflex_question as rq
 from minebot.app.body_events import agent_event_data
@@ -71,7 +71,7 @@ def test_f3_hurt_source_names_the_attacker_in_facts_and_engage_option():
     }
     assert "The Zombie at 4 blocks hit the Body 1 second ago." in rq._body_sentence(facts)
     engage = rq.protective_options(facts)["engage"]
-    assert "Fight back against the Zombie" in engage
+    assert "Fight the hostile mobs at hand (Spider 2 blocks away; Zombie 4 blocks away)" in engage
     assert "The Zombie at 4 blocks hit the Body 1 second ago." in engage
     assert CallSupervisor._default_action("engage", {"facts": facts})[1]["target"] == "attacker"
 

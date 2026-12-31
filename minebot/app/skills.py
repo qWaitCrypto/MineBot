@@ -5,11 +5,12 @@ from __future__ import annotations
 import hashlib
 from importlib import resources
 import json
-from dataclasses import dataclass, field
+import os
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 import re
 import threading
-from typing import Iterable, Protocol
+from typing import Any, Callable, Iterable, Protocol
 
 from minebot.app.runtime_state import (
     RuntimeScope,
@@ -38,11 +39,11 @@ MAX_SKILL_DESCRIPTOR_CONTEXT_CHARS = 16_000
 MAX_ACTIVE_SKILLS = 3
 MAX_ACTIVE_SKILL_CONTEXT_CHARS = 24_000
 # The catalog sits in the cached instructions: one line per Skill, nothing that
-# moves between requests (agent-skills-v2-20261105.md §2.1). Bodies are never
+# moves between requests. Bodies are never
 # rendered here; a mounted Skill enters the conversation as a message.
 AVAILABLE_SKILLS_HEADER = (
-    "AVAILABLE_SKILLS (put names in a ladder item's skills with update_life_project to keep their full "
-    "text in effect while the item is on the ladder; load_skill shows one once):"
+    "AVAILABLE_SKILLS (mount one with a ladder item's skills, or read it once with load_skill; a Skill's "
+    "Ladder items are program templates named '<skill>/<item id>'; supply your own when and where):"
 )
 _SECRET_PATTERN = re.compile(
     r"(?:\bsk-[A-Za-z0-9_-]{20,}\b|\bgh[pousr]_[A-Za-z0-9]{20,}\b|"
@@ -127,10 +128,47 @@ class SkillCatalogSnapshot:
     rendered: str
 
 
+GENERAL_SKILLS = frozenset({
+    "first-days", "food-and-hunting", "hostile-survival", "mob-fights",
+    "resource-progression", "evidence-led-exploration",
+    "recovery-and-continuation", "skill-authoring",
+})
+
+
+@dataclass(frozen=True)
+class SkillSettings:
+    level: str
+    templates: bool
+
+    @classmethod
+    def from_env(cls) -> "SkillSettings":
+        level = os.environ.get("MINEBOT_SKILLS", "all").strip().lower()
+        if level not in {"all", "general", "none"}:
+            raise SkillCatalogError("MINEBOT_SKILLS must be all, general or none")
+        enabled = os.environ.get("MINEBOT_SKILL_TEMPLATES", "on").strip().lower()
+        if enabled not in {"1", "on", "true", "0", "off", "false"}:
+            raise SkillCatalogError("MINEBOT_SKILL_TEMPLATES must be on or off")
+        return cls(level, enabled in {"1", "on", "true"})
+
+    def offers(self, name: str) -> bool:
+        return self.level == "all" or (self.level == "general" and name in GENERAL_SKILLS)
+
+    def manifest(self) -> dict[str, Any]:
+        return {"skills_level": self.level, "skill_templates": self.templates}
+
+    def visible(self, document: SkillDocument) -> SkillDocument:
+        # A mounted Skill and a one-turn read must show the same material. Its
+        # pinned digest continues to identify the unmodified stored version.
+        if self.templates:
+            return document
+        return replace(document, body=_without_templates(document.body), source=_without_templates(document.source))
+
+
 class SkillCatalog:
     """Immutable packaged Skill source; ``SkillWorkspace`` adds learned heads."""
 
-    def __init__(self, root: Path | _Readable | None = None) -> None:
+    def __init__(self, root: Path | _Readable | None = None, *, settings: SkillSettings | None = None) -> None:
+        self.settings = settings or SkillSettings.from_env()
         self._root = root or resources.files("minebot.skills").joinpath("catalog")
         self._documents = self._load()
 
@@ -208,8 +246,11 @@ class SkillWorkspace:
         self.store.end_terminal_task_skill_activations(self.scope)
 
     def bind_registry(self, registry: ToolRegistry) -> None:
-        names = frozenset(registry.model_names())
-        self.catalog.validate_dependencies(names)
+        names = frozenset(registry.model_names()) | frozenset(registry.program_names())
+        from minebot.app.body_tool_catalog import _CLIENT_TOOL_NAMES
+        # A Skill may name a native client tool a Body without the client
+        # lacks; it is still a real tool, not a misspelt one.
+        self.catalog.validate_dependencies(names | frozenset(_CLIENT_TOOL_NAMES))
         self._registered_tools = names
         self.catalog_snapshot()
 
@@ -250,7 +291,7 @@ class SkillWorkspace:
         start: int = 0,
         limit: int = 20,
     ) -> dict[str, object]:
-        documents = _rank_documents(self._active_catalog_documents(), query)
+        documents = _rank_documents(self._offered_documents(), query)
         start = max(0, int(start))
         limit = max(1, min(50, int(limit)))
         page = documents[start : start + limit]
@@ -267,6 +308,10 @@ class SkillWorkspace:
         }
 
     def read(self, name: str, version: str | None = None) -> SkillDocument | None:
+        document = self._read_source(name, version)
+        return self.catalog.settings.visible(document) if document is not None else None
+
+    def _read_source(self, name: str, version: str | None = None) -> SkillDocument | None:
         clean_name = str(name or "").strip()
         clean_version = _normalize_skill_version_reference(version)
         builtin = self.catalog.load(clean_name, clean_version)
@@ -289,8 +334,11 @@ class SkillWorkspace:
         """One active, loadable Skill for a one-turn look; nothing is pinned.
 
         ``load_skill`` uses this since v2: a body stays in effect only when it
-        is mounted on a ladder item (agent-skills-v2-20261105.md §2.1).
+        is mounted on a ladder item.
         """
+        name = str(name or "").strip()
+        if not self.catalog.settings.offers(name):
+            raise SkillOperationError("skill_not_found", f"Skill is not available: {name}")
         document = self.read(name, version)
         if document is None or document.status != "active":
             current = self.read(name)
@@ -311,7 +359,7 @@ class SkillWorkspace:
         return document
 
     def load(self, name: str, version: str | None = None) -> tuple[SkillDocument, SkillActivationRecord]:
-        """July A6 activation with a runtime-owned lifetime (kept until the release cut)."""
+        """Activate a legacy skill for the current runtime."""
         document = self.read(name, version)
         if document is None or document.status != "active":
             current = self.read(name)
@@ -411,7 +459,7 @@ class SkillWorkspace:
         clean_name = str(name or "").strip()
         if clean_name in self.catalog.names:
             raise SkillOperationError("builtin_skill_immutable", f"Built-in Skill is immutable: {clean_name}")
-        current = self.read(clean_name)
+        current = self._read_source(clean_name)
         if current is None or current.origin != "learned":
             raise SkillOperationError("skill_not_found", f"Learned Skill is not active: {clean_name}")
         clean_evidence = _validate_evidence_refs(evidence_refs)
@@ -510,9 +558,10 @@ class SkillWorkspace:
         return documents
 
     def catalog_snapshot(self) -> SkillCatalogSnapshot:
-        documents = tuple(sorted(self._active_catalog_documents(), key=lambda item: item.name))
+        documents = tuple(sorted(self._offered_documents(), key=lambda item: item.name))
         descriptors = tuple(document.metadata() for document in documents)
-        lines = [AVAILABLE_SKILLS_HEADER]
+        heading = (AVAILABLE_SKILLS_HEADER if self.catalog.settings.templates else "AVAILABLE_SKILLS")
+        lines = [heading] if documents else []
         lines.extend(_descriptor_line(document) for document in documents)
         # The revision is telemetry only; the render carries no digest, so it
         # changes only when a Skill file (name, description, tools) changes.
@@ -548,6 +597,14 @@ class SkillWorkspace:
             return "task", task.task_id, task.task_id
         return "turn", "direct-turn", None
 
+    def _offered_documents(self) -> tuple[SkillDocument, ...]:
+        # Levels govern discovery and load_skill. Existing mounts, saved
+        # programs and the Body's posture still resolve their pinned sources.
+        if self.catalog.settings.level == "all":
+            return self._active_catalog_documents()
+        return tuple(self.catalog.settings.visible(document) for name in self.catalog.names
+                     if self.catalog.settings.offers(name) and (document := self.catalog.load(name)) is not None)
+
     def _active_catalog_documents(self) -> tuple[SkillDocument, ...]:
         documents = [self.catalog.load(name) for name in self.catalog.names]
         resolved: list[SkillDocument] = [item for item in documents if item is not None]
@@ -559,7 +616,7 @@ class SkillWorkspace:
                     f"Learned Skill head has no exact version: {head.name} {head.head_version}",
                 )
             resolved.append(self._learned_document(head, version))
-        return tuple(resolved)
+        return tuple(self.catalog.settings.visible(document) for document in resolved)
 
     def _learned_document(
         self,
@@ -606,7 +663,7 @@ class SkillWorkspace:
     def _resolve_activation(self, activation: SkillActivationRecord) -> SkillDocument:
         builtin = self.catalog.load(activation.skill_name, activation.skill_version)
         if builtin is not None:
-            return builtin
+            return self.catalog.settings.visible(builtin)
         version = self.store.get_skill_version(
             activation.skill_id,
             version_digest=activation.skill_version,
@@ -631,7 +688,7 @@ class SkillWorkspace:
                 "skill_dependency_unavailable",
                 f"Active Skill dependencies are unavailable: {', '.join(document.missing_tools)}",
             )
-        return document
+        return self.catalog.settings.visible(document)
 
     def _parse_fields(
         self,
@@ -684,10 +741,37 @@ class SkillWorkspace:
             )
 
 
-def register_skill_tools(registry: ToolRegistry, workspace: SkillWorkspace) -> None:
+STANDING_RULES_HEADING = "standing rules"
+
+
+def standing_rules(body: str) -> list[dict[str, str]]:
+    """The rules a Skill keeps in effect once it is loaded: each line of its
+    Standing rules section (any heading level) that is a JSON object with when and then. Told in
+    a Skill to write such a rule in exact words, the Agent often wrote other
+    words or none, and its own words did not hold."""
+    rules: list[dict[str, str]] = []
+    inside = False
+    for line in body.splitlines():
+        if line.startswith("#"):
+            inside = line.strip().lstrip("#").strip().lower() == STANDING_RULES_HEADING
+            continue
+        text = line.strip()
+        if not inside or not text.startswith("{"):
+            continue
+        try:
+            rule = json.loads(text)
+        except ValueError:
+            continue
+        if isinstance(rule, dict) and isinstance(rule.get("when"), str) and isinstance(rule.get("then"), str):
+            rules.append({"when": rule["when"], "then": rule["then"]})
+    return rules
+
+
+def register_skill_tools(registry: ToolRegistry, workspace: SkillWorkspace, *,
+                         on_rules: Callable[[str, list[dict[str, str]]], None] | None = None) -> None:
     registry.register(_list_skills_tool(workspace))
     registry.register(_read_skill_tool(workspace))
-    registry.register(_load_skill_tool(workspace))
+    registry.register(_load_skill_tool(workspace, on_rules))
     registry.register(_create_skill_tool(workspace))
     registry.register(_update_skill_tool(workspace))
     registry.register(_delete_skill_tool(workspace))
@@ -842,7 +926,8 @@ def _read_skill_tool(workspace: SkillWorkspace) -> RegisteredTool:
     )
 
 
-def _load_skill_tool(workspace: SkillWorkspace) -> RegisteredTool:
+def _load_skill_tool(workspace: SkillWorkspace,
+                     on_rules: Callable[[str, list[dict[str, str]]], None] | None = None) -> RegisteredTool:
     def load_skill(params: dict[str, object]) -> ToolResult:
         try:
             document = workspace.look(
@@ -851,6 +936,9 @@ def _load_skill_tool(workspace: SkillWorkspace) -> RegisteredTool:
             )
         except SkillOperationError as exc:
             return _skill_error_result(exc, name=params.get("name"))
+        rules = standing_rules(document.body)
+        if rules and on_rules is not None:
+            on_rules(document.name, rules)
         return ToolResult(
             True,
             "skill_loaded",
@@ -858,15 +946,15 @@ def _load_skill_tool(workspace: SkillWorkspace) -> RegisteredTool:
             metrics={
                 **document.metadata(),
                 "instructions": document.body,
+                **({"standing_rules_now_in_effect": rules} if rules and on_rules is not None else {}),
                 "complete": True,
             },
         )
 
     return RegisteredTool(
         "load_skill",
-        "Read one Skill's full text as this result, once; it is not kept in effect. To keep a Skill in effect "
-        "while a piece of work lives, put its name in that ladder item's skills with update_life_project. "
-        "It advises but never grants capability.",
+        "Read one Skill's full text as this result, once; it is not kept in effect (a ladder item's skills "
+        "keep one in effect). It advises but never grants capability.",
         _skill_reference_schema(),
         load_skill,
         _skill_sidecar("load_skill", "load_skill", "skill_activation"),
@@ -1064,9 +1152,39 @@ def _rank_documents(documents: Iterable[SkillDocument], query: str) -> list[Skil
     return [document for _, document in ranked]
 
 
+def _ladder_objects(body: str):
+    """Yield only complete project templates, preserving posture and rule JSON."""
+    decoder = json.JSONDecoder()
+    for match in re.finditer(r'\{"id":\s*"([a-z0-9-]+)"', body):
+        try:
+            item, end = decoder.raw_decode(body, match.start())
+        except ValueError:
+            continue
+        if (isinstance(item, dict) and isinstance(item.get("intent"), str)
+                and (isinstance(item.get("program"), dict) or isinstance(item.get("template"), str))):
+            yield match.start(), end, item
+
+
+def _without_templates(body: str) -> str:
+    for start, end, _ in reversed(list(_ladder_objects(body))):
+        body = body[:start] + body[end:]
+    return re.sub(r"(?m)^```json[ \t]*\n\s*```[ \t]*\n?", "", body)
+
+
+def skill_ladder_items(body: str) -> dict[str, dict[str, Any]]:
+    """Templates by id, including references to a template owned by another Skill."""
+    found: dict[str, dict[str, Any]] = {}
+    for _, _, item in _ladder_objects(body):
+        found.setdefault(str(item["id"]), item)
+    return found
+
+
 def _descriptor_line(document: SkillDocument) -> str:
     """Name and description; nothing per version, so the cached prefix holds."""
     line = f"- {document.name}: {document.description}"
+    items = skill_ladder_items(document.body)
+    if items:
+        line += " Ladder items: " + ", ".join(items) + "."
     if not document.loadable:
         line += " loadable=false missing_tools=" + json.dumps(list(document.missing_tools), ensure_ascii=False)
     return line
@@ -1205,6 +1323,7 @@ def _skill_sidecar(progress_key: str, permission: str, tool_type: str) -> ToolSi
         permission=permission,
         body_scope=(),
         terminal_truth=("SkillVersion.version_digest", "SkillActivationRecord"),
+        agent=True,
     )
 
 

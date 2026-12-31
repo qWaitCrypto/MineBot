@@ -1,15 +1,10 @@
 import asyncio
 import unittest
 
-from agents.run_config import CallModelData, ModelInputData
 
 from minebot.app.conversation import (
     CONVERSATION_WINDOW_TURNS,
-    MODEL_INPUT_MAX_CHARS,
-    MODEL_INPUT_MAX_ITEMS,
     WindowedConversationSession,
-    bounded_model_input,
-    bounded_model_input_items,
     bounded_session_input,
     model_input_chars,
 )
@@ -27,7 +22,7 @@ from tests.unit.test_agent_runner_spine import FakeBody
 
 class AgentContextTests(unittest.TestCase):
     def test_goal_is_visible_on_every_turn_independent_of_cadence(self):
-        ctx = AgentContext(system_prompt="sys", goal_text="collect 64 logs", goal_reinject_every=99)
+        ctx = AgentContext(system_prompt="sys", goal_text="collect 64 logs")
 
         for _ in range(4):
             ctx.begin_turn()
@@ -125,8 +120,9 @@ class AgentContextTests(unittest.TestCase):
         ctx.begin_turn()
         preamble = ctx.turn_preamble()
 
-        self.assertIn("TASK_ARTIFACT:", preamble)
-        self.assertIn('"task_id": "task-1"', preamble)
+        self.assertIn("TASK_ARTIFACT: task: status: running", preamble)
+        self.assertIn("get iron", preamble)
+        self.assertNotIn("task-1", preamble)
         self.assertIn("TASK_RUNTIME_CONTRACT:", preamble)
         self.assertIn("checkpoint_task", preamble)
         self.assertNotIn("TASK_ARTIFACT", ctx.pending_turn_input(fallback="new input")[0])
@@ -154,9 +150,10 @@ class AgentContextTests(unittest.TestCase):
         preamble = ctx.turn_preamble()
 
         self.assertIn("TASK_ARTIFACT:", preamble)
-        self.assertIn("CONVERSATION_SUMMARY:", preamble)
-        self.assertIn('"archive_revision": 9', preamble)
-        self.assertIn('"task_id": "task-1"', preamble)
+        self.assertIn("CONVERSATION_ARCHIVE: 6 earlier turns", preamble)
+        # The archive summary itself is not sent with every request.
+        self.assertNotIn("covered_turn_handles", preamble)
+        self.assertIn("TASK_ARTIFACT: task: status: running", preamble)
         budget = ctx.budget_facts()
         self.assertTrue(budget["task_artifact_present"])
         self.assertTrue(budget["conversation_summary_complete"])
@@ -262,96 +259,6 @@ class AgentContextTests(unittest.TestCase):
         self.assertEqual(len(items), 4)
         self.assertEqual(items[0]["role"], "user")
         self.assertEqual(items[-1]["role"], "assistant")
-
-    def test_active_sdk_run_window_keeps_goal_and_complete_recent_tool_pairs(self):
-        items = [{"role": "user", "content": "collect resources and keep going"}]
-        for turn in range(60):
-            items.extend(
-                [
-                    {"type": "message", "role": "assistant", "content": f"step-{turn}"},
-                    {
-                        "type": "function_call",
-                        "call_id": f"call-{turn}",
-                        "name": "read_state",
-                        "arguments": "{}",
-                    },
-                    {
-                        "type": "function_call_output",
-                        "call_id": f"call-{turn}",
-                        "output": "x" * 900,
-                    },
-                ]
-            )
-
-        bounded = bounded_model_input_items(items)
-
-        self.assertLessEqual(len(bounded), MODEL_INPUT_MAX_ITEMS)
-        self.assertLessEqual(model_input_chars(bounded), MODEL_INPUT_MAX_CHARS)
-        self.assertEqual(bounded[0]["role"], "user")
-        self.assertEqual(bounded[0]["content"], "collect resources and keep going")
-        calls = {item["call_id"] for item in bounded if item.get("type") == "function_call"}
-        outputs = {
-            item["call_id"] for item in bounded if item.get("type") == "function_call_output"
-        }
-        self.assertEqual(calls, outputs)
-        self.assertIn("call-59", calls)
-
-    def test_model_input_filter_marks_compaction_without_changing_current_goal(self):
-        items = [{"role": "user", "content": "reach the surface"}]
-        for turn in range(50):
-            items.extend(
-                [
-                    {
-                        "type": "function_call",
-                        "call_id": f"call-{turn}",
-                        "name": "read_state",
-                        "arguments": "{}",
-                    },
-                    {
-                        "type": "function_call_output",
-                        "call_id": f"call-{turn}",
-                        "output": "observed" * 200,
-                    },
-                ]
-            )
-        data = CallModelData(
-            model_data=ModelInputData(input=items, instructions="CURRENT_TASK: reach the surface"),
-            agent=None,
-            context=None,
-        )
-
-        filtered = bounded_model_input(data, live_context="GOAL: reach the surface")
-
-        self.assertEqual(filtered.input[0]["content"], "reach the surface")
-        # Instructions are the cached head of the request: never touched.
-        self.assertEqual(filtered.instructions, "CURRENT_TASK: reach the surface")
-        context = filtered.input[-1]
-        self.assertEqual(context["role"], "user")
-        self.assertTrue(context["content"].startswith("CURRENT_CONTEXT:\n"))
-        self.assertIn("GOAL: reach the surface", context["content"])
-        self.assertIn("MODEL_INPUT_WINDOW complete=true", context["content"])
-
-    def test_model_input_filter_leaves_unbounded_input_without_live_context_alone(self):
-        data = CallModelData(
-            model_data=ModelInputData(input=[{"role": "user", "content": "hi"}], instructions="sys"),
-            agent=None,
-            context=None,
-        )
-
-        self.assertIs(bounded_model_input(data), data.model_data)
-
-    def test_model_input_filter_appends_one_volatile_item_after_history(self):
-        history = [{"role": "user", "content": "hi"}]
-        data = CallModelData(
-            model_data=ModelInputData(input=history, instructions="sys"), agent=None, context=None
-        )
-
-        first = bounded_model_input(data, live_context="STATE: pos=(1, 2, 3)")
-        second = bounded_model_input(data, live_context="STATE: pos=(9, 9, 9)")
-
-        self.assertEqual(history, [{"role": "user", "content": "hi"}])  # caller's list untouched
-        self.assertEqual(first.input[:-1], second.input[:-1])  # the cacheable prefix is identical
-        self.assertNotEqual(first.input[-1], second.input[-1])
 
 
 def build_parts(goal: str, calls: list[str]) -> AgentRuntimeParts:
@@ -495,6 +402,8 @@ class AgentContextRuntimeTests(unittest.TestCase):
 
         self.assertNotIn("SESSION_MESSAGES:", calls[1])
         self.assertIn("INPUT: actually prefer oak logs", calls[1])
+        self.assertNotIn("LATEST USER MESSAGE", calls[0])
+        self.assertIn('LATEST USER MESSAGE (history, less than a minute ago): "actually prefer oak logs"', calls[1])
         self.assertIn(("user", "actually prefer oak logs"), session.parts.context.session_messages())
         self.assertTrue(all("GOAL: collect 64 logs" in call for call in calls))
 
@@ -514,3 +423,39 @@ class AgentContextRuntimeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_first_goal_position_survives_crossings_and_resets_on_new_request():
+    from dataclasses import replace
+    ctx = AgentContext(system_prompt="sys", goal_text="bring it back")
+    state = replace(FakeBody().get_state(), dimension="overworld", pos=(-.4, -44., 18.8), complete=True)
+    for bad in (None, replace(state, stale=True), replace(state, missing=True), replace(state, complete=False)):
+        ctx.observe_state(bad)
+        assert ctx.snapshot_facts().first_goal_location is None
+    ctx.observe_state(state)
+    ctx.set_goal("bring it back")
+    ctx.observe_state(replace(state, dimension="the_nether", pos=(10., 58., 9.)))
+    assert 'overworld [-1, -44, 18]' in ctx.turn_preamble()
+    ctx.set_goal("bring it back", fresh=True)
+    assert ctx.snapshot_facts().first_goal_location is None
+    ctx.observe_state(state)
+    ctx.set_goal("")
+    ctx.observe_state(state)
+    assert ctx.snapshot_facts().first_goal_location is None
+
+
+def test_goal_location_relative_to_current_feet_is_same_world_and_current_only():
+    from dataclasses import replace
+    ctx = AgentContext(system_prompt="sys", goal_text="return with supplies")
+    start = replace(FakeBody().get_state(), dimension="overworld", pos=(128.5, -44., 128.5), complete=True)
+    ctx.observe_state(start)
+    assert "from current feet" not in ctx.turn_preamble()
+    here = replace(start, pos=(130.30, -47., 128.53))
+    ctx.observe_state(here)
+    assert "from current feet: 2 west, 3 up" in ctx.turn_preamble()
+    ctx.observe_state(replace(start, pos=(127.99, -40., 129.1)))
+    assert "from current feet: 1 east, 4 down, 1 north" in ctx.turn_preamble()
+    for bad in (None, replace(here, dimension="the_nether"), replace(here, missing=True),
+                replace(here, stale=True), replace(here, complete=False)):
+        ctx.observe_state(bad)
+        assert "from current feet" not in ctx.turn_preamble()

@@ -2,12 +2,13 @@ import asyncio
 import json
 import sqlite3
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
 from agents import SQLiteSession
 
-from minebot.app.conversation import PersistentWindowedConversationSession
+from minebot.app.conversation import PersistentWindowedConversationSession, conversation_db_path
 from minebot.app.conversation_tools import register_conversation_archive_tools
 from minebot.app.runtime_identity import (
     RuntimeIdentityError,
@@ -528,7 +529,7 @@ class PersistentConversationTests(unittest.TestCase):
             path = Path(tmp) / "state.sqlite3"
             scope = RuntimeScope("server", "world", "Bot1")
             raw_key = "sk-exampletokenvalue1234567890"
-            legacy = SQLiteSession(session_id=scope.conversation_session_id, db_path=path)
+            legacy = SQLiteSession(session_id=scope.conversation_session_id, db_path=conversation_db_path(path))
             asyncio.run(
                 legacy.add_items(
                     [
@@ -578,6 +579,71 @@ class PersistentConversationTests(unittest.TestCase):
             )
             self.assertNotIn(raw_key.encode(), on_disk)
 
+    def test_turn_items_read_back_as_they_were_sent(self):
+        # What the model returned during a turn is sent again, from the
+        # session, at the next turn. Read back unchanged, the next request
+        # repeats the previous one item for item and the provider can serve
+        # that prefix from its cache.
+        sent = [
+            {"role": "user", "content": "turn-1"},
+            {"id": "rs_1", "type": "reasoning", "summary": [], "encrypted_content": "gAAAAB" + "x" * 400,
+             "internal_chat_message_metadata_passthrough": {"turn_id": "t1"}},
+            {"id": "msg_1", "type": "message", "role": "assistant", "status": "completed", "phase": "commentary",
+             "content": [{"type": "output_text", "text": "Mining coal first.", "annotations": [], "logprobs": []}],
+             "metadata": {"turn_id": "t1"},
+             "internal_chat_message_metadata_passthrough": {
+                 "content_token_count": 82, "create_time": 1.5, "turn_id": "t1"}},
+            {"id": "fc_1", "type": "function_call", "call_id": "call-1", "name": "read_state",
+             "arguments": "{}", "status": "completed"},
+            {"type": "function_call_output", "call_id": "call-1", "output": "ok"},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.sqlite3"
+            scope = RuntimeScope("server", "world", "Bot1")
+            session = PersistentWindowedConversationSession(scope.conversation_session_id, path)
+            asyncio.run(session.add_items(json.loads(json.dumps(sent))))
+            self.assertEqual(asyncio.run(session.get_items()), sent)
+            session.close()
+
+            reopened = PersistentWindowedConversationSession(scope.conversation_session_id, path)
+            self.assertEqual(asyncio.run(reopened.get_items()), sent)
+            reopened.close()
+
+    def test_window_counted_in_characters_moves_a_step_at_a_time(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.sqlite3"
+            scope = RuntimeScope("server", "world", "Bot1")
+            session = PersistentWindowedConversationSession(
+                scope.conversation_session_id, path, keep_chars=2_000, step_chars=1_000)
+
+            async def write_history():
+                firsts, sizes = [], []
+                for index in range(60):
+                    await session.add_items(turn_items(index))
+                    items = await session.get_items()
+                    firsts.append(items[0]["content"])
+                    sizes.append(sum(len(json.dumps(item, ensure_ascii=False, sort_keys=True)) for item in items))
+                return firsts, sizes
+
+            firsts, sizes = asyncio.run(write_history())
+            session.close()
+            moves = [index for index in range(1, len(firsts)) if firsts[index] != firsts[index - 1]]
+            # Whole turns, nothing dropped while it fits, and what is kept
+            # never falls under the characters the compactor's boundary needs.
+            self.assertEqual(firsts[0], "turn-0")
+            self.assertTrue(all(first.startswith("turn-") for first in firsts))
+            self.assertTrue(all(sizes[index] >= 2_000 for index in moves))
+            self.assertLess(max(sizes), 3_500)
+            # The first item, and with it the start of every request, moves
+            # once in several turns, not with each one.
+            self.assertTrue(moves)
+            self.assertGreater(len(firsts) / (len(moves) + 1), 3)
+
+            reopened = PersistentWindowedConversationSession(
+                scope.conversation_session_id, path, keep_chars=2_000, step_chars=1_000)
+            self.assertEqual(asyncio.run(reopened.get_items())[0]["content"], firsts[-1])
+            reopened.close()
+
     def test_conversation_survives_reopen_and_model_window_keeps_whole_turns(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "state.sqlite3"
@@ -615,7 +681,7 @@ class PersistentConversationTests(unittest.TestCase):
             )
             second.close()
 
-            connection = sqlite3.connect(path)
+            connection = sqlite3.connect(conversation_db_path(path))
             archived_count = connection.execute(
                 "SELECT COUNT(*) FROM agent_messages WHERE session_id = ?",
                 (scope.conversation_session_id,),
@@ -636,6 +702,47 @@ class PersistentConversationTests(unittest.TestCase):
             self.assertEqual(asyncio.run(second.get_items()), [])
             first.close()
             second.close()
+
+    def test_the_summary_names_a_bounded_number_of_covered_turn_handles(self):
+        # One handle per compacted turn, never dropped, grew over days of play
+        # into most of every model input.
+        from minebot.app.conversation import COVERED_HANDLES_SHOWN
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.sqlite3"
+            scope = RuntimeScope("server", "world", "Bot1")
+            store = RuntimeStateStore(path)
+            session = PersistentWindowedConversationSession(
+                scope.conversation_session_id, path, max_turns=2, archive_store=store, scope=scope,
+            )
+            turns = COVERED_HANDLES_SHOWN + 30
+
+            async def write(start, end):
+                for index in range(start, end):
+                    await session.add_items(turn_items(index))
+
+            asyncio.run(write(0, turns))
+            summary = session.summary_payload()
+            compacted = turns - 2
+            self.assertEqual(summary["compacted_turns"], compacted)
+            self.assertEqual(len(summary["covered_turn_handles"]), COVERED_HANDLES_SHOWN)
+            self.assertEqual(summary["covered_turn_handles_omitted"], compacted - COVERED_HANDLES_SHOWN)
+            self.assertEqual(summary["covered_turn_handles"][-1], f"conversation:{scope.key}:turn:{compacted}")
+            # Every handle shown still reads its turn, and an omitted one is
+            # still found through the archive query.
+            for handle in summary["covered_turn_handles"]:
+                self.assertIsNotNone(session.read_archive_turn(handle))
+            found = session.query_archive(query="turn-0\"", limit=1)["results"][0]["handle"]
+            self.assertNotIn(found, summary["covered_turn_handles"])
+            self.assertIsNotNone(session.read_archive_turn(found))
+
+            size = len(json.dumps(summary["covered_turn_handles"]))
+            asyncio.run(write(turns, turns * 3))
+            later = session.summary_payload()
+            self.assertEqual(later["compacted_turns"], turns * 3 - 2)
+            self.assertLessEqual(len(json.dumps(later["covered_turn_handles"])), size + 2 * COVERED_HANDLES_SHOWN)
+            session.close()
+            store.close()
 
     def test_archive_survives_reopen_and_exposes_stable_paginated_turn_handles(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -886,7 +993,7 @@ def test_file_store_checkpoints_the_wal_off_the_committing_thread(monkeypatch):
         path = Path(tmp) / "state.sqlite3"
         store = RuntimeStateStore(path)
         assert store._connection.execute("PRAGMA wal_autocheckpoint").fetchone()[0] == 0
-        assert store._checkpointer is not None and store._checkpointer.is_alive()
+        assert store._checkpointer is not None
         scope = RuntimeScope("server", "world", "Bot1")
         store.register_scope(scope)
         for index in range(50):
@@ -910,15 +1017,50 @@ def test_file_store_checkpoints_the_wal_off_the_committing_thread(monkeypatch):
             time.sleep(0.05)
         else:
             raise AssertionError("WAL was not checkpointed in the background")
-        checkpointer = store._checkpointer
         store.close()
-        assert not checkpointer.is_alive()
+        assert "runtime-state-checkpoint" not in {thread.name for thread in threading.enumerate()}
 
 
 def test_memory_store_has_no_checkpoint_thread():
     store = RuntimeStateStore(":memory:")
     assert store._checkpointer is None
     store.close()
+
+
+def test_conversation_keeps_its_own_file_and_is_checkpointed_in_the_background(monkeypatch):
+    import sqlite3
+    import time
+
+    from minebot.app import runtime_state
+
+    monkeypatch.setattr(runtime_state, "WAL_CHECKPOINT_INTERVAL_S", 0.05)
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "state.sqlite3"
+        scope = RuntimeScope("server", "world", "Bot1")
+        store = RuntimeStateStore(path)
+        session = PersistentWindowedConversationSession(
+            scope.conversation_session_id, path, archive_store=store, scope=scope)
+        asyncio.run(session.add_items([{"role": "user", "content": "x" * 4000} for _ in range(20)]))
+        own = conversation_db_path(path)
+        assert own == Path(tmp) / "state.conversation.sqlite3"
+        assert "agent_messages" not in {row[0] for row in store._connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'")}
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            raw = sqlite3.connect(f"file:{own}?mode=ro&immutable=1", uri=True)
+            try:
+                if raw.execute("SELECT count(*) FROM agent_messages").fetchone()[0] == 20:
+                    break
+            except sqlite3.DatabaseError:
+                pass
+            finally:
+                raw.close()
+            time.sleep(0.05)
+        else:
+            raise AssertionError("the conversation WAL was not checkpointed in the background")
+        session.close()
+        store.close()
+        assert "conversation-checkpoint" not in {thread.name for thread in threading.enumerate()}
 
 
 def _whole_stream_closed_turns(items, scope):
@@ -947,7 +1089,8 @@ def _whole_stream_summary(items, scope, *, max_turns):
         "total_closed_turns": len(turns),
         "live_turns": min(len(turns), max_turns),
         "compacted_turns": len(compacted),
-        "covered_turn_handles": [turn["handle"] for turn in compacted],
+        "covered_turn_handles": [turn["handle"] for turn in compacted][-20:],
+        "covered_turn_handles_omitted": max(0, len(compacted) - 20),
         "live_item_count": len(live),
         "live_item_chars": len(json.dumps(live, ensure_ascii=False, sort_keys=True)),
         "archive_item_chars": len(json.dumps(items, ensure_ascii=False, sort_keys=True)),

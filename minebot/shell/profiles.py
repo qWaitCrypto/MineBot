@@ -5,12 +5,10 @@
     [home]
     address = "127.0.0.1:25566"
     account = "MineBotCombat"     # bot account: an offline name, or a name from `minebot login`
-    world = "disposable"          # disposable | protected
     goal = ""                     # optional first goal
 
-``world`` is the explicit form of ``MINEBOT_CLIENT_DISPOSABLE_WORLD``: ``disposable`` lets the
-bot change the world (local test servers only), ``protected`` refuses world-changing tools.
-A third ``shared`` level waits for the world-ownership design and is rejected for now.
+The bot changes any world it plays in, as a player does. A ``world`` line left from when a
+profile chose whether it might is read and dropped; the next save leaves it out.
 """
 
 from __future__ import annotations
@@ -22,9 +20,9 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
-WORLD_MODES = ("disposable", "protected")
 _NAME = re.compile(r"[A-Za-z0-9_-]{1,32}")
-_FIELDS = ("address", "account", "world", "goal", "port")
+_FIELDS = ("address", "account", "goal", "port")
+_DROPPED = ("world",)
 
 
 class ProfileError(ValueError):
@@ -36,13 +34,8 @@ class ServerProfile:
     name: str
     address: str
     account: str = ""
-    world: str = "protected"
     goal: str = ""
     port: int | None = None  # client IPC port, when several bots share a machine
-
-    @property
-    def disposable(self) -> bool:
-        return self.world == "disposable"
 
 
 def default_path(environ: dict[str, str] | None = None) -> Path:
@@ -70,12 +63,12 @@ class ServerBook:
                 continue
             if not isinstance(table, dict):
                 raise ProfileError(f"{self.path}: {name} 应该是一个 [表]")
-            unknown = set(table) - set(_FIELDS)
+            unknown = set(table) - set(_FIELDS) - set(_DROPPED)
             if unknown:
                 raise ProfileError(f"{self.path}: [{name}] 有不认识的字段 {', '.join(sorted(unknown))}")
             self.profiles[name] = _validated(ServerProfile(
                 name=name, address=str(table.get("address") or ""), account=str(table.get("account") or ""),
-                world=str(table.get("world") or "protected"), goal=str(table.get("goal") or ""),
+                goal=str(table.get("goal") or ""),
                 port=int(table["port"]) if table.get("port") else None))
         if self.default and self.default not in self.profiles:
             raise ProfileError(f"{self.path}: default = {self.default!r} 没有对应的档案")
@@ -107,7 +100,6 @@ class ServerBook:
             lines.append(f"address = {_quote(profile.address)}")
             if profile.account:
                 lines.append(f"account = {_quote(profile.account)}")
-            lines.append(f"world = {_quote(profile.world)}")
             if profile.goal:
                 lines.append(f"goal = {_quote(profile.goal)}")
             if profile.port:
@@ -130,14 +122,9 @@ def _validated(profile: ServerProfile) -> ServerProfile:
     if not _NAME.fullmatch(profile.name):
         raise ProfileError(f"档案名 {profile.name!r} 只能用字母、数字、- 和 _")
     try:
-        host, _ = split_address(profile.address)
+        split_address(profile.address)
     except PingError as exc:
         raise ProfileError(f"[{profile.name}] address：{exc}") from exc
-    if profile.world not in WORLD_MODES:
-        hint = "（shared 要等世界所有权设计落地）" if profile.world == "shared" else ""
-        raise ProfileError(f"[{profile.name}] world 只能是 {' | '.join(WORLD_MODES)}{hint}")
-    if profile.disposable and host.lower() not in ("127.0.0.1", "localhost", "::1"):
-        raise ProfileError(f"[{profile.name}] world = \"disposable\" 只允许本地测试服")
     return profile
 
 
@@ -145,4 +132,4 @@ def _quote(value: str) -> str:
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-__all__ = ["WORLD_MODES", "ProfileError", "ServerBook", "ServerProfile", "default_path"]
+__all__ = ["ProfileError", "ServerBook", "ServerProfile", "default_path"]

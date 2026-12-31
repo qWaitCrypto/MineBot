@@ -256,3 +256,40 @@ class ToolObservationRuntimeIntegrationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_resume_design_from_scoped_build_receipt_after_partial_floor():
+    from minebot.app import body_program as bp
+    from minebot.app.runner import _model_tool_payload
+    from minebot.app.body_capability_tools import _build_cells_tool
+    from tests.unit.test_body_program import FakeHost, _run_with_functions
+
+    store = RuntimeStateStore(":memory:")
+    try:
+        archive = PersistentToolObservationArchive(store, RuntimeScope("server", "world", "Bot1"))
+        registry = ToolRegistry()
+        register_tool_observation_tools(registry, archive)
+        registry.register(_build_cells_tool(None))
+        targets = [{"pos": [x, 185, z], "block": "oak_planks"}
+                   for x in range(125, 132) for z in range(125, 132) if (x, z) != (130, 126)]
+        records = [dict(pos=t["pos"], wanted=t["block"], holds=i < 7, now="air" if i >= 7 else t["block"])
+                   for i, t in enumerate(targets)]
+        handle = archive.store(tool_name="build_cells", tool_call_id="job", complete=True,
+                               result=ToolResult(False, "cells_not_held", True, metrics={"cells": records}).to_payload())
+
+        class Resume(FakeHost):
+            async def read(self, tool, args):
+                registered = registry.get(tool)
+                raw = registered.callable(args).to_payload()
+                shown = _model_tool_payload(tool, raw, trace_ref="test", projector=registered.projector)
+                return bp.Result.from_read(tool, shown, raw)
+
+        functions = bp.program_functions(registry)
+        code = f'c=read_tool_observation("{handle}").targets\nbuild_cells(cells=c)'
+        run, host = _run_with_functions(code, functions, Resume())
+        assert len(host.steps) == 1, run.summary()
+        assert host.steps[0][1]["cells"] == targets
+        missing, host = _run_with_functions(code.replace(handle, "unknown"), functions, Resume())
+        assert not host.steps and "No design" in missing.summary()["end_reason"]
+    finally:
+        store.close()

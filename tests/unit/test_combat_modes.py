@@ -1,4 +1,4 @@
-"""Unit tests for combat FSM state/signals in modes.py (S5)."""
+"""Combat state transitions and signals in modes.py."""
 
 import unittest
 

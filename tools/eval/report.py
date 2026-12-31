@@ -1,7 +1,7 @@
 """Generate a from-zero evaluation report from immutable trace/server evidence.
 
 Interventions are optional RUN_DIR/interventions.jsonl records, one per line:
-{"ts": 1792401629.0, "kind": "difficulty_change", "note": "operator changed to easy"}
+{"ts": 1704110400.0, "kind": "difficulty_change", "note": "operator changed to easy"}
 ts accepts Unix seconds or an ISO8601 timestamp with offset. Missing files mean
 'unrecorded', not 'no interventions'. See wakes.py for legacy wake inference.
 
@@ -20,7 +20,7 @@ from zoneinfo import ZoneInfo
 
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from tools.eval.common import (BUSY_EVENTS, BusyTime, compact, iso, json_rows, player_files,
+from tools.eval.common import (BUSY_EVENTS, BusyTime, iso, json_rows, player_files,
                                quantiles, read_level, server_events, timestamp, trace_bounds, trace_events)
 from tools.eval.wakes import WAKE_EVENTS, Wakes
 
@@ -31,6 +31,7 @@ REPORT_EVENTS = BUSY_EVENTS | WAKE_EVENTS | {
     "event_loop_stalled", "body_events", "session_terminal", "reflex_loop_stopped",
     "work_decision_request", "work_decision_result",
     "life_project_started", "life_project_finished", "notice_queued", "ladder_low",
+    "review_queued", "review_started", "review_finished",
 }
 
 
@@ -79,11 +80,12 @@ def build_report(run_dir: Path, server_dir: Path, world_name: str, bot: str | No
     tool_calls, invocations, tool_failures, terminal_failures = Counter(), Counter(), Counter(), Counter()
     usage = defaultdict(Counter)
     llm_start = None
-    # Plan ladder (plan-ladder-20261028.md §7.11): who starts items, how they
+    # Plan ladder: who starts items, how they
     # end, time executing vs completed, the gap from one item to the next.
     ladder = {"starts": Counter(), "ends": defaultdict(Counter), "executing_s": Counter(),
               "completed_s": Counter(), "picks": Counter(), "gaps": [], "last_end": None}
     stalls = 0.0
+    reviews: list[dict] = []
     seen_terminal = set()
     bot_name = bot
     for row in trace_events(trace, REPORT_EVENTS):
@@ -91,6 +93,20 @@ def build_report(run_dir: Path, server_dir: Path, world_name: str, bot: str | No
         counts[event] += 1
         if bot_name is None:
             bot_name = row.get("bot") or row.get("session_id")
+        if event == "review_queued":
+            reviews.append({"queued_ts": ts, "trigger": row.get("trigger"), "facts": row.get("facts_summary")})
+        elif event == "review_started":
+            for review in reversed(reviews):
+                if review.get("started_ts") is None:
+                    review["started_ts"] = ts
+                    break
+        elif event == "review_finished":
+            for review in reversed(reviews):
+                if review.get("finished_ts") is None:
+                    review["finished_ts"] = ts
+                    review["conclusion"] = row.get("conclusion")
+                    review["changes"] = row.get("changes")
+                    break
         if event == "provider_manifest":
             # SDK traces have agent_start hooks; Responses traces do not.
             wakes.native = row.get("agent_kernel") == "responses" or row.get("kernel") == "responses"
@@ -200,7 +216,7 @@ def build_report(run_dir: Path, server_dir: Path, world_name: str, bot: str | No
     delta = dragon - (baseline or 0) if dragon is not None else None
     limitations = ["No interventions file means interventions were not recorded; it does not certify no help.",
                    "Fresh world, empty DB/life and seed preregistration cannot be verified retrospectively from these files.",
-                   "Old samples before the 2026-10-19 19:21 local sampler fix can omit items with components.",
+                   "Older samplers without nested component parsing can omit items with components.",
                    "Busy/idle uses explicit reflex work state; body idle can include planning or protection between calls.",
                    "Death causes require an unambiguous server message within 5 seconds; nearby mobs are not a cause."]
     if baseline is None:
@@ -250,6 +266,16 @@ def build_report(run_dir: Path, server_dir: Path, world_name: str, bot: str | No
         "body": {**busy.finish(start, end), "model_tool_calls_by_tool": dict(tool_calls),
                  "tool_invocations_by_tool": dict(invocations), "tool_failures": [{"tool": tool, "reason": reason, "count": n} for (tool, reason), n in tool_failures.most_common()],
                  "body_terminal_failures": [{"tool": tool, "reason": reason, "count": n} for (tool, reason), n in terminal_failures.most_common()]},
+        "thinking": {
+            "review_count": len(reviews),
+            "triggers": dict(Counter(str(r.get("trigger") or "unknown") for r in reviews)),
+            "reviews": reviews,
+            "review_to_agent_request_ratio": len(reviews) / counts["llm_end"] if counts["llm_end"] else None,
+            "project_rewrites_next_hour": None,
+            "stagnation_resolved_within_30m": None,
+            "stagnation_minutes": None,
+            "stagnation_minutes_per_hour": None,
+        },
         "engineering": {"event_loop_stalled_count": counts["event_loop_stalled"], "stalled_s": stalls,
                         "trace_bytes": trace_size, "trace_mb": trace_size / 1_000_000,
                         "trace_mb_per_hour": trace_size / 1_000_000 / (duration / 3600) if duration else None},
@@ -300,6 +326,15 @@ def render_report(report: dict) -> str:
         lines += ["Additional work_decision requests (not call_supervision_request):", ""]
         lines += table(["Purpose", "Requests", "Choices"], [(k,n,decision["work_choices_by_purpose"].get(k,{})) for k,n in sorted(decision["work_requests_by_purpose"].items())])
     ladder = report.get("ladder") or {}
+    thinking = report.get("thinking") or {}
+    lines += ["## Thinking", "",
+              f"Reviews: **{thinking.get('review_count', 0)}**; trigger distribution: {thinking.get('triggers', {})}; "
+              f"review/model-request ratio: {thinking.get('review_to_agent_request_ratio')}. ",
+              f"Stagnation minutes: {thinking.get('stagnation_minutes')}; per hour: {thinking.get('stagnation_minutes_per_hour')}; "
+              f"resolved within 30 minutes: {thinking.get('stagnation_resolved_within_30m')}.", ""]
+    lines += table(["Queued", "Trigger", "Started", "Finished", "Conclusion", "Changes"],
+                   [(r.get("queued_ts"), r.get("trigger"), r.get("started_ts"), r.get("finished_ts"),
+                     r.get("conclusion"), r.get("changes")) for r in thinking.get("reviews", [])])
     lines += ["## Plan ladder", "",
               f"Notices (plan ends that did not wake the Agent): **{ladder.get('notices', 0)}**; "
               f"low-water wakes: **{ladder.get('ladder_low', 0)}** "

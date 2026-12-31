@@ -18,11 +18,10 @@ from minebot.body.interaction_support import (
 from minebot.body.navigation import (
     SERVER_GOAL_SET_LIMIT,
     NavigationRunConfig,
-    pure_movement_navigation_config,
 )
 from minebot.body.reach import ReachIntent, block_reach_domains, round_robin_reach_goals
-from minebot.contract import Body, BreakContext, Position, ToolResult
-from minebot.game.navigation import GoalComposite, GoalNear
+from minebot.contract import Body, Position, ToolResult
+from minebot.game.navigation import NAVIGATION_INTERRUPTED, GoalComposite, GoalNear
 
 
 @dataclass(frozen=True)
@@ -173,13 +172,10 @@ class BlockApproachTransactions:
             goal = GoalComposite(tuple(GoalNear(pos, radius=0) for pos in domain.goals))
             navigation = self.navigator.navigate_to(
                 goal,
-                break_context=BreakContext.PATH,
-                config=pure_movement_navigation_config(
-                    replace(
-                        NavigationRunConfig(),
-                        max_segments=cfg.max_segments,
-                        segment_timeout_s=cfg.segment_timeout_s,
-                    )
+                config=replace(
+                    NavigationRunConfig(),
+                    max_segments=cfg.max_segments,
+                    segment_timeout_s=cfg.segment_timeout_s,
                 ),
             )
             selected_goal = _selected_goal(navigation, domain.goals)
@@ -196,14 +192,7 @@ class BlockApproachTransactions:
 
             if not navigation.success or navigation.reason != "arrived":
                 attempts.append(attempt)
-                if navigation.reason in {
-                    "preempted",
-                    "body_missing",
-                    "death",
-                    "respawned",
-                    "progress_yielded",
-                    "interrupted",
-                }:
+                if navigation.reason in NAVIGATION_INTERRUPTED:
                     return _terminal(
                         ToolResult(
                             False,
@@ -386,8 +375,6 @@ def _build_block_stand_domain(
             target=target.pos,
             interaction_radius=interaction_radius,
             vertical_offsets=None,
-            movement_profile="pure_movement",
-            mutation_profile="none",
             terminal_predicate="get_to_block_stand_domain",
         )
         for target in targets

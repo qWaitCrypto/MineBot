@@ -95,12 +95,23 @@ final class BodyIpc implements AutoCloseable {
         return await(message -> id.equals(string(message, "request_id")), 200, type + " got no reply");
     }
 
+    JsonObject worldRead(String scope, JsonObject params) {
+        String id = prefix + next++;
+        JsonObject request = new JsonObject();
+        request.addProperty("type", "world_read");
+        request.addProperty("request_id", id);
+        request.addProperty("scope", scope);
+        request.add("params", params);
+        send(request);
+        return await(message -> id.equals(string(message, "request_id")), 200, "world_read " + scope + " got no reply");
+    }
+
     JsonObject settings(JsonObject values) {
         String id = prefix + next++;
         JsonObject request = new JsonObject();
         request.addProperty("type", "settings");
         request.addProperty("request_id", id);
-        request.add("protected_positions", values.get("protected_positions"));
+        for (var entry : values.entrySet()) request.add(entry.getKey(), entry.getValue());
         send(request);
         return await(message -> id.equals(string(message, "request_id")) && "settings".equals(type(message)),
             100, "settings got no reply");
@@ -125,11 +136,67 @@ final class BodyIpc implements AutoCloseable {
         return start(request, timeoutTicks);
     }
 
+    String startWaterWalk(String goal, int timeoutTicks, boolean allowSwim) {
+        JsonObject navigation = new JsonObject();
+        navigation.addProperty("allow_swim", allowSwim);
+        navigation.addProperty("max_water_drop_depth", 1);
+        JsonObject request = new JsonObject();
+        request.addProperty("objective", "walk:" + goal);
+        request.add("navigation", navigation);
+        return start(request, timeoutTicks);
+    }
+
+    /** move_to's walk: a near goal with the navigation move_to sends by default. */
+    String startNear(int x, int y, int z, int radius, int timeoutTicks) {
+        JsonObject navigation = new JsonObject();
+        navigation.addProperty("allow_swim", true);
+        navigation.addProperty("aquatic_traversal", false);
+        JsonObject request = new JsonObject();
+        request.addProperty("objective", "near:" + x + ":" + y + ":" + z + ":" + radius);
+        request.add("navigation", navigation);
+        return start(request, timeoutTicks);
+    }
+
+    String startEscape(JsonArray to, int timeoutTicks) {
+        JsonObject request = new JsonObject();
+        request.addProperty("objective", "near:" + to.get(0) + ":" + to.get(1) + ":" + to.get(2) + ":0");
+        JsonObject navigation = new JsonObject();
+        navigation.addProperty("escape", true);
+        request.add("navigation", navigation);
+        return start(request, timeoutTicks);
+    }
+
+    /**
+     * A move_away's walk to the escape the state planned, turning onto fresh escapes until nothing can take more than
+     * maxDamage health within withinS seconds, as the move_away sends it.
+     */
+    String startFlight(JsonArray to, int timeoutTicks, double withinS, double maxDamage) {
+        JsonObject request = new JsonObject();
+        request.addProperty("objective", "near:" + to.get(0) + ":" + to.get(1) + ":" + to.get(2) + ":0");
+        JsonObject navigation = new JsonObject();
+        navigation.addProperty("escape", true);
+        navigation.addProperty("flight", true);
+        JsonObject until = new JsonObject();
+        until.addProperty("within_s", withinS);
+        until.addProperty("max_damage", maxDamage);
+        navigation.add("escape_until", until);
+        request.add("navigation", navigation);
+        return start(request, timeoutTicks);
+    }
+
     /** An objective walk, looking at the ground when lookDown (look_down). */
     String startObjective(String objective, int timeoutTicks, boolean lookDown) {
         JsonObject request = new JsonObject();
         request.addProperty("objective", objective);
         if (lookDown) request.addProperty("look_down", true);
+        return start(request, timeoutTicks);
+    }
+
+    /** An objective with extra request fields (scope_exempt for a protection walk). */
+    String startObjective(String objective, int timeoutTicks, JsonObject extra) {
+        JsonObject request = new JsonObject();
+        request.addProperty("objective", objective);
+        for (var entry : extra.entrySet()) request.add(entry.getKey(), entry.getValue());
         return start(request, timeoutTicks);
     }
 
@@ -171,6 +238,16 @@ final class BodyIpc implements AutoCloseable {
 
     JsonObject awaitCommand(String id, int timeoutTicks) {
         return terminal(id, timeoutTicks + 40, () -> {});
+    }
+
+    /** The progress frames of an action received so far. */
+    List<JsonObject> progressFrames(String id) {
+        for (JsonObject message; (message = incoming.poll()) != null; ) held.add(message);
+        List<JsonObject> frames = new ArrayList<>();
+        for (JsonObject message : held) {
+            if (id.equals(string(message, "action_id")) && "progress".equals(type(message))) frames.add(message);
+        }
+        return frames;
     }
 
     JsonArray worldEdits(String id) {

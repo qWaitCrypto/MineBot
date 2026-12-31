@@ -163,7 +163,8 @@ class SkillCatalogRenderTests(unittest.TestCase):
         self.assertTrue(lines[0].startswith("AVAILABLE_SKILLS"))
         for name in workspace.catalog.names:
             document = workspace.catalog.load(name)
-            self.assertIn(f"- {name}: {document.description}", lines)
+            # A Skill that writes whole ladder items names them after its description.
+            self.assertTrue(any(line.startswith(f"- {name}: {document.description}") for line in lines), name)
             self.assertNotIn(document.version, first)
         for absent in ("catalog_revision", "origin=", "head_version", "sha256:", "loadable=true"):
             self.assertNotIn(absent, first)
@@ -178,7 +179,8 @@ class SkillCatalogRenderTests(unittest.TestCase):
                            missing_tools=("craft_item",))
         self.assertEqual(
             _descriptor_line(document),
-            f"- resource-progression: {document.description} loadable=false missing_tools=[\"craft_item\"]",
+            f"- resource-progression: {document.description} Ladder items: iron-pick, bucket, iron-armour."
+            " loadable=false missing_tools=[\"craft_item\"]",
         )
 
 
@@ -189,13 +191,19 @@ class SkillFormatTests(unittest.TestCase):
         self.assertEqual(
             catalog.names,
             (
+                "dragon-ledger-end",
+                "dragon-ledger-nether",
+                "dragon-ledger-overworld",
                 "end-crystals",
                 "end-dragon-beds",
                 "end-dragon-fight",
                 "end-preparation",
                 "ender-eyes-stronghold",
                 "evidence-led-exploration",
+                "first-days",
+                "food-and-hunting",
                 "hostile-survival",
+                "mob-fights",
                 "nether-expedition",
                 "nether-portal",
                 "recovery-and-continuation",
@@ -205,18 +213,23 @@ class SkillFormatTests(unittest.TestCase):
         )
         loaded = catalog.load("resource-progression")
         self.assertTrue(loaded.version.startswith("sha256:"))
-        self.assertIn("authoritative inventory", loaded.content)
-        self.assertIn("prefer `collect_resource`", loaded.content)
-        self.assertIn("manual\n   `search_for_block` -> `move_to` -> `mine_block_collect` chain", loaded.content)
-        self.assertIn("Generic `move_to` is\n   coordinate travel", loaded.content)
-        self.assertIn("capability dependencies", loaded.content)
+        self.assertIn("live inventory and recipe dependencies", loaded.content)
+        self.assertIn("`collect_resource` covers candidate discovery", loaded.content)
+        self.assertIn("`mine_block_collect` targets an exact block", loaded.content)
+        self.assertIn("`move_to` reaches coordinates and leaves reach and\nline of sight", loaded.content)
         self.assertNotIn("/player", loaded.content)
         self.assertIn("Create, revise, merge, or retire", catalog.load("skill-authoring").description)
         exploration = catalog.load("evidence-led-exploration")
         self.assertIn("explore_for", exploration.tools)
         nether = catalog.load("nether-expedition")
         self.assertIn("equip_item", nether.tools)
-        self.assertIn("Never sleep in the Nether", nether.content)
+        self.assertIn("A portal near home makes the way back short", nether.content)
+        home_section = nether.content.split("### Home and expeditions", 1)[1].split("## Approach", 1)[0]
+        self.assertLessEqual(len(home_section.strip().splitlines()), 40)
+        self.assertIn("armour is worn, food and blocks are carried", home_section)
+        self.assertIn("not a universal kit", home_section)
+        self.assertIn("far bed or portal is", home_section)
+        self.assertIn("A bed explodes in the Nether", nether.content)
         self.assertIn("Blaze rods cannot be had on peaceful", nether.content)
 
     def test_parser_rejects_alias_duplicate_unknown_field_and_raw_command(self):

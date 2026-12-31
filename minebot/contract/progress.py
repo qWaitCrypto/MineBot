@@ -2,11 +2,37 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Protocol
 
 from .messages import BodyState
+
+
+MELEE_PARTIAL_REASONS = frozenset({
+    "timeout", "disengaged_low_health", "contact_lost", "no_path", "target_out_of_reach", "struck_out_of_reach",
+    "no_route_found", "no_line_of_sight", "not_reachable_without_breaking",
+})
+
+
+def observed_melee_health(metrics: object) -> tuple[float, float] | None:
+    """The health change on one continuously observed target, with a confirmed hit by this Body."""
+    if not isinstance(metrics, dict) or (
+        metrics.get("event") != "engageDone"
+        or not isinstance(metrics.get("action_id"), str)
+        or not metrics["action_id"]
+        or not isinstance(metrics.get("target_uuid"), str)
+        or not metrics["target_uuid"]
+        or metrics.get("target_id") != metrics["target_uuid"]
+        or metrics.get("persistent_target") is not True
+        or metrics.get("damage_observed") is not True
+    ):
+        return None
+    initial, final = metrics.get("target_initial_health"), metrics.get("target_health")
+    if any(type(value) not in (int, float) or not math.isfinite(value) for value in (initial, final)):
+        return None
+    return (initial, final) if initial > final >= 0 else None
 
 
 class ProgressStopReason(str, Enum):
@@ -16,10 +42,8 @@ class ProgressStopReason(str, Enum):
     BODY_TRANSPORT = "body_transport"
 
 
-# "This approach is not working" stops. The progress counters no longer stop
-# work (the Agent stays live and judges its approach from them), so these
-# reasons only appear in epochs recorded before 2026-10-15; restoring one never
-# closes work again.
+# Older epochs can contain these stop reasons. Restoring them leaves the
+# task active so the Agent can judge progress from the counters.
 REVIEWABLE_STOP_REASONS = frozenset(
     {ProgressStopReason.NO_PROGRESS, ProgressStopReason.EPISTEMIC_BUDGET}
 )
@@ -110,7 +134,9 @@ class LocalProgressController:
 
     def fingerprint(self, state: BodyState) -> str:
         pos = ",".join(f"{value:.1f}" for value in state.pos)
-        return "|".join([pos, f"{state.health:.1f}", str(int(state.food)), state.inventory_hash])
+        health = "?" if state.health is None else f"{state.health:.1f}"
+        food = "?" if state.food is None else str(int(state.food))
+        return "|".join([pos, health, food, state.inventory_hash])
 
     def observe_step(self, action_key: tuple[Any, ...], fingerprint: str) -> None:
         self.current_fingerprint = fingerprint

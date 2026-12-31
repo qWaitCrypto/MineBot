@@ -14,7 +14,6 @@ from minebot.body import (
     BlockApproachTransactions,
     BlockWork,
     ContainerTransactions,
-    ExplorationTransactions,
     FurnaceTransactions,
     InteractionTransactions,
     InventoryTransactions,
@@ -22,16 +21,13 @@ from minebot.body import (
     ResourceCollectionTransactions,
     UseTransactions,
 )
-from minebot.contract import Action, BreakContext, PerceptionResult, Region
+from minebot.contract import Action, PerceptionResult
 from minebot.game.composite_body import CompositeBody
-from minebot.game.governance import GovernancePolicy
 from minebot.game.java_body import JavaBody
-from minebot.game.java_body_adapter import GovernanceAnswerer, JavaBodyClient
+from minebot.game.own_blocks import OwnBlocks
+from minebot.game.java_body_adapter import JavaBodyClient
 
 from tests.unit.test_java_body_adapter import FakeBodyServer
-
-
-REGION = Region("test", (-64, -64, -64), (64, 320, 64))
 
 
 class ResourceOrchestrationServer(FakeBodyServer):
@@ -176,7 +172,6 @@ def test_default_provider_returns_the_existing_scarpet_body() -> None:
     runtime = build_body_provider(
         BodyProviderName.SCARPET,
         bot_name="Bot",
-        natural_region=REGION,
         scarpet_body=scarpet,
     )
 
@@ -190,7 +185,6 @@ def test_composite_constructs_java_body_without_connecting_at_startup() -> None:
     runtime = build_body_provider(
         "composite",
         bot_name="Bot",
-        natural_region=REGION,
         scarpet_body=_scarpet(),
         java_connect=lambda: server,
     )
@@ -199,8 +193,6 @@ def test_composite_constructs_java_body_without_connecting_at_startup() -> None:
     assert runtime.java_body is not None
     assert runtime.java_body._client.negotiated is False
     assert runtime.java_body._read_client is not runtime.java_body._client
-    assert runtime.java_body._client._governance is not None
-    assert runtime.java_body._read_client._governance is runtime.java_body._client._governance
 
 
 def test_java_read_lane_does_not_subscribe_to_live_action_events() -> None:
@@ -208,7 +200,6 @@ def test_java_read_lane_does_not_subscribe_to_live_action_events() -> None:
     runtime = build_body_provider(
         "java",
         bot_name="Bot",
-        natural_region=REGION,
         java_connect=lambda: server,
     )
     assert runtime.java_body is not None
@@ -229,7 +220,6 @@ def test_java_backed_providers_enable_the_single_java_survival_owner() -> None:
     java_runtime = build_body_provider(
         "java",
         bot_name="Bot",
-        natural_region=REGION,
         java_connect=lambda: java_server,
     )
     assert java_runtime.java_body is not None
@@ -241,7 +231,6 @@ def test_java_backed_providers_enable_the_single_java_survival_owner() -> None:
     composite_runtime = build_body_provider(
         "composite",
         bot_name="Bot",
-        natural_region=REGION,
         scarpet_body=_scarpet(),
         java_connect=lambda: composite_server,
     )
@@ -471,49 +460,21 @@ def test_composite_unknown_capability_returns_java_gap_without_scarpet_fallback(
     scarpet.execute.assert_not_called()
 
 
-def test_composite_governance_structure_read_uses_java_world_facts() -> None:
-    server = FakeBodyServer()
-    scarpet = _scarpet()
-    runtime = build_body_provider(
-        "composite",
-        bot_name="Bot",
-        natural_region=REGION,
-        scarpet_body=scarpet,
-        java_connect=lambda: server,
-    )
-
-    runtime.governance.can_break(
-        (1, 64, 0),
-        "minecraft:oak_log",
-        BreakContext.COLLECT,
-        explicit_target=True,
-    )
-
-    assert any(
-        request.get("type") == "WORLD_READ" and request.get("scope") == "blockCells"
-        for request in server.requests
-    )
-    scarpet.perceive.assert_not_called()
-
-
 def test_invalid_provider_is_rejected() -> None:
     with pytest.raises(BodyProviderConfigError, match="MINEBOT_BODY_PROVIDER"):
-        build_body_provider("automatic", bot_name="Bot", natural_region=REGION)
+        build_body_provider("automatic", bot_name="Bot")
 
 
 def test_java_provider_uses_canonical_move_to_tool() -> None:
     runtime = build_body_provider(
         "java",
         bot_name="Bot",
-        natural_region=REGION,
         java_connect=lambda: FakeBodyServer(),
     )
     registry = build_phase1_registry(
         runtime.body,
         Phase1RuntimeConfig(
-            natural_region=REGION,
             body_provider="java",
-            governance_policy=runtime.governance,
         ),
     )
 
@@ -524,6 +485,26 @@ def test_java_provider_uses_canonical_move_to_tool() -> None:
     assert "navigate_to" not in registry.names()
 
 
+def _move_to_deadline_s(server: FakeBodyServer, params: dict) -> float:
+    runtime = build_body_provider("java", bot_name="Bot", java_connect=lambda: server)
+    registry = build_phase1_registry(runtime.body, Phase1RuntimeConfig(body_provider="java"))
+    registry.get("move_to").callable(params)
+    navigate = next(r for r in server.requests if r.get("type") == "NAVIGATE")
+    return navigate["timeout_ticks"] / 20.0
+
+
+def test_a_walk_without_a_time_of_its_own_gets_time_by_its_length() -> None:
+    near = _move_to_deadline_s(FakeBodyServer(), {"pos": [10, 64, -4], "radius": 1})
+    # About 110 blocks away, mostly straight down: twelve seconds is no time
+    # for a Body that digs part of its way.
+    far = _move_to_deadline_s(FakeBodyServer(), {"pos": [40, -40, 30], "radius": 2})
+    given = _move_to_deadline_s(FakeBodyServer(), {"pos": [40, -40, 30], "radius": 2, "timeout_s": 30})
+
+    assert near == 12.0
+    assert far >= 100.0
+    assert given == 30.0
+
+
 def test_java_provider_wires_known_target_movement_to_the_objective_navigator() -> None:
     body = _scarpet()
     objective_navigator = Mock(name="objective_navigator")
@@ -531,7 +512,7 @@ def test_java_provider_wires_known_target_movement_to_the_objective_navigator() 
 
     with (
         patch(
-            "minebot.app.phase1_runtime.NavigationTransactions.server_side",
+            "minebot.app.phase1_runtime.NavigationTransactions",
             return_value=legacy_navigator,
         ),
         patch(
@@ -546,10 +527,6 @@ def test_java_provider_wires_known_target_movement_to_the_objective_navigator() 
             "minebot.app.phase1_runtime.BlockWork",
             wraps=BlockWork,
         ) as work,
-        patch(
-            "minebot.app.phase1_runtime.ExplorationTransactions",
-            wraps=ExplorationTransactions,
-        ) as exploration,
         patch(
             "minebot.app.phase1_runtime.ResourceCollectionTransactions",
             wraps=ResourceCollectionTransactions,
@@ -581,13 +558,14 @@ def test_java_provider_wires_known_target_movement_to_the_objective_navigator() 
     ):
         build_phase1_registry(
             body,
-            Phase1RuntimeConfig(natural_region=REGION, body_provider="java"),
+            Phase1RuntimeConfig(body_provider="java"),
         )
 
-    objective_factory.assert_called_once_with(body)
+    own_blocks = work.call_args.kwargs["own_blocks"]
+    assert isinstance(own_blocks, OwnBlocks)
+    objective_factory.assert_called_once_with(body, own_blocks=own_blocks)
     assert pickup.call_args.args[1] is objective_navigator
     assert work.call_args.kwargs["navigator"] is objective_navigator
-    assert exploration.call_args.args[1] is objective_navigator
     assert resource_collection.call_args.args[1] is objective_navigator
     assert block_approach.call_args.args[1] is objective_navigator
     assert inventory.call_args.kwargs["navigator"] is objective_navigator
@@ -598,22 +576,18 @@ def test_java_provider_wires_known_target_movement_to_the_objective_navigator() 
 
 
 def test_java_provider_uses_canonical_collect_domain_tool() -> None:
-    policy = GovernancePolicy(natural_regions=[REGION])
     server = ResourceOrchestrationServer({(1, 64, 0): "oak_log"})
     body = JavaBody(
         JavaBodyClient(
             "Bot",
             lambda: server,
-            GovernanceAnswerer(policy),
         ),
         "Bot",
     )
     registry = build_phase1_registry(
         body,
         Phase1RuntimeConfig(
-            natural_region=REGION,
             body_provider="java",
-            governance_policy=policy,
         ),
     )
 
@@ -644,22 +618,19 @@ def test_java_provider_uses_canonical_collect_domain_tool() -> None:
 
 
 def test_java_collect_quantity_is_python_loop_over_designated_actions() -> None:
-    policy = GovernancePolicy(natural_regions=[REGION])
     server = ResourceOrchestrationServer({
         (1, 64, 0): "iron_ore",
         (4, 64, 0): "iron_ore",
         (7, 64, 0): "deepslate_iron_ore",
     })
     body = JavaBody(
-        JavaBodyClient("Bot", lambda: server, GovernanceAnswerer(policy)),
+        JavaBodyClient("Bot", lambda: server),
         "Bot",
     )
     registry = build_phase1_registry(
         body,
         Phase1RuntimeConfig(
-            natural_region=REGION,
             body_provider="java",
-            governance_policy=policy,
         ),
     )
 
@@ -694,22 +665,18 @@ def test_java_collect_quantity_is_python_loop_over_designated_actions() -> None:
 
 
 def test_java_provider_keeps_block_targets_separate_from_expected_drops() -> None:
-    policy = GovernancePolicy(natural_regions=[REGION])
     server = ResourceOrchestrationServer({(1, 64, 0): "iron_ore"})
     body = JavaBody(
         JavaBodyClient(
             "Bot",
             lambda: server,
-            GovernanceAnswerer(policy),
         ),
         "Bot",
     )
     registry = build_phase1_registry(
         body,
         Phase1RuntimeConfig(
-            natural_region=REGION,
             body_provider="java",
-            governance_policy=policy,
         ),
     )
 
@@ -730,10 +697,9 @@ def test_java_provider_keeps_block_targets_separate_from_expected_drops() -> Non
 
 
 def test_java_body_does_not_replace_explicit_empty_expected_items() -> None:
-    policy = GovernancePolicy(natural_regions=[REGION])
     server = FakeBodyServer()
     body = JavaBody(
-        JavaBodyClient("Bot", lambda: server, GovernanceAnswerer(policy)),
+        JavaBodyClient("Bot", lambda: server),
         "Bot",
     )
 
@@ -757,15 +723,12 @@ def test_java_provider_uses_canonical_go_to_surface_tool() -> None:
     runtime = build_body_provider(
         "java",
         bot_name="Bot",
-        natural_region=REGION,
         java_connect=lambda: server,
     )
     registry = build_phase1_registry(
         runtime.body,
         Phase1RuntimeConfig(
-            natural_region=REGION,
             body_provider="java",
-            governance_policy=runtime.governance,
         ),
     )
 
@@ -789,15 +752,12 @@ def test_java_provider_uses_one_dig_down_objective_without_legacy_move_to() -> N
     runtime = build_body_provider(
         "java",
         bot_name="Bot",
-        natural_region=REGION,
         java_connect=lambda: server,
     )
     registry = build_phase1_registry(
         runtime.body,
         Phase1RuntimeConfig(
-            natural_region=REGION,
             body_provider="java",
-            governance_policy=runtime.governance,
         ),
     )
 
@@ -823,15 +783,12 @@ def test_java_only_provider_uses_indexed_world_truth_without_legacy_structure_re
     runtime = build_body_provider(
         "java",
         bot_name="Bot",
-        natural_region=REGION,
         java_connect=lambda: server,
     )
     registry = build_phase1_registry(
         runtime.body,
         Phase1RuntimeConfig(
-            natural_region=REGION,
             body_provider="java",
-            governance_policy=runtime.governance,
         ),
     )
 
@@ -846,3 +803,16 @@ def test_java_only_provider_uses_indexed_world_truth_without_legacy_structure_re
     assert result.success is True
     assert result.reason == "resource_domain_collected"
     assert server.verdict_seen == [("mp-1", True)]
+
+
+def test_station_is_not_an_exact_feet_destination_or_a_successful_arrival():
+    from minebot.app.phase1_runtime import _move_to_tool
+
+    body = Mock()
+    body.execute.return_value = Mock(ok=True, accepted=True, complete=False)
+    body.await_action_terminal.return_value = Mock(data={"success": False, "reason": "feet_target_is_station"})
+    result = _move_to_tool(Mock(), body).callable({"pos": [128, 181, 115], "timeout_s": 10})
+    assert not result.success and not result.can_retry
+    assert result.reason == "feet_target_is_station" and "radius=1" in result.next_suggestion
+    assert "spawner" in result.next_suggestion and "mine_block" in result.next_suggestion
+    assert body.execute.call_count == 1

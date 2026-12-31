@@ -88,6 +88,41 @@ def test_ipc_control_is_correlated_and_returns_client_state() -> None:
     assert result["allow_break"] is False
 
 
+def test_ipc_look_is_a_correlated_read_during_an_action() -> None:
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = listener.getsockname()[1]
+    accepted = threading.Event()
+
+    def server() -> None:
+        with listener:
+            connection, _ = listener.accept()
+            with connection:
+                action = _recv(connection)
+                assert action["type"] == "command"
+                action_id = action["action_id"]
+                _send(connection, {"type": "accepted", "action_id": action_id})
+                accepted.set()
+                request = _recv(connection)
+                assert request == {"type": "look", "mode": "faces", "request_id": request["request_id"]}
+                _send(connection, {"type": "look", "request_id": request["request_id"], "image_base64": "test"})
+                _send(connection, {"type": "terminal", "action_id": action_id,
+                                   "status": "completed", "reason": "goal_reached"})
+
+    server_thread = threading.Thread(target=server)
+    server_thread.start()
+    result = []
+    with RealClientIpc(port=port) as client:
+        action_thread = threading.Thread(target=lambda: result.append(client.command("goto:4:70:9")))
+        action_thread.start()
+        assert accepted.wait(2)
+        assert client.look("faces")["image_base64"] == "test"
+        action_thread.join()
+    server_thread.join()
+    assert result[0].completed
+
+
 def test_ipc_control_preserves_a_correlated_client_refusal() -> None:
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
@@ -218,7 +253,7 @@ def test_a_lost_client_is_reported_and_a_new_connection_can_be_opened() -> None:
 
 
 def test_a_cancel_that_reaches_the_client_before_its_command_is_not_a_refused_command() -> None:
-    """Review 2026-10-17: an interrupt can cancel a reserved action before the
+    """An interrupt can cancel a reserved action before the
     worker sends the command; the client refuses the cancel, then runs it."""
     def replies(cancel):
         assert cancel["type"] == "cancel"
@@ -238,7 +273,7 @@ def test_a_cancel_that_reaches_the_client_before_its_command_is_not_a_refused_co
 
 
 def test_a_reply_that_arrived_before_the_loss_survives_a_reconnect() -> None:
-    """Review 2026-10-17: connect() emptied the inbox, so a terminal the reader
+    """connect() emptied the inbox, so a terminal the reader
     had queued before EOF was gone when its waiter looked."""
     import time
 
@@ -269,7 +304,7 @@ def test_a_reply_that_arrived_before_the_loss_survives_a_reconnect() -> None:
     thread.join()
 
 
-def test_ipc_command_carries_look_down_only_when_asked() -> None:
+def test_ipc_command_carries_walk_options_only_when_asked() -> None:
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
     listener.listen(1)
@@ -290,9 +325,46 @@ def test_ipc_command_carries_look_down_only_when_asked() -> None:
     thread = threading.Thread(target=server)
     thread.start()
     with RealClientIpc(port=port) as client:
-        client.command("near:4:70:9:1", action_id="ld1", look_down=True)
+        policy = {"allow_swim": False, "max_water_drop_depth": 0}
+        client.command("near:4:70:9:1", action_id="ld1", look_down=True, navigation=policy)
         client.command("near:4:70:9:1", action_id="ld2")
     thread.join()
 
     assert requests[0]["look_down"] is True
+    assert requests[0]["navigation"] == policy
     assert "look_down" not in requests[1]
+    assert "navigation" not in requests[1]
+
+
+@pytest.mark.parametrize("kind", ["retarget", "sidestep", "rejected"])
+def test_action_waiter_leaves_control_reply_for_its_request(kind, monkeypatch):
+    # The action waiter wakes first. Both replies name the same action, but
+    # only the control waiter owns the request id, even after termination.
+    client = RealClientIpc(timeout_s=0.02)
+    monkeypatch.setattr(client, "_request_id", lambda prefix: "control-1")
+    monkeypatch.setattr(client, "send", lambda message: None)
+    reply = {"type": kind, "action_id": "a1", "request_id": "control-1",
+             "ok": False, "reason": "action_not_active"}
+    client._messages.extend([reply, {"type": "terminal", "action_id": "a1",
+                                      "status": "completed", "reason": "target_dead"}])
+    assert client.command("goto:4:70:9", action_id="a1").completed
+    if kind == "rejected":
+        with pytest.raises(RealClientRejected, match="action_not_active"):
+            client.control("retarget", action_id="a1", target_id="next")
+    else:
+        assert client.control(kind, action_id="a1", target_id="next") == reply
+
+
+def test_implicit_action_ids_are_unique_across_ipc_clients(monkeypatch):
+    # One game keeps its action history across adapter restarts.
+    def issue():
+        ipc = RealClientIpc()
+
+        def answer(message):
+            ipc._messages.append({"type": "terminal", "action_id": message["action_id"],
+                                  "status": "completed", "reason": "goal_reached"})
+
+        monkeypatch.setattr(ipc, "send", answer)
+        return ipc.command("near:0:64:0:1").action_id
+
+    assert issue() != issue()

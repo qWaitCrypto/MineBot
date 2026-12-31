@@ -1,217 +1,186 @@
 ---
 name: end-dragon-fight
-description: Read this first whenever the goal is the Ender Dragon, before or on entering the End. The whole fight - clear the crystals, then kill the perched dragon with the sword - and staying alive against breath, charges, endermen and the void. Mount it on the ladder item that kills the dragon.
+description: Read this before or on entering the End when the goal is the Ender Dragon. How the fight works (crystals heal it, it is killed at its head while it perches) and what in the End takes the Body's life (its breath, its charges and wings, endermen, the void).
 tools:
+  - read_nearby_entities
   - read_state
   - move_to
   - ranged_attack
   - engage_entity
+  - consume_item
   - pillar_up
   - dig_down
   - place_block
   - use_on_block
   - equip_item
+  - set_walk_gaze
+  - set_movement
 ---
 
 # End Dragon Fight
 
 ## Purpose
 
-Kill the Ender Dragon, the last and hardest step. Use this from entering the
-End until the dragon is dead: how to organise the fight as ladder items and
-what to watch for; the Body and Decision do the moment-to-moment moves.
+Kill the Ender Dragon. This skill is knowledge of how the dragon and the End
+behave; the plan is yours, made from what you see, and the Body and Decision
+do the moment-to-moment moves inside it.
 
 ## Done When
 
-- The dragon is gone from a fresh entity read and no longer reappears, and the
-  exit portal in the middle of the island is open (it lights up when the dragon
-  dies).
-- A hit, an explosion or a low health number is not a kill. Only the dragon's
-  absence counts.
+- The dragon is gone from a fresh entity read and does not reappear, and the
+  exit portal in the middle of the island is open.
+- A hit, an explosion or a low health number is not a kill.
 
 ## Approach
 
-1. Arrive prepared (the kit is in `end-preparation`; at least 2 stacks of
-   arrows). You cannot go back for more: the only way out before the kill is
-   death.
-2. On arrival, look before acting. Read the entities: the dragon, the crystals
-   on top of the obsidian pillars (each says whether it is `caged`), endermen
-   near you. Note where the island edge is. You arrive (also after every
-   death) on the obsidian platform floating off the island's outer edge.
-   Get off it and 20+ blocks inland before any fight: a dragon hit there
-   throws the Body into the void (run-28: two deaths). `move_to` or
-   `keep_moving` with an inland circle both get there (they build up off it).
-3. Choose a route (see Routes) from what you carry and what you see. Write it
-   as ladder items, one item per stage, each with its own "when", and mount
-   the matching route skill (`end-crystals`, `end-dragon-beds`) on the item
-   that needs it. Example ladder: "clear the open crystals with arrows" →
-   "clear the caged crystals" → "kill the dragon with the sword while it
-   perches".
-4. Two settings on arrival and again after every death (death resets both):
-   `set_walk_gaze` with `look_down: true` (the Body looks at the ground
-   whenever it does not aim, walking or standing; a level gaze angers
-   endermen: staged level 3/3, down 0/3), and `set_movement` with
-   `mode: keep_moving` (see Rhythm). STATE shows both; after a death it says
-   which one the death turned off.
-5. Once, on first arrival (rules outlive a death), write this rule without
-   a call (`update_life`), in these words:
-   `{"when": "any end crystal still stands", "then": "do not shoot the dragon: arrows are finite and only for the crystals"}`.
-   Decision shoots on its own when a bow is carried (run-31: 78 of ~130
-   arrows into the dragon without the rule). Keep these exact words and keep
-   the rule until no crystal is left: in run-32 rewrites ("do not attack,
-   chase or engage the dragon") made it shoot more, and deleting it more
-   still. SHOTS in your context says who loosed each arrow at what.
-6. While the fight runs, keep one rule in mind for every item: a position that
-   is low, covered and away from the edge is where the Body survives. High,
-   open and near the edge is where it dies.
-7. After each stage, read the result and the entities again before starting
-   the next one. If the dragon's health stops falling for a whole stage, the
-   route is wrong: change the ladder, do not repeat the same item.
+### How the fight works
 
-### How to run the fight (lessons from run-11)
+- **Crystals heal it.** An End crystal on top of an obsidian pillar heals the
+  dragon 1 health every half second whenever the dragon is within about 32
+  blocks of it, whatever the dragon is doing: circling, flying in or
+  perched. A circle can bring the dragon back into healing range after
+  a perch elsewhere. Four seconds of healing can undo a diamond sword
+  blow on its head (7 health). Time in melee also exposes the Body to
+  breath and wing pushes. Breaking the crystal whose beam is healing the
+  dragon deals 10 damage to the dragon. See `end-crystals`.
+- **Arrows are finite.** What you carry into the End is all you have; a
+  death does not bring more. An open crystal takes one to three. While a
+  crystal heals the dragon, arrow damage can be restored.
+- **It is killed at its head while it perches.** The dragon lands on the exit
+  portal and perches there for a while. A sword blow on its head does full
+  damage, on the body or wings a quarter; arrows glance off a perched dragon.
+  A perch ends after it takes about 50 damage, so a few perches of blows on
+  the head kill it. Once no crystal stands, arrows at the flying dragon do
+  damage too (at the head, full; elsewhere a quarter).
+- **Read its phase.** `read_nearby_entities(match="ender_dragon", radius=64)`
+  returns `phase`, `phase_id` and `projectiles_glance` on the dragon's row.
+  `pos` tracks its body, `head_pos` its head when measured. A low altitude or
+  a small `distance` to a wing alone tells you little about a sword strike.
+  Circling high, it does not come at anyone. Flying in and landing, it comes
+  down onto the exit portal; perched and looking around, it turns on whoever
+  is nearest within 20 blocks and breathes fire at them, and with nobody that
+  near it takes off after about 5 seconds and charges the nearest player
+  within 150 blocks. A charge's blow throws a Body tens of blocks.
+- **A blow up high is a fall.** Each touch of its breath pushes the Body
+  about half a block out from the cloud, and a charge or a wing throws it far.
+  On a pillar top, a tower or any edge above a drop, one hit can send the
+  Body over; most deaths in this fight are that fall, not the blow. The
+  perched dragon is fought from the ground in front of its head, never from
+  a pillar or a raised edge.
+- **Climbing to a crystal.** First check the firing angle from the ground.
+  For a cage, `ranged_attack` with a pickaxe in the hotbar can open its own
+  gap. Preserve cover below the arrow. A clear opening at the crystal's base
+  can expose the whole Body to a lethal blast even in diamond armour. See
+  `end-crystals` for reading the cost and choosing an angle.
+- **A way down.** A climb between dives can put the pillar between you
+  and the dragon. Check the column above your start cell with `read_blocks`.
+  `pillar_up` breaks overhead blocks, which can take a long time under
+  obsidian. On a narrow column the only dry way down may be the column
+  itself. You can give Decision a descent with `update_life`, using the
+  actual ground height and a condition specific to that column. For example
+  `{"when":"on my column above a drop with the dragon approaching","then":"descend the column","call":{"tool":"dig_down","arguments":{"target_y":<ground y>}}}`.
+  Retire the rule once down.
+- **Its wings push.** While it is not perched, anything beside its wings is
+  flung, off the island if the edge is near. Once no crystal stands,
+  `engage_entity` on it holds the Body out of its push reach while it moves
+  faster than a chase, and goes in when it stands still; while a crystal
+  stands, the same call keeps the Body under its wings and breath for blows
+  that are healed back.
+- **Its breath lies on the ground** around the exit portal as clouds that
+  take health every second through any armour. The frame says when the Body
+  stands where the place takes health, and which steps end out of it.
+- **Endermen** fill the End. A calm one does nothing. One turns on the Body
+  when the Body looks it in the face, hits it, or blows up a crystal beside it
+  (the game counts the blast as the Body's); arrows never hurt them. The ones
+  the dragon's breath or wings hurt go after the dragon. An angry one hits
+  hard; it is 3 blocks tall and cannot follow under a 2-high roof.
+- **The Body's eyes are your setting.** `set_walk_gaze` `keep_off_faces`
+  keeps every walk, shot and use from looking an enderman in the face (a shot
+  whose line would pass a face waits or ends with `enderman_in_line` and
+  where it stands); `look_down` keeps walks looking at the ground. A death
+  ends both; STATE says which are on.
+- **The void and the edge.** You arrive, and come back after a death, on an
+  obsidian platform off the island's outer edge. Falling off the island kills.
+  The frame says where the ground falls away beside the Body and which steps
+  end at an edge.
+- **Beds explode** when used in the End; one blown beside the dragon's head
+  does heavy damage, and one blown where the Body stands hurts or kills it.
 
-The Body cannot fight between plans (run-11: no plan in 835 of 1111 frames).
-- **Give a plan time.** Once a plan is running, let it run at least 3 minutes
-  before judging it. Judge by what it achieved (crystals gone, dragon health
-  over time), not by one bad moment.
-- **Do not take control to "win the Body back".** The protective choices
-  Decision makes during a plan come from the frame and from your own rules.
-  If a rule drags the Body into a fight you did not want, change the rule.
-  If the plan is wrong, revise or replace the plan; do not fight the reflex.
-- **Always have the next plan running.** Before one stage ends, know the next
-  one. A dead time with no plan is the most dangerous state in the End.
-- **Return to station.** Plans drift: the Body is pushed, thrown or chases a
-  target. Each stage should start by going back to its area (`set_movement`
-  with an explicit `center` does this), not by waiting for a condition that can
-  only happen at the old spot.
-- **How rules work.** A rule with a call is offered to Decision as that call
-  when its condition holds. A rule without a call is your standing words:
-  Decision reads them in every frame and picks among the concrete actions on
-  offer (stepping out of a place that takes health is always among them).
-  - Add "and the Body is not losing health" to keep-working rules, and "no
-    breath cloud near" to eat rules (eating in breath killed three times in
-    run-15; "dragon far → keep working" held while the Body stood in breath).
-  - Rules are not attack orders: "hit the dragon within 20 blocks" pulled
-    the Body into open melee and killed it twice.
+### Planning
 
-### Facts you can rely on (do not re-derive each time)
+- Arrive prepared (`end-preparation`). Read before acting: the dragon, the
+  crystals, the endermen near you, where the edge is.
+- Write the fight as ladder items, one stage each with its own "when", and
+  mount the stage skills (`end-crystals`, `end-dragon-beds`) on the items
+  that need them.
 
-- A crystal heals the dragon while it is within about 32 blocks (about 2
-  health per second). While any crystal stands, all damage is healed back,
-  perch hits too: after each perch it flies past the pillars (run-27: sword
-  200 → 168, healed to 200 within a minute). Only with every crystal gone
-  does damage stay done.
-- Arrows are finite: what you carry into the End is all you have, and a death
-  does not bring more. An open crystal takes 1–3; keep enough for every crystal
-  still standing. The dragon in flight moves ~25 blocks per second and arrows
-  at it miss: do not shoot it (run-29: 165 arrows at it, its health never
-  moved, none left for the crystals).
-- Crystals on low towers (top below about y 90) can be shot flat from the
-  ground at ~40 blocks. Crystals on tall towers (y 90–105) cannot: the arrow
-  strikes the tower's edge. For those, `pillar_up` beside the tower (or stand
-  on a neighbouring tower top) and shoot level.
-- Endermen hurt by the dragon are angry with the dragon, not with you.
-- The sword is the killing weapon. A hit on the dragon's head deals the full
-  sword damage; a hit on its body or wings only about a quarter. A perched
-  dragon lowers its head toward the ground near the portal: that is where to
-  hit.
-- The exit portal in the middle is where the dragon lands and breathes fire.
-  While any crystal stands, stay 20+ blocks from it; go there only for the
-  kill (run-29: six breath deaths beside it with crystals still up).
+Use the dragon's current phase, crystal observations, ground and available
+weapons when planning an attack. A wider entity read with
+`match="end_crystal"` includes tracked crystals beyond shooting range.
+Pillars outside the client's tracking range remain unknown.
+Arrows can hit the flying dragon and glance off during a perch. The Body can
+reach the head with `engage_entity` from the ground. `disengage_health`
+gives a melee attempt an optional health floor.
 
-### Rhythm: keep moving, like a player
-
-A player in the End is never planted. Standing still in the open is how the
-Body dies; it is not "waiting safely".
-- **Dragon circling (high, far):** never shoot at it (see Facts); use the
-  time on crystals or move between covered spots.
-- **Dragon diving or charging toward you:** move sideways across its line,
-  not straight back, and not toward the edge. Then go on with the work.
-- **Dragon perched on the exit portal (its phase says so):** with every
-  crystal gone, the kill window (while any stands, shoot crystals: hits on
-  the perch are healed back afterwards, see Facts). Sword in
-  hand, walk in beside its head (not in front of it: its
-  breath goes forward from the head), keep hitting the head with
-  `engage_entity` until it takes off, then step away from the portal. Several
-  perches with the crystals gone kill it.
-- **Breath cloud on the ground:** you are in a place that takes health — step
-  out first, then decide. Never finish a shot inside it.
-- **The legs: `set_movement`.** With `mode: keep_moving` (a centre on the
-  island away from the edge and the exit portal, radius 10–16) the Body walks
-  or sprints about the area by itself. A shot, eating or the shield happen
-  while it walks; a walk, a dodge, placing or `pillar_up` holds the legs and
-  they go on afterwards. It ends only when you set `stand`, at death, or when
-  the Body cannot move (you are told where and why). No plan or call is
-  needed to keep moving, and nothing has to "resume" it.
-- **The moments: rules with a call.** With the legs moving, say when to act;
-  Decision offers the call in every frame where its `when` holds and the Body
-  does it on the move. Example (`update_life` rules; adapt):
-
-```json
-[{"when": "an open end crystal (not caged) is within 40 blocks and the Body is not losing health", "call": {"tool": "ranged_attack", "arguments": {"target": "end_crystal", "weapon": "bow", "max_range": 40}}},
- {"when": "no end crystal is left, the dragon is perched on the exit portal within 6 blocks and health is above 12", "call": {"tool": "engage_entity", "arguments": {"target": "ender_dragon", "disengage_health": 8, "timeout_s": 30}}}]
-```
-
-  Stages that are whole tasks (caged crystals, beds) stay ladder items with
-  work; the legs go on after each of their actions.
-- **Cover:** a 2-high roof (a few obsidian or cobblestone blocks over your
-  head, open on one side) blocks breath, stops endermen (they are 3 tall) and
-  is where you shoot crystals from. Build one early, before the first crystal,
-  not after the first death.
+- Write a short program: read the fight, take one step (one arrow, blows
+  for about ten seconds, or one walk), then return. Decision can choose
+  again on fresh facts when the dragon perches or takes off.
+- After each stage read the dragon's health and the crystals again. If its
+  health stops falling for a whole stage, the plan is wrong: change it, do
+  not repeat the same item.
+- Your standing rules reach Decision in every frame. A rule without a call
+  is words Decision weighs; leaving a place that takes health is always on
+  offer. Rules are conditions and intentions, not attack orders.
+- Write a rule's condition in the frame's own words ("the Body is not
+  standing in a place that takes health", "the ground falls away beside the
+  Body"): the frame says what is seen as a place, not by its kind, so a
+  condition naming a kind of cloud reads as never met and the rule fires
+  inside it.
+- To wait for healing use `until(lambda f: f.health >= 20, timeout=60, meanwhile='free')`.
+  Other items can run during the wait; it does not keep the Body in cover.
 
 ## Routes
 
-**A. Crystals first, then the sword (the main route; use this one).**
-- Crystals heal the dragon (see Facts): remove every one of them first.
-- Open crystals: shoot from the ground at range (`ranged_attack`; the Body
-  aims with arrow drop). One arrow is usually enough.
-- Caged crystals (`caged=true`, iron bars around them): pillar up beside the
-  pillar, break the bars from where you stand, step back, shoot or hit the
-  crystal from a few blocks away, then dig back down. Details in `end-crystals`.
-- Then, with no crystal left, the kill: when the dragon perches on the exit
-  portal (its phase says so), go in beside the head and hit it with the sword
-  (`engage_entity`) for as long as it stays; repeat on every perch. Keep
-  health above about 12 for each perch (eat between perches, out of breath).
+- **Sword and bow.** The head takes full melee damage during a perch.
+  Arrows can hit the head during flight and glance off the perched dragon.
+  Each remaining crystal can restore damage within its healing range.
+- **Beds.** A blast beside the perched head damages the dragon. Crystal
+  healing can replace the damage. `place_block` places the bed without
+  triggering it. `use_on_block` triggers it from a chosen position.
+  A solid block between the bed and the Body reduces exposure.
+  `place_bed_and_sleep` attempts immediate use beside the bed, where the
+  explosion can kill at full health. See `end-dragon-beds` for distances.
 
-**B. Beds (a finisher when the sword cannot get close; most dangerous).**
-- Beds explode when used in the End. A bed exploding next to the dragon's head
-  deals heavy damage.
-- Works best while the dragon perches on the exit portal. Place obsidian, put
-  a bed so the dragon's head comes beside it, stand behind cover, and use the
-  bed when the frame says the head is close to it. Details in
-  `end-dragon-beds`.
-- Clearing at least the open crystals first still helps: otherwise the dragon
-  heals between perches.
+### A melee pass
+
+A melee pass is an act, not a state the ladder can measure, so it runs as a
+one-off program (`run_body_program`), not as a ladder item:
+
+```python
+engage_entity(target='ender_dragon', within=24, timeout_s=10)
+```
+
+The program makes a bounded melee attempt. Its return says nothing by itself
+about a hit or a kill. `dig_down` can take the Body back down a known column.
+Height alone does not identify a column or a landing. `move_to`, `consume_item`
+and `ranged_attack` are separate actions for repositioning, eating and shooting.
 
 ## Problems And Handling
 
-- **Endermen.** The End is full of them. A calm enderman does nothing: leave
-  it alone, do not flee from it, and never make a rule that moves the Body away
-  from every hostile — in the End that walks it off the island (run-9: such a
-  rule sent the Body into the void). They anger at the Body when it looks at
-  them (walk with `look_down`) or hits them; arrows never hurt them. An angry
-  one hits hard (two killed a full-health Body in 7 s): fight it under a
-  2-high roof (they are 3 tall), stand in water, or use the sword while
-  health is high.
-- **Being thrown.** The dragon flings the Body when it charges. Near the edge
-  this ends in the void. Stay off pillar tops when the dragon is charging that
-  way. While falling, the frame offers `cushion_fall` (water landing) when a
-  water bucket is carried; the Body takes the water back after landing. If
-  the bucket is still empty afterwards, fill it before going back up.
-- **The void.** Falling off the island kills. Never bridge over the void,
-  never fight on the outer edge.
-- **Death.** The Body respawns, normally in the overworld. Read the inventory,
-  equip what you have and rethink the plan, do not repeat it. Where you died
-  is where the danger is.
+- **Thrown or falling.** Even from ground level a wing can send you far up.
+  With `cushion_falls` on, the Body tries to pour and recover water on a
+  lethal fall. A stream descent leaves its source at the top. An empty
+  bucket gives no protection on the next launch. Without usable water the
+  Body may spend one pearl and 5 HP if it can reach solid ground in time.
+  Neither reflex rescues a fall into the void.
+- **Death:** read the inventory, set your eyes and legs again, and rethink the
+  plan from where the danger was. Do not repeat it unchanged.
+- **Results are not progress:** a completed attack or walk says nothing about
+  the dragon; its health and the crystals do.
 
 ## Cautions
 
-- Never treat a completed movement or attack result as progress; read the
-  dragon's health and the crystals.
-- Do not wait on a pillar top: shoot, then come down (run-15 waited on a 1×1
-  column at y 80 and was thrown off twice).
-- Keep at least a few building blocks for cover and for getting down.
-- `move_to` a point below the ground you stand on makes the Body dig down to
-  it, into a pit it may not get out of (run-29: y 60). Give the surface y.
+- `move_to` a point below the ground you stand on digs down to it; give the
+  surface y.
 - The dragon egg and exit portal appear after the kill; there is no need to
   take the egg.

@@ -1,5 +1,5 @@
 diff --git a/src/api/java/baritone/api/Settings.java b/src/api/java/baritone/api/Settings.java
-index 57a375f..f2bdfa9 100644
+index 57a375f..48c617f 100644
 --- a/src/api/java/baritone/api/Settings.java
 +++ b/src/api/java/baritone/api/Settings.java
 @@ -26,0 +27 @@ import net.minecraft.client.multiplayer.chat.GuiMessageTag;
@@ -10,11 +10,17 @@ index 57a375f..f2bdfa9 100644
 +    /** Positions that navigation must never break, independent of block type. */
 +    public final Set<BlockPos> blocksToDisallowBreakingAt = ConcurrentHashMap.newKeySet();
 +
-@@ -163,0 +169,3 @@ public final class Settings {
-+    /** Permit submerged/flowing water traversal during MineBot surfacing only. */
+@@ -163,0 +169,9 @@ public final class Settings {
++    /** Permit paths through water while MineBot owns a wet walk or surfacing. */
 +    public final Setting<Boolean> allowSubmergedNavigation = new Setting<>(false);
 +
-@@ -483,0 +492,8 @@ public final class Settings {
++    /** Do not route a dry walk through water. */
++    public final Setting<Boolean> avoidWaterTraversal = new Setting<>(false);
++
++    /** Maximum drop into existing water, independent of the bucket-fall setting. */
++    public final Setting<Integer> maxWaterDropDepth = new Setting<>(Integer.MAX_VALUE);
++
+@@ -483,0 +498,11 @@ public final class Settings {
 +    /**
 +     * Set to 1.0 to effectively disable this feature
 +     * <p>
@@ -23,6 +29,107 @@ index 57a375f..f2bdfa9 100644
 +     */
 +    public final Setting<Double> cloudAvoidanceCoefficient = new Setting<>(1.0);
 +
++    /** Blocks whose removal adds a finite mining cost for the current action. */
++    public volatile Map<BlockPos, Block> costlyBreaks = Map.of();
++
+diff --git a/src/main/java/baritone/behavior/PathingBehavior.java b/src/main/java/baritone/behavior/PathingBehavior.java
+index 6ed20d5..09e9135 100644
+--- a/src/main/java/baritone/behavior/PathingBehavior.java
++++ b/src/main/java/baritone/behavior/PathingBehavior.java
+@@ -25,0 +26 @@ import baritone.api.pathing.goals.GoalXZ;
++import baritone.api.pathing.movement.IMovement;
+@@ -31,0 +33 @@ import baritone.pathing.calc.AStarPathFinder;
++import baritone.pathing.calc.AStarPathFinder.PathEdge;
+@@ -44,0 +47,2 @@ import java.util.Comparator;
++import java.util.HashMap;
++import java.util.Map;
+@@ -46,0 +51 @@ import java.util.Optional;
++import java.util.Set;
+@@ -71,0 +77,2 @@ public final class PathingBehavior extends Behavior implements IPathingBehavior,
++    private static final long FAILED_EDGE_TICKS = 20 * 30;
++    private final Map<PathEdge, Long> failedEdges = new HashMap<>();
+@@ -99,0 +107 @@ public final class PathingBehavior extends Behavior implements IPathingBehavior,
++            failedEdges.clear();
+@@ -383,0 +392,16 @@ public final class PathingBehavior extends Behavior implements IPathingBehavior,
++    /** Keep a failed directed transition out of the next searches while the terrain is likely unchanged. */
++    public void rememberMovementFailure(IMovement movement) {
++        synchronized (pathPlanLock) {
++            failedEdges.put(new PathEdge(movement.getSrc().asLong(), movement.getDest().asLong()),
++                    ctx.world().getGameTime() + FAILED_EDGE_TICKS);
++            // A queued segment or a search already under way did not know about this failure.
++            next = null;
++            synchronized (pathCalcLock) {
++                if (inProgress != null) {
++                    inProgress.cancel();
++                    inProgress = null;
++                }
++            }
++        }
++    }
++
+@@ -511,0 +536,3 @@ public final class PathingBehavior extends Behavior implements IPathingBehavior,
++                if (inProgress != pathfinder) {
++                    return; // superseded while the search was working
++                }
+@@ -575 +602,4 @@ public final class PathingBehavior extends Behavior implements IPathingBehavior,
+-        return new AStarPathFinder(realStart, start.getX(), start.getY(), start.getZ(), transformed, favoring, context);
++        long now = ctx.world().getGameTime();
++        failedEdges.values().removeIf(until -> until <= now);
++        return new AStarPathFinder(realStart, start.getX(), start.getY(), start.getZ(), transformed, favoring, context,
++                Set.copyOf(failedEdges.keySet()));
+diff --git a/src/main/java/baritone/pathing/calc/AStarPathFinder.java b/src/main/java/baritone/pathing/calc/AStarPathFinder.java
+index 1c58cbf..d52dc52 100644
+--- a/src/main/java/baritone/pathing/calc/AStarPathFinder.java
++++ b/src/main/java/baritone/pathing/calc/AStarPathFinder.java
+@@ -32,0 +33,2 @@ import baritone.utils.pathing.MutableMoveResult;
++import net.minecraft.core.BlockPos;
++
+@@ -33,0 +36 @@ import java.util.Optional;
++import java.util.Set;
+@@ -43,0 +47,3 @@ public final class AStarPathFinder extends AbstractNodeCostSearch {
++    private final Set<PathEdge> failedEdges;
++
++    public record PathEdge(long from, long to) {}
+@@ -45 +51,2 @@ public final class AStarPathFinder extends AbstractNodeCostSearch {
+-    public AStarPathFinder(BetterBlockPos realStart, int startX, int startY, int startZ, Goal goal, Favoring favoring, CalculationContext context) {
++    public AStarPathFinder(BetterBlockPos realStart, int startX, int startY, int startZ, Goal goal, Favoring favoring,
++                           CalculationContext context, Set<PathEdge> failedEdges) {
+@@ -48,0 +56 @@ public final class AStarPathFinder extends AbstractNodeCostSearch {
++        this.failedEdges = failedEdges;
+@@ -56,0 +65 @@ public final class AStarPathFinder extends AbstractNodeCostSearch {
++        startNode.movementTicks = 0;
+@@ -101,0 +111 @@ public final class AStarPathFinder extends AbstractNodeCostSearch {
++            long from = failedEdges.isEmpty() ? 0 : BlockPos.asLong(currentNode.x, currentNode.y, currentNode.z);
+@@ -159,0 +170,3 @@ public final class AStarPathFinder extends AbstractNodeCostSearch {
++                if (!failedEdges.isEmpty() && failedEdges.contains(new PathEdge(from, BlockPos.asLong(res.x, res.y, res.z)))) {
++                    continue;
++                }
+@@ -163 +176,4 @@ public final class AStarPathFinder extends AbstractNodeCostSearch {
+-                    actionCost *= favoring.calculate(hashCode);
++                    actionCost = favoring.apply(actionCost, hashCode, res.x, res.y, res.z, currentNode.movementTicks);
++                    if (actionCost >= ActionCosts.COST_INF) {
++                        continue;
++                    }
+@@ -168,0 +185 @@ public final class AStarPathFinder extends AbstractNodeCostSearch {
++                    neighbor.movementTicks = currentNode.movementTicks + res.cost;
+diff --git a/src/main/java/baritone/pathing/calc/PathNode.java b/src/main/java/baritone/pathing/calc/PathNode.java
+index 0911c6c..7537fd0 100644
+--- a/src/main/java/baritone/pathing/calc/PathNode.java
++++ b/src/main/java/baritone/pathing/calc/PathNode.java
+@@ -49,0 +50,3 @@ public final class PathNode {
++    /** Arrival time along previous, excluding route preferences and risk prices. */
++    double movementTicks;
++
+diff --git a/src/main/java/baritone/pathing/movement/CalculationContext.java b/src/main/java/baritone/pathing/movement/CalculationContext.java
+index f616c98..b5a11ca 100644
+--- a/src/main/java/baritone/pathing/movement/CalculationContext.java
++++ b/src/main/java/baritone/pathing/movement/CalculationContext.java
+@@ -43,0 +44 @@ import java.util.List;
++import java.util.Map;
+@@ -81,0 +83 @@ public class CalculationContext {
++    final Map<BlockPos, Block> costlyBreaks;
+@@ -153,0 +156 @@ public class CalculationContext {
++        this.costlyBreaks = Baritone.settings().costlyBreaks;
 diff --git a/src/main/java/baritone/pathing/movement/Movement.java b/src/main/java/baritone/pathing/movement/Movement.java
 index 739c8ee..162bb3b 100644
 --- a/src/main/java/baritone/pathing/movement/Movement.java
@@ -34,7 +141,7 @@ index 739c8ee..162bb3b 100644
 +                    return true;
 +                }
 diff --git a/src/main/java/baritone/pathing/movement/MovementHelper.java b/src/main/java/baritone/pathing/movement/MovementHelper.java
-index 51a2357..9f11a08 100644
+index 51a2357..e8ce0f4 100644
 --- a/src/main/java/baritone/pathing/movement/MovementHelper.java
 +++ b/src/main/java/baritone/pathing/movement/MovementHelper.java
 @@ -73,0 +74,3 @@ public interface MovementHelper extends ActionCosts, Helper {
@@ -46,35 +153,92 @@ index 51a2357..9f11a08 100644
 +        return Baritone.settings().blocksToDisallowBreakingAt.contains(new BlockPos(x, y, z));
 +    }
 +
-@@ -173,0 +181,6 @@ public interface MovementHelper extends ActionCosts, Helper {
+@@ -142,0 +150,2 @@ public interface MovementHelper extends ActionCosts, Helper {
++        if (Baritone.settings().avoidWaterTraversal.value && isWater(state)) return NO;
++        if (Baritone.settings().allowSubmergedNavigation.value && block == Blocks.BUBBLE_COLUMN) return YES;
+@@ -173,0 +183,6 @@ public interface MovementHelper extends ActionCosts, Helper {
 +        // Waterlogged solids retain their ordinary collision rules; lava is
 +        // never admitted. The Body restores this flag on all stop paths.
 +        if (Baritone.settings().allowSubmergedNavigation.value
 +                && block instanceof LiquidBlock && fluidState.getType() instanceof WaterFluid) {
 +            return YES;
 +        }
-@@ -213,0 +227,6 @@ public interface MovementHelper extends ActionCosts, Helper {
+@@ -213,0 +229,6 @@ public interface MovementHelper extends ActionCosts, Helper {
 +        // Waterlogged solids retain their ordinary collision rules; lava is
 +        // never admitted. The Body restores this flag on all stop paths.
 +        if (Baritone.settings().allowSubmergedNavigation.value
 +                && block instanceof LiquidBlock && fluidState.getType() instanceof WaterFluid) {
 +            return true;
 +        }
+@@ -234,0 +256 @@ public interface MovementHelper extends ActionCosts, Helper {
++        if (Baritone.settings().avoidWaterTraversal.value && isWater(state)) return NO;
+@@ -458,0 +481 @@ public interface MovementHelper extends ActionCosts, Helper {
++            if (Baritone.settings().avoidWaterTraversal.value) return false;
+@@ -610 +633,2 @@ public interface MovementHelper extends ActionCosts, Helper {
+-            if (!state.getFluidState().isEmpty()) {
++            // Clearing fire would require approaching a cell the Body's hazard guard stops short of.
++            if (block instanceof BaseFireBlock || !state.getFluidState().isEmpty()) {
+@@ -626,0 +651,3 @@ public interface MovementHelper extends ActionCosts, Helper {
++            if (!context.costlyBreaks.isEmpty() && context.costlyBreaks.get(new BlockPos(x, y, z)) == block) {
++                result += 80; // time to replace a block of the player's work
++            }
+diff --git a/src/main/java/baritone/pathing/movement/movements/MovementAscend.java b/src/main/java/baritone/pathing/movement/movements/MovementAscend.java
+index 1b9fede..ec9ed74 100644
+--- a/src/main/java/baritone/pathing/movement/movements/MovementAscend.java
++++ b/src/main/java/baritone/pathing/movement/movements/MovementAscend.java
+@@ -35,0 +36 @@ import net.minecraft.world.level.block.state.BlockState;
++import net.minecraft.world.phys.Vec3;
+@@ -179,5 +180,4 @@ public class MovementAscend extends Movement {
+-            if (MovementHelper.attemptToPlaceABlock(state, baritone, dest.below(), false, true) == PlaceResult.READY_TO_PLACE) {
+-                state.setInput(Input.SNEAK, true);
+-                if (ctx.player().isCrouching()) {
+-                    state.setInput(Input.CLICK_RIGHT, true);
+-                }
++            state.setInput(Input.SNEAK, true);
++            PlaceResult placement = MovementHelper.attemptToPlaceABlock(state, baritone, dest.below(), false, true);
++            if (placement == PlaceResult.READY_TO_PLACE && ctx.player().isCrouching()) {
++                state.setInput(Input.CLICK_RIGHT, true);
+@@ -185,3 +185,5 @@ public class MovementAscend extends Movement {
+-            if (ticksWithoutPlacement > 10) {
+-                // After 10 ticks without placement, we might be standing in the way, move back
+-                state.setInput(Input.MOVE_BACK, true);
++            // With no visible face, return to the launch cell's center. Backing up while aiming
++            // at a side face can walk off the launch block or worsen the angle to the support.
++            if (placement == PlaceResult.NO_OPTION && ticksWithoutPlacement > 10 && state.getStatus() == MovementStatus.RUNNING
++                    && ctx.player().position().subtract(Vec3.atBottomCenterOf(src)).horizontalDistanceSqr() > 0.04) {
++                MovementHelper.moveTowards(ctx, state, src);
+diff --git a/src/main/java/baritone/pathing/movement/movements/MovementDescend.java b/src/main/java/baritone/pathing/movement/movements/MovementDescend.java
+index 0052efe..0f94f83 100644
+--- a/src/main/java/baritone/pathing/movement/movements/MovementDescend.java
++++ b/src/main/java/baritone/pathing/movement/movements/MovementDescend.java
+@@ -160,0 +161,2 @@ public class MovementDescend extends Movement {
++                if (Baritone.settings().avoidWaterTraversal.value
++                        || fallHeight > Baritone.settings().maxWaterDropDepth.value) return false;
 diff --git a/src/main/java/baritone/pathing/path/PathExecutor.java b/src/main/java/baritone/pathing/path/PathExecutor.java
-index 8a5359b..ddbffd1 100644
+index 8a5359b..2dae53b 100644
 --- a/src/main/java/baritone/pathing/path/PathExecutor.java
 +++ b/src/main/java/baritone/pathing/path/PathExecutor.java
 @@ -68,0 +69 @@ public class PathExecutor implements IPathExecutor, Helper {
 +    private MovementFailure movementFailure;
 @@ -225,0 +227 @@ public class PathExecutor implements IPathExecutor, Helper {
-+            movementFailure = new MovementFailure(movementStatus == UNREACHABLE ? "movement_unreachable" : "movement_failed", pathPosition, movement);
++            recordMovementFailure(movementStatus == UNREACHABLE ? "movement_unreachable" : "movement_failed", movement);
 @@ -247,0 +250 @@ public class PathExecutor implements IPathExecutor, Helper {
-+                movementFailure = new MovementFailure("movement_timeout", pathPosition, movement);
-@@ -408 +411,2 @@ public class PathExecutor implements IPathExecutor, Helper {
++                recordMovementFailure("movement_timeout", movement);
+@@ -408 +411,3 @@ public class PathExecutor implements IPathExecutor, Helper {
 -                if (next instanceof MovementAscend && current.getDirection().above().equals(next.getDirection().below())) {
 +                if (next instanceof MovementAscend && current.getDirection().above().equals(next.getDirection().below())
-+                        && ((Movement) current).toBreak(new BlockStateInterface(ctx)).isEmpty()) {
-@@ -651,0 +656,7 @@ public class PathExecutor implements IPathExecutor, Helper {
++                        && ((Movement) current).toBreak(new BlockStateInterface(ctx)).isEmpty()
++                        && MovementHelper.canWalkOn(ctx, next.getDest().below())) {
+@@ -439 +444,2 @@ public class PathExecutor implements IPathExecutor, Helper {
+-            if (prev instanceof MovementDescend && prev.getDirection().above().equals(current.getDirection().below())) {
++            if (prev instanceof MovementDescend && prev.getDirection().above().equals(current.getDirection().below())
++                    && MovementHelper.canWalkOn(ctx, current.getDest().below())) {
+@@ -651,0 +658,12 @@ public class PathExecutor implements IPathExecutor, Helper {
++    private void recordMovementFailure(String reason, IMovement movement) {
++        movementFailure = new MovementFailure(reason, pathPosition, movement);
++        behavior.rememberMovementFailure(movement);
++    }
++
 +    /** Distinguishes execution failure from normal path replacement/cancellation. */
 +    public record MovementFailure(String reason, int position, IMovement movement) {}
 +
@@ -83,12 +247,55 @@ index 8a5359b..ddbffd1 100644
 +    }
 +
 diff --git a/src/main/java/baritone/utils/pathing/Avoidance.java b/src/main/java/baritone/utils/pathing/Avoidance.java
-index dcaf6e8..7aa6b31 100644
+index dcaf6e8..f34e573 100644
 --- a/src/main/java/baritone/utils/pathing/Avoidance.java
 +++ b/src/main/java/baritone/utils/pathing/Avoidance.java
-@@ -24,0 +25 @@ import net.minecraft.core.BlockPos;
+@@ -25 +25,3 @@ import net.minecraft.core.BlockPos;
+-import net.minecraft.world.entity.Mob;
 +import net.minecraft.world.entity.AreaEffectCloud;
-@@ -81,0 +83,7 @@ public class Avoidance {
++import net.minecraft.world.entity.boss.enderdragon.EnderDragon;
++import net.minecraft.world.entity.monster.Enemy;
+@@ -62,0 +65,26 @@ public class Avoidance {
++    /**
++     * What a path pays for going through a cell, as the client reckons it:
++     * ticks added to the move into it (0 for none), or COST_INF for a cell
++     * not to be gone through, given the path's ticks by when the Body has
++     * stepped on from it.
++     */
++    public interface CellCost {
++        double extraTicks(int x, int y, int z, double leaveTicks);
++    }
++
++    /**
++     * Where the client says the mobs can be: read once for each path, in
++     * place of the spheres round each mob below. A supplier that gives null
++     * prices no cell for that path.
++     */
++    public static volatile java.util.function.Supplier<CellCost> mobCells = null;
++
++    /** The client's price for this path, or null for none (none set, or mob avoidance off for this walk). */
++    static CellCost mobCellsNow() {
++        java.util.function.Supplier<CellCost> supplier = mobCells;
++        if (supplier == null || !Baritone.settings().avoidance.value) {
++            return null;
++        }
++        return supplier.get();
++    }
++
+@@ -63,0 +92,4 @@ public class Avoidance {
++        return create(ctx, mobCellsNow() != null);
++    }
++
++    static List<Avoidance> create(IPlayerContext ctx, boolean mobsPricedByCell) {
+@@ -74 +106 @@ public class Avoidance {
+-        if (mobCoeff != 1.0D) {
++        if (mobCoeff != 1.0D && !mobsPricedByCell) {
+@@ -76 +108,3 @@ public class Avoidance {
+-                    .filter(entity -> entity instanceof Mob)
++                    // What attacks a player, as a player sees it: no animal, no villager, no golem; not the dragon,
++                    // which flies over the way and perches on the portal walked to.
++                    .filter(entity -> entity instanceof Enemy && !(entity instanceof EnderDragon))
+@@ -81,0 +116,7 @@ public class Avoidance {
 +        double cloudCoeff = Baritone.settings().cloudAvoidanceCoefficient.value;
 +        if (cloudCoeff != 1.0D) {
 +            ctx.entitiesStream()
@@ -96,3 +303,27 @@ index dcaf6e8..7aa6b31 100644
 +                    .forEach(entity -> res.add(new Avoidance(entity.blockPosition(), cloudCoeff,
 +                            (int) Math.ceil(((AreaEffectCloud) entity).getRadius()) + 1)));
 +        }
+diff --git a/src/main/java/baritone/utils/pathing/Favoring.java b/src/main/java/baritone/utils/pathing/Favoring.java
+index bbc23c7..062abd7 100644
+--- a/src/main/java/baritone/utils/pathing/Favoring.java
++++ b/src/main/java/baritone/utils/pathing/Favoring.java
+@@ -29,0 +30 @@ public final class Favoring {
++    private Avoidance.CellCost mobCells;
+@@ -33 +34,2 @@ public final class Favoring {
+-        for (Avoidance avoid : Avoidance.create(ctx)) {
++        mobCells = Avoidance.mobCellsNow();
++        for (Avoidance avoid : Avoidance.create(ctx, mobCells != null)) {
+@@ -49 +51 @@ public final class Favoring {
+-        return favorings.isEmpty();
++        return favorings.isEmpty() && mobCells == null;
+@@ -54,0 +57,10 @@ public final class Favoring {
++
++    /**
++     * A move's cost into this cell from a node reached in fromTicks: the
++     * backtrack and sphere factors, then the client's added ticks. The Body
++     * is taken to stay about one more such move before it has stepped on.
++     */
++    public double apply(double cost, long hash, int x, int y, int z, double fromTicks) {
++        double priced = cost * favorings.get(hash);
++        return mobCells == null ? priced : priced + mobCells.extraTicks(x, y, z, fromTicks + 2.0D * cost);
++    }

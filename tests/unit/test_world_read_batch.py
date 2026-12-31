@@ -17,6 +17,7 @@ def _fact(pos, block_type="air", state="CLEAR", properties=None):
 
 class BatchFakeBody:
     bot_name = "Bot1"
+    max_block_cells_per_snapshot = 512
 
     def __init__(
         self,
@@ -40,6 +41,8 @@ class BatchFakeBody:
         self.envelope_only_next = envelope_only_next
         self.calls = 0
         self.request_log = []
+        self.snapshot_id = "sample-1"
+        self.change_snapshot_after_first_page = False
 
     def perceive(self, scope, params):
         if scope != "blockCells":
@@ -77,7 +80,10 @@ class BatchFakeBody:
         complete = nxt is None
         if self.force_complete is not None:
             complete = self.force_complete
-        data = {"count": len(page), "total": len(cells), "cells": facts}
+        data = {"count": len(page), "total": len(cells), "cells": facts,
+                "snapshot_id": self.snapshot_id if not self.change_snapshot_after_first_page or self.calls == 1 else "sample-2",
+                "snapshot_seq": 11 if not self.change_snapshot_after_first_page or self.calls == 1 else 12,
+                "sampled_at_ms": 123456}
         if not self.envelope_only_next:
             data["nextStart"] = nxt
         return PerceptionResult(
@@ -146,7 +152,22 @@ class ReadBlockFactsTests(unittest.TestCase):
         self.assertEqual(facts[(8, 69, 8)].data["state"], "SOLID")
         self.assertEqual(facts[(8, 71, 8)].data["state"], "LIQUID")
 
-    def test_facts_are_blockat_shaped_for_predicates(self):
+    def test_snapshot_identity_and_time_are_preserved_across_pages(self):
+        body = BatchFakeBody({(x, 64, 0): ("stone", "SOLID") for x in range(3)}, page_limit=1)
+        facts = read_block_facts(body, tuple((x, 64, 0) for x in range(3)), page_size=1)
+
+        self.assertEqual([call.get("snapshot_id") for call in body.request_log], [None, "sample-1", "sample-1"])
+        self.assertEqual({fact.data["snapshot_id"] for fact in facts.values()}, {"sample-1"})
+        self.assertEqual({fact.data["snapshot_seq"] for fact in facts.values()}, {11})
+        self.assertEqual({fact.data["sampled_at_ms"] for fact in facts.values()}, {123456})
+
+    def test_rejects_pages_from_different_snapshots(self):
+        body = BatchFakeBody({(x, 64, 0): ("stone", "SOLID") for x in range(3)}, page_limit=1)
+        body.change_snapshot_after_first_page = True
+
+        with self.assertRaisesRegex(ValueError, "changed snapshots"):
+            read_block_facts(body, tuple((x, 64, 0) for x in range(3)), page_size=1)
+
         body = BatchFakeBody({(0, 64, 0): ("oak_slab", "SOLID", {"type": "bottom"})})
         facts = read_block_facts(body, ((0, 64, 0),))
         pr = facts[(0, 64, 0)]
@@ -169,6 +190,7 @@ class ReadBlockFactsTests(unittest.TestCase):
     def test_pagination_chunks_outbound_cells_to_bound_rcon_command_size(self):
         blocks = {(x, 64, 0): ("stone", "SOLID") for x in range(5)}
         body = BatchFakeBody(blocks)
+        body.max_block_cells_per_snapshot = 2
 
         facts = read_block_facts(body, tuple((x, 64, 0) for x in range(5)), page_size=2)
 

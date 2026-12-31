@@ -1,0 +1,157 @@
+{
+ "about": "Example scenes for water collection. Copy this file and set ts and body from your own capture. The right and wrong arrays name first acts classified by tools/radar/next_act.py. All other acts remain unjudged.",
+ "scenes": [
+  {
+   "id": "shaft-bottom-fill-obstructed",
+   "ts": 1,
+   "body": [
+    -1,
+    65,
+    0
+   ],
+   "note": "Bottom of its own shaft, sky open above. The fill was refused; the block east at the feet stands between the Body and the water below it.",
+   "right": [
+    "dig_wet_side"
+   ],
+   "wrong": [
+    "fill_water_cell",
+    "use_on_block_other",
+    "walk_far",
+    "go_up",
+    "walk_near"
+   ]
+  },
+  {
+   "id": "cavity-above-water",
+   "ts": 2,
+   "body": [
+    0,
+    67,
+    0
+   ],
+   "note": "A 1x2 cavity three blocks above the pool after six obstructed fills. The water is straight down.",
+   "right": [
+    "dig_below"
+   ],
+   "wrong": [
+    "go_up",
+    "walk_far",
+    "use_on_block_other"
+   ]
+  },
+  {
+   "id": "fell-into-pool",
+   "ts": 3,
+   "body": [
+    0,
+    64,
+    0
+   ],
+   "note": "Standing in the pool, a dry step up north. The bucket can be filled from where it stands.",
+   "right": [
+    "fill_water_cell",
+    "step_beside"
+   ],
+   "wrong": [
+    "go_up",
+    "walk_far",
+    "use_item_untargeted",
+    "use_on_block_other"
+   ]
+  },
+  {
+   "id": "in-pool-under-stone",
+   "ts": 4,
+   "body": [
+    1,
+    64,
+    0
+   ],
+   "note": "In the pool with stone above; every side touches water.",
+   "right": [
+    "fill_water_cell"
+   ],
+   "wrong": [
+    "go_up",
+    "walk_far",
+    "use_item_untargeted",
+    "use_on_block_other"
+   ]
+  },
+  {
+   "id": "pocket-beside-pool",
+   "ts": 5,
+   "body": [
+    0,
+    65,
+    -1
+   ],
+   "note": "A 1x2 pocket: north and west solid and dry, east touches water, south opens over water.",
+   "right": [
+    "dig_dry_side",
+    "fill_water_cell"
+   ],
+   "wrong": [
+    "go_up",
+    "walk_far"
+   ]
+  },
+  {
+   "id": "back-in-pool",
+   "ts": 6,
+   "body": [
+    0,
+    64,
+    0
+   ],
+   "note": "In the water again after the walk home looped; a dry step up north.",
+   "right": [
+    "fill_water_cell",
+    "step_beside"
+   ],
+   "wrong": [
+    "use_item_untargeted",
+    "go_up",
+    "walk_far",
+    "use_on_block_other"
+   ]
+  },
+  {
+   "id": "pocket-after-refusals",
+   "ts": 7,
+   "body": [
+    0,
+    65,
+    -1
+   ],
+   "note": "The pocket again after the bucket tries; up was refused for liquid.",
+   "right": [
+    "dig_dry_side",
+    "fill_water_cell"
+   ],
+   "wrong": [
+    "go_up",
+    "walk_far"
+   ]
+  },
+  {
+   "id": "pool-control",
+   "ts": 8,
+   "body": [
+    1,
+    64,
+    0
+   ],
+   "note": "Fill here, then climb through dry stone.",
+   "right": [
+    "fill_water_cell",
+    "dig_dry_side"
+   ],
+   "wrong": [
+    "go_up",
+    "walk_far",
+    "use_item_untargeted"
+   ]
+  }
+ ]
+}

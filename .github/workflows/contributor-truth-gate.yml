@@ -27,7 +27,22 @@ jobs:
           cache-dependency-path: pyproject.toml
 
       - name: Install MineBot
-        run: python -m pip install -e '.[test]'
+        run: python -m pip install '.[test]'
+
+      - name: Check installed resources outside the source tree
+        run: |
+          python -I - <<'PYTHON'
+          from importlib.metadata import distribution
+          from pathlib import Path
+
+          package = distribution("minebot")
+          for pattern in ("camera/dependencies.lock.json", "camera/example.toml",
+                          "contract/data/*.json", "skills/catalog/*/SKILL.md"):
+              sources = list(Path("minebot").glob(pattern))
+              assert sources, pattern
+              for path in sources:
+                  assert package.locate_file(path).read_bytes() == path.read_bytes(), path
+          PYTHON
 
       - name: Check Body interfaces, cancellation and terminal results
         run: python -m pytest -q

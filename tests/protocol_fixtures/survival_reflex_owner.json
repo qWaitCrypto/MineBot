@@ -74,6 +74,7 @@
         "bot_name": "MineBot_1",
         "action_id": "recovery-nav-1",
         "goal": {"kind": "near", "x": 4, "y": 64, "z": 0, "range": 0.5},
+        "allow_break": true,
         "timeout_ticks": 300,
         "survival_recovery": true
       }

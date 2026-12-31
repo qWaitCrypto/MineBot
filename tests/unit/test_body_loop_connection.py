@@ -1,4 +1,5 @@
 import asyncio
+import time
 from types import SimpleNamespace
 
 from minebot.app.body_loop import BodyLoop
@@ -37,7 +38,7 @@ def test_disconnect_finishes_consumer_and_reconnect_starts_one_successor(monkeyp
         await loop.start()  # An Agent turn cannot reopen a disconnected world.
         result = await loop.run(None, lambda: (_ for _ in ()).throw(AssertionError('disconnected write')), ())
         assert result == {'success': False, 'reason': 'server_disconnected', 'canRetry': True}
-        assert await loop._judge_terminal_frame() == 'unknown'
+        assert (await loop._judge_terminal_frame()).choice == 'unknown'
         await asyncio.sleep(.01)
         assert len(decision.requests) == count
         assert not any(event['event'] == 'reflex_death' for event in trace.events)
@@ -80,8 +81,8 @@ def test_immediate_reconnect_waits_for_disconnected_consumer_to_finish(monkeypat
 
 
 def test_a_lost_and_regained_world_reaches_the_agent_once_each(monkeypatch):
-    """Villa run: the client quit at 01:30; the loop stopped itself and nobody
-    else heard of it for 13 hours."""
+    """The client quit; the loop stopped itself and nobody else heard of it
+    for hours."""
     async def run():
         runtime, trace, decision = _runtime()
         listeners = []
@@ -112,8 +113,8 @@ def test_a_lost_and_regained_world_reaches_the_agent_once_each(monkeypatch):
 
 
 def test_out_of_the_world_the_client_is_read_until_it_is_back(monkeypatch):
-    # H6 2026-10-29: the client was back at 13:52:35 but nothing read it, so
-    # the session heard world_ready at 13:53:56 (s7-later-20261029.md §8.15).
+    # The client was back but nothing read it, so the session heard
+    # world_ready long after.
     async def run():
         runtime, trace, decision = _runtime()
         listeners, reads = [], []
@@ -127,6 +128,7 @@ def test_out_of_the_world_the_client_is_read_until_it_is_back(monkeypatch):
         runtime.run_read = run_read
         monkeypatch.setattr('minebot.app.body_loop.FACT_FRAME_INTERVAL_S', .001)
         monkeypatch.setattr('minebot.app.body_loop.WORLD_LOOK_INTERVAL_S', .01)
+        monkeypatch.setattr('minebot.app.body_loop.WORLD_LOOK_MAX_INTERVAL_S', .01)
         loop = BodyLoop(runtime)
         await loop.start()
         await asyncio.sleep(.01)
@@ -141,9 +143,59 @@ def test_out_of_the_world_the_client_is_read_until_it_is_back(monkeypatch):
     asyncio.run(run())
 
 
+def test_out_of_the_world_the_body_is_brought_back_for_as_long_as_it_takes(monkeypatch):
+    # A server stall dropped the client; its relaunch met the stall again at
+    # login and sat at the menu, and for hours the session only read it.
+    async def run():
+        runtime, trace, decision = _runtime()
+        listeners, rejoins, notified = [], [], []
+
+        def menu_client():
+            raise TimeoutError("IPC response deadline exceeded")
+
+        runtime.body = SimpleNamespace(add_lifecycle_listener=listeners.append,
+                                       remove_lifecycle_listener=listeners.remove,
+                                       get_state=menu_client)
+
+        async def run_read(callback, *args, **kwargs):
+            return callback(*args)
+
+        runtime.run_read = run_read
+        runtime.client_rejoiner = lambda: rejoins.append(time.monotonic()) or "started"
+        runtime.notify_body_lifecycle_event = notified.append
+        monkeypatch.setattr('minebot.app.body_loop.FACT_FRAME_INTERVAL_S', .001)
+        monkeypatch.setattr('minebot.app.body_loop.WORLD_LOOK_INTERVAL_S', .005)
+        monkeypatch.setattr('minebot.app.body_loop.WORLD_LOOK_MAX_INTERVAL_S', .01)
+        monkeypatch.setattr('minebot.app.body_loop.CLIENT_REJOIN_AFTER_S', .04)
+        monkeypatch.setattr('minebot.app.body_loop.CLIENT_REJOIN_MAX_INTERVAL_S', .08)
+        loop = BodyLoop(runtime)
+        await loop.start()
+        await asyncio.sleep(.01)
+        listeners[0](Event(seq=1, tick=1, bot='test', name='world_ready', data={}))
+        await asyncio.sleep(.01)
+        lost = time.monotonic()
+        listeners[0](Event(seq=2, tick=2, bot='test', name='world_disconnected', data={}))
+        await asyncio.sleep(.6)
+        assert rejoins and rejoins[0] - lost >= .04  # the client first gets its chance to come back
+        assert len(rejoins) >= 4  # and is started again for as long as the world stays lost
+        listeners[0](Event(seq=3, tick=3, bot='test', name='world_ready', data={}))
+        await asyncio.sleep(.05)
+        assert loop._world_look_task.done()
+        attempts = [e for e in trace.events if e['event'] == 'body_reconnect_attempt']
+        results = [e for e in trace.events if e['event'] == 'body_reconnect_result']
+        assert [e['attempt'] for e in attempts] == [e['attempt'] for e in results] == list(range(1, len(attempts) + 1))
+        assert {e['action'] for e in attempts} == {'read', 'rejoin'}
+        assert {e['outcome'] for e in results if e['action'] == 'rejoin'} == {'started'}
+        assert all('TimeoutError' in e['outcome'] for e in results if e['action'] == 'read')
+        assert [event.name for event in notified] == ['world_disconnected', 'world_ready']
+        await loop.stop()
+
+    asyncio.run(run())
+
+
 def test_a_tool_that_finds_no_body_out_of_the_world_is_no_death():
-    # H6 2026-10-29, second staged kick: a tool's missing-Body result sent the
-    # session into a death recovery (s7-later-20261029.md §8.15).
+    # After a kick, a tool's missing-Body result sent the
+    # session into a death recovery.
     from minebot.app.runner import _out_of_world
 
     gone = {"success": False, "metrics": {"missing": True, "health": 0.0}}

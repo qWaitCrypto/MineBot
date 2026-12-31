@@ -1,14 +1,21 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "minebot"
 version = "0.1.0"
-description = "MineBot body + agent layer"
+description = "Autonomous Minecraft survival agent for a real game client"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE", "THIRD_PARTY.md"]
 requires-python = ">=3.13"
 dependencies = [
     # Explicit legacy SDK path and shared session/model binding types.
-    "openai-agents==0.17.6",
+    "openai-agents==0.27.0",
     # Base Responses WebSocket transport uses native wire events. Keep the
     # compatible SDK pair for MINEBOT_AGENT_KERNEL=sdk.
-    "openai==2.36.0",
+    "openai==3.72.0",
     "authlib>=1.6,<1.8",
     "PyJWT[crypto]>=2.10,<3",
     "websockets==16.0",
@@ -31,15 +38,17 @@ minebot-panel = "minebot.panel.app:main"
 minebot = "minebot.shell.app:main"
 
 [tool.setuptools.package-data]
+"minebot.camera" = ["dependencies.lock.json", "example.toml"]
 "minebot.skills" = ["catalog/*/SKILL.md"]
+"minebot.contract" = ["data/*.json"]
 
 [tool.setuptools.packages.find]
 include = ["minebot*"]
 
 [project.optional-dependencies]
-test = ["pytest>=8,<10"]
+test = ["pytest>=8,<10", "hypothesis>=6"]
 # kind="litellm" providers (Anthropic, Gemini, …) need this beta extra.
-litellm = ["openai-agents[litellm]==0.17.6"]
+litellm = ["openai-agents[litellm]==0.27.0"]
 camera = ["websockets==16.0"]
 # Kept so `pip install minebot[panel]` still works; the panel is now a default dependency.
 panel = []
@@ -55,5 +64,9 @@ testpaths = [
     "tests/unit/test_responses_kernel.py",
     "tests/unit/test_direct_call_supervision.py",
     "tests/test_contributor_truth_gate.py",
+    "tests/free_body_structure_test.py",
+    "tests/unit/test_repo_hygiene.py",
+    "tests/unit/test_living_docs.py",
+    "tests/unit/test_client_setup.py",
 ]
 python_files = ["test_*.py"]

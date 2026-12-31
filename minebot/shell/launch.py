@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any
 
 from minebot.app.config import AppConfigError, provider_registry_from_env
+from minebot.app.effort_routing import levels_from
 from minebot.app.local_launcher import LocalLauncherError, discover_runtime_env_path, load_runtime_environment
 from minebot.app.model_provider import ProviderConfigError
 from minebot.app.real_server_session import RealServerConfigError, real_server_config_from_env
@@ -41,6 +42,11 @@ from minebot.shell.profiles import ProfileError, ServerBook
 from minebot.shell.slp import PingError, ping, split_address
 
 HOME_VAR = "MINEBOT_HOME"
+# A server busy right after it came up closes the status ping unanswered: the
+# server step pings again, first after this wait, then after doubling waits up
+# to the cap, until LaunchOptions.server_timeout_s has passed.
+SERVER_PING_FIRST_WAIT_S = 1.0
+SERVER_PING_MAX_WAIT_S = 10.0
 
 
 def find_home(environ: Mapping[str, str] | None = None, cwd: Path | None = None) -> Path:
@@ -74,7 +80,6 @@ STEPS = (
     ("agent", "Agent"),
 )
 _NAME = re.compile(r"[A-Za-z0-9_]{1,16}")
-_LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 _SHELL_DEFAULTS = {
     "MINEBOT_BODY_PROVIDER": "real_client",
     "MINEBOT_REAL_CLIENT_HOST": "127.0.0.1",
@@ -122,12 +127,12 @@ class LaunchOptions:
     server: str | None = None
     bot: str | None = None
     port: int | None = None
-    disposable: bool | None = None
     launch_client: bool = True
     max_steps: int | None = None
     client_timeout_s: float = 300.0
     world_timeout_s: float = 180.0
     agent_timeout_s: float = 120.0
+    server_timeout_s: float = 90.0
     create_run_dir: bool = True
     profile: str | None = None  # servers.toml entry; None = the default one, if any
     servers_file: Path | None = None
@@ -181,8 +186,6 @@ def shell_environment(environment: Mapping[str, str], options: LaunchOptions) ->
         result["MINEBOT_CLIENT_SERVER"] = options.server
     if options.port:
         result["MINEBOT_REAL_CLIENT_PORT"] = str(options.port)
-    if options.disposable is not None:
-        result["MINEBOT_CLIENT_DISPOSABLE_WORLD"] = "true" if options.disposable else "false"
     bot = result.get("MINEBOT_REAL_BOT") or result.get("MINEBOT_CLIENT_USERNAME") or ""
     if bot:
         result["MINEBOT_REAL_BOT"] = result["MINEBOT_CLIENT_USERNAME"] = bot
@@ -263,10 +266,6 @@ class Launcher:
         return (self.environment.get("MINEBOT_REAL_CLIENT_HOST", "127.0.0.1"),
                 int(self.environment.get("MINEBOT_REAL_CLIENT_PORT", "8768")))
 
-    @property
-    def disposable(self) -> bool:
-        return self.environment.get("MINEBOT_CLIENT_DISPOSABLE_WORLD", "false") == "true"
-
     def session_alive(self) -> bool:
         return self.session is not None and self.session.poll() is None
 
@@ -305,7 +304,6 @@ class Launcher:
             "client_started": self.client_started,
             "client_alive": self.client_alive,
             "connection": dict(self.connection),
-            "disposable": self.disposable if self.environment else None,
             "server_version": self.server_info.get("version"),
             "client_reused": self.client_reused,
             "agent_paused": self.agent_paused,
@@ -356,7 +354,7 @@ class Launcher:
             self.env_path = discover_runtime_env_path(self.options.env_file)
             loaded = load_runtime_environment(self.env_path)
         except LocalLauncherError as exc:
-            raise StepFailed(str(exc), "用 --env-file 指定配置，或运行 minebot-local --init 生成模板") from exc
+            raise StepFailed(str(exc), "用 --env-file 指定配置，或运行 minebot init 生成模板") from exc
         options = self.options
         try:
             book = ServerBook(options.servers_file)
@@ -374,9 +372,7 @@ class Launcher:
                                        "server": options.server or profile.address,
                                        "bot": options.bot or profile.account or None,
                                        "port": options.port or profile.port,
-                                       "goal": options.goal or profile.goal or None,
-                                       "disposable": options.disposable if options.disposable is not None
-                                       else profile.disposable})
+                                       "goal": options.goal or profile.goal or None})
             self.options = options
             self.profile_name = profile.name
         self.environment = shell_environment(loaded, options)
@@ -401,8 +397,9 @@ class Launcher:
             raise StepFailed(f"模型配置无效：{exc}", "检查 MINEBOT_LLM_*；官方登录用 minebot-auth login") from exc
         self.model = self.environment.get("MINEBOT_LLM_MODEL") or self.environment.get("OPENAI_MODEL", "")
         auth = self.environment.get("MINEBOT_LLM_AUTH", "api_key")
+        levels = levels_from(self.environment)
         step.note("ok", f"模型 {self.model or '?'} · {'ChatGPT 登录' if auth == 'chatgpt' else 'API key'}"
-                        f" · 推理 {self.environment.get('MINEBOT_LLM_REASONING_EFFORT', '默认')}")
+                        f" · 推理 深 {levels.deep} / 短 {levels.short}（按身体状态）")
         step.note("ok", f"身体 {config.body_provider} · IPC {config.real_client_host}:{config.real_client_port}")
         state_db = self.environment.get("MINEBOT_AGENT_STATE_DB") or "var/minebot/agent-state.sqlite3（跨会话保留）"
         step.note("muted", f"状态库 {state_db}")
@@ -422,6 +419,8 @@ class Launcher:
                 raise StepFailed(f"无法创建会话目录 {self.run_dir}：{exc}") from exc
             step.note("muted", f"会话目录 {self.run_dir}")
         self.environment["MINEBOT_AGENT_LOG_PATH"] = str(self.trace_path)
+        # The session asks here (control.sock) for a client to be started again.
+        self.environment["MINEBOT_LAUNCHER_DIR"] = str(self.run_dir)
         step.summary = "全部通过" if all(tone != "warn" for tone, _ in step.lines) else "有提醒"
         if any(tone == "warn" for tone, _ in step.lines):
             step.status = "warn"
@@ -451,16 +450,29 @@ class Launcher:
     def _step_server(self, step: Step) -> None:
         address = self.server
         try:
-            host, _port = split_address(address)
+            split_address(address)
         except PingError as exc:
             raise StepFailed(str(exc), "MINEBOT_CLIENT_SERVER 应为 HOST:PORT") from exc
-        if self.disposable and host.lower() not in _LOOPBACK:
-            raise StepFailed("可改动世界（disposable）只允许本地测试服", "去掉 --disposable，或改用本地服务器")
         step.summary = address
-        try:
-            info = ping(address)
-        except PingError as exc:
-            raise StepFailed(f"{address} 无响应：{exc}", "服务器是否已启动？本地测试服可用 tools/reset-world.sh 启动") from exc
+        deadline = time.monotonic() + self.options.server_timeout_s
+        wait = SERVER_PING_FIRST_WAIT_S
+        tries = 0
+        while True:
+            tries += 1
+            try:
+                info = ping(address)
+                break
+            except PingError as exc:
+                left = deadline - time.monotonic()
+                if left <= 0 or self._cancel.is_set():
+                    raise StepFailed(f"{address} 无响应（试了 {tries} 次）：{exc}",
+                                     "检查服务器是否已启动，以及配置中的地址和端口") from exc
+                wait = min(wait, left)
+                step.note("warn", f"第 {tries} 次 ping 没有回应：{exc}；{wait:.1f} 秒后再试")
+                step.status = "warn"
+                if self._cancel.wait(wait):
+                    raise StepFailed(f"{address} 无响应（试了 {tries} 次）：{exc}", "启动已取消") from exc
+                wait = min(wait * 2.0, SERVER_PING_MAX_WAIT_S)
         self.server_info = info
         step.summary = f"{address} · {info['version']}"
         players = f"{info['online']}/{info['max']}" if info.get("online") is not None else "?"
@@ -472,8 +484,6 @@ class Launcher:
         if self.bot and self.bot in info.get("names", []):
             step.note("warn", f"{self.bot} 已在线；如果不是这台机器上的客户端，进服时会被挤下线")
             step.status = "warn"
-        step.note("ok" if self.disposable else "muted",
-                  "世界：可改动（disposable）" if self.disposable else "世界：保护模式，改动世界的工具会被拒绝")
 
     def client_command(self) -> list[str]:
         if self._launch_client_command is not None:
@@ -565,15 +575,11 @@ class Launcher:
         finally:
             ipc.close()
         time.sleep(0.3)  # let the client's single-peer accept loop return before the session connects
-        self.body = {key: state.get(key) for key in ("pos", "health", "food", "dimension", "gamemode", "disposable_world", "player")}
+        self.body = {key: state.get(key) for key in ("pos", "health", "food", "dimension", "gamemode", "player")}
         pos = state.get("pos")
         where = " ".join(f"{float(value):.0f}" for value in pos) if isinstance(pos, list) and len(pos) == 3 else "?"
         step.summary = f"{state.get('dimension') or '世界'} {where}".replace("minecraft:", "")
         step.note("ok", f"位置 {where} · 生命 {state.get('health', '?')} · 饥饿 {state.get('food', '?')}")
-        reported = state.get("disposable_world")
-        if reported is not None and bool(reported) != self.disposable:
-            step.status = "warn"
-            step.note("warn", f"客户端实际为{'可改动' if reported else '保护'}模式，与配置不一致；需要重启客户端才会生效")
 
     def session_command(self) -> list[str]:
         if self._session_command is not None:
@@ -773,8 +779,7 @@ class Launcher:
             client.wait()
         # The game itself runs in a JVM Gradle forked, which outlives the
         # wrapper by a few seconds. Started again before it is gone, the next
-        # client step found its port open and "reused" the dying client
-        # (H6 2026-10-29, s7-later-20261029.md §8.15).
+        # client step found its port open and "reused" the dying client.
         host, port = self.ipc
         deadline = time.monotonic() + CLIENT_GONE_TIMEOUT_S
         while port_open(host, port) and time.monotonic() < deadline:
@@ -796,7 +801,6 @@ class Launcher:
             "server": self.server,
             "server_info": self.server_info,
             "model": self.model,
-            "disposable": self.disposable,
             "env_file": str(self.env_path) if self.env_path else None,
             "client_pid": self.client.pid if self.client else None,
             "client_reused": self.client_reused,

@@ -2,8 +2,7 @@ import unittest
 
 from minebot.body import BlockWork, FurnaceTransactions
 from minebot.body.furnace import resolve_smelt_output, select_fuel
-from minebot.contract import Action, BodyState, BreakContext, Event, PerceptionResult, Result, ToolResult
-from minebot.game.governance import GovernancePolicy, Region
+from minebot.contract import Action, BodyState, Event, PerceptionResult, Result, ToolResult
 from minebot.game.navigation import GoalComposite
 from tests.unit._body_batch_helper import batch_block_cells_from_blockat
 
@@ -18,6 +17,7 @@ class FakeFurnaceBody:
         *,
         accepted: bool = True,
         block_states=None,
+        default_block: tuple[str, str] | None = None,
         mutable: bool = False,
         terminal_count: int | None = None,
         applied_count: int | None = None,
@@ -35,6 +35,7 @@ class FakeFurnaceBody:
         self.auto_smelt_done = False
         self.container_reads = 0
         self.block_states = dict(block_states or {(1, 59, 0): ("minecraft:furnace", "SOLID")})
+        self.default_block = default_block
         self.state_pos = (0.5, 59.0, 0.5)
         self.actions: list[Action] = []
         self.moved_by_action: dict[str, int] = {}
@@ -85,7 +86,7 @@ class FakeFurnaceBody:
             return batch_block_cells_from_blockat(self, params)
         if scope == "blockAt":
             pos = (int(params["x"]), int(params["y"]), int(params["z"]))
-            block_type, state = self.block_states[pos]
+            block_type, state = self.block_states[pos] if self.default_block is None else self.block_states.get(pos, self.default_block)
             return PerceptionResult(
                 bot="Bot1",
                 scope="blockAt",
@@ -125,6 +126,13 @@ class FakeFurnaceBody:
         self.actions.append(action)
         if self.accepted and action.name == "furnaceTransfer":
             self._apply_furnace_transfer(action)
+        if self.accepted and action.name == "moveItem":
+            source = self.inventory_slots.get(int(action.params["from_slot"]), slot(int(action.params["from_slot"])))
+            destination_index = int(action.params["to_slot"])
+            moved = int(action.params["count"])
+            self.inventory_slots[int(action.params["from_slot"])] = _adjust_slot(source, -moved)
+            self.inventory_slots[destination_index] = _adjust_slot(
+                self.inventory_slots.get(destination_index, slot(destination_index)), moved, item=source.get("item"))
         if self.accepted and action.name == "placeBlock":
             target = tuple(action.params["target"])
             self.block_states[target] = (str(action.params["block_type"]), "SOLID")
@@ -158,6 +166,14 @@ class FakeFurnaceBody:
                     "item": action.params["item"],
                     "slot": 0,
                 },
+            )
+        if action.name == "moveItem":
+            return Event(
+                seq=len(self.actions),
+                tick=20,
+                bot="Bot1",
+                name="moveItemDone",
+                data={"action_id": action_id, "success": True, "stopped_reason": "completed"},
             )
         if action.name == "placeBlock":
             return Event(
@@ -233,6 +249,14 @@ class FakeFurnaceBody:
         self.inventory_slots[bot_slot_index] = _adjust_slot(bot_slot_entry, -moved)
         self.furnace_slots[furnace_slot_index] = _adjust_slot(furnace_slot_entry, moved, item=item)
         self.moved_by_action[action.id] = moved
+
+
+def shaft_block_states() -> dict[tuple[int, int, int], tuple[str, str]]:
+    """Rock round a shaft one by one, its bottom at y 59 over x 0, z 0."""
+    states = {(x, y, z): ("minecraft:stone", "SOLID") for x in range(-3, 4) for z in range(-3, 4) for y in range(53, 65)}
+    for y in range(59, 65):
+        states[(0, y, 0)] = ("minecraft:air", "CLEAR")
+    return states
 
 
 def perception(scope, slots, *, complete=True, ok=True, next_start=None, total_slots=None, start=0, limit=None):
@@ -535,7 +559,7 @@ class FurnaceRuntimeTests(unittest.TestCase):
         )
         runtime = FurnaceTransactions(body)
 
-        result = runtime.clear_furnace((1, 59, 0))
+        result = runtime.clear_furnace((1, 59, 0), take='all')
 
         self.assertTrue(result.success)
         self.assertEqual(result.reason, "completed")
@@ -550,7 +574,7 @@ class FurnaceRuntimeTests(unittest.TestCase):
         )
         runtime = FurnaceTransactions(body)
 
-        result = runtime.clear_furnace((1, 59, 0))
+        result = runtime.clear_furnace((1, 59, 0), take='all')
 
         self.assertTrue(result.success)
         self.assertEqual(result.reason, "already_empty")
@@ -563,7 +587,7 @@ class FurnaceRuntimeTests(unittest.TestCase):
         )
         runtime = FurnaceTransactions(body)
 
-        result = runtime.clear_furnace((1, 59, 0))
+        result = runtime.clear_furnace((1, 59, 0), take='all')
 
         self.assertFalse(result.success)
         self.assertEqual(result.reason, "bot_inventory_full")
@@ -583,20 +607,6 @@ class FurnaceRuntimeTests(unittest.TestCase):
         self.assertEqual(result.reason, "furnace_clear_failed:body_rejected")
         self.assertEqual(result.metrics["occupied_furnace_slots"], 1)
         self.assertEqual(len(body.actions), 1)
-
-    def test_clear_furnace_respects_governance_protection(self):
-        body = FakeFurnaceBody(
-            perception("container", [slot(0), slot(1), slot(2, "minecraft:iron_ingot", 1)]),
-            perception("inventory", [slot(0)]),
-        )
-        runtime = FurnaceTransactions(body, governance=GovernancePolicy())
-
-        result = runtime.clear_furnace((1, 59, 0))
-
-        self.assertFalse(result.success)
-        self.assertEqual(result.reason, "furnace_denied")
-        self.assertEqual(result.metrics["legality"]["reason"], "unknown_provenance")
-        self.assertEqual(body.actions, [])
 
     def test_clear_furnace_rejects_wrong_block_type(self):
         body = FakeFurnaceBody(
@@ -875,70 +885,6 @@ class FurnaceRuntimeTests(unittest.TestCase):
         self.assertTrue(result.metrics["approach"]["navigated"])
         self.assertEqual(len(body.actions), 1)
 
-    def test_clear_nearest_furnace_respects_governance_protection(self):
-        body = FakeFurnaceBody(
-            perception("container", [slot(0), slot(1), slot(2, "minecraft:iron_ingot", 1)]),
-            perception("inventory", [slot(0)]),
-        )
-        body.get_state = lambda: state_at((0, 64, 0))
-
-        def perceive(scope, params):
-            if scope == "findBlocks":
-                return PerceptionResult(
-                    bot="Bot1",
-                    scope="findBlocks",
-                    type="perception",
-                    ok=True,
-                    complete=True,
-                    data={"blocks": [{"x": 8, "y": 64, "z": 0, "type": "minecraft:furnace"}]},
-                    uncertainty=[],
-                    next=None,
-                    error=None,
-                )
-            if scope == "blockAt":
-                pos = (int(params["x"]), int(params["y"]), int(params["z"]))
-                mapping = {
-                    (8, 64, 0): ("minecraft:furnace", "SOLID"),
-                    (9, 64, 0): ("minecraft:air", "CLEAR"),
-                    (9, 65, 0): ("minecraft:air", "CLEAR"),
-                    (9, 63, 0): ("minecraft:stone", "SOLID"),
-                    (7, 64, 0): ("minecraft:air", "CLEAR"),
-                    (7, 65, 0): ("minecraft:air", "CLEAR"),
-                    (7, 63, 0): ("minecraft:stone", "SOLID"),
-                    (8, 64, 1): ("minecraft:air", "CLEAR"),
-                    (8, 65, 1): ("minecraft:air", "CLEAR"),
-                    (8, 63, 1): ("minecraft:stone", "SOLID"),
-                    (8, 64, -1): ("minecraft:air", "CLEAR"),
-                    (8, 65, -1): ("minecraft:air", "CLEAR"),
-                    (8, 63, -1): ("minecraft:stone", "SOLID"),
-                }
-                block_type, state = mapping[pos]
-                return PerceptionResult(
-                    bot="Bot1",
-                    scope="blockAt",
-                    type="perception",
-                    ok=True,
-                    complete=True,
-                    data={"x": pos[0], "y": pos[1], "z": pos[2], "type": block_type, "state": state},
-                    uncertainty=[],
-                    next=None,
-                    error=None,
-                )
-            return body.furnace if scope == "container" else body.inventory
-
-        body.perceive = perceive
-        policy = GovernancePolicy(protected_regions=[Region("base", (8, 60, 0), (8, 70, 0))])
-        navigator = FakeInteractionNavigator([ToolResult(success=True, reason="arrived", can_retry=False)])
-        runtime = FurnaceTransactions(body, navigator=navigator, governance=policy)
-
-        result = runtime.clear_nearest_furnace()
-
-        self.assertFalse(result.success)
-        self.assertEqual(result.reason, "furnace_denied")
-        self.assertEqual(result.metrics["legality"]["reason"], "protected_region")
-        self.assertEqual(navigator.calls, [])
-        self.assertEqual(body.actions, [])
-
     def test_smelt_once_deposits_polls_and_collects_output(self):
         body = FakeFurnaceBody(
             perception("container", [slot(0), slot(1), slot(2)]),
@@ -967,6 +913,46 @@ class FurnaceRuntimeTests(unittest.TestCase):
             [("bot_to_furnace", "input", 0), ("bot_to_furnace", "fuel", 1), ("furnace_to_bot", "output", 2)],
         )
 
+    def test_smelt_once_tops_up_a_split_input_stack_first(self):
+        body = FakeFurnaceBody(
+            perception("container", [slot(0), slot(1), slot(2)]),
+            perception("inventory", [slot(0, "minecraft:raw_iron", 15), slot(1, "minecraft:raw_iron", 7),
+                                     slot(2, "minecraft:coal", 8), slot(3)]),
+            mutable=True,
+            applied_count=64,
+            auto_smelt_output=("minecraft:iron_ingot", 16),
+            auto_smelt_after_reads=6,
+        )
+
+        result = FurnaceTransactions(body).smelt_once(
+            (1, 59, 0), input_item="minecraft:raw_iron", input_count=16, fuel_item="minecraft:coal",
+            output_item="minecraft:iron_ingot", output_count=16, poll_interval_s=0.0, smelt_timeout_s=1.0,
+        )
+
+        self.assertTrue(result.success, result.to_payload())
+        self.assertEqual(body.actions[0].name, "moveItem")
+        self.assertEqual({k: body.actions[0].params[k] for k in ("from_slot", "to_slot", "count")},
+                         {"from_slot": 1, "to_slot": 0, "count": 1})
+        self.assertEqual((body.actions[1].params["direction"], body.actions[1].params["furnace_slot"],
+                          body.actions[1].params["bot_slot"], body.actions[1].params["count"]),
+                         ("bot_to_furnace", "input", 0, 16))
+
+    def test_smelt_input_short_across_all_stacks_says_how_many_there_are(self):
+        body = FakeFurnaceBody(
+            perception("container", [slot(0), slot(1), slot(2)]),
+            perception("inventory", [slot(0, "minecraft:raw_iron", 9), slot(1, "minecraft:raw_iron", 3),
+                                     slot(2, "minecraft:coal", 8), slot(3)]),
+        )
+
+        result = FurnaceTransactions(body).smelt_once(
+            (1, 59, 0), input_item="raw_iron", input_count=16, fuel_item="coal",
+            output_item="iron_ingot", output_count=16,
+        )
+
+        self.assertEqual(result.reason, "smelt_input_not_available")
+        self.assertEqual(result.metrics["available_count"], 12)
+        self.assertEqual(body.actions, [])
+
     def test_smelt_once_refuses_non_empty_furnace_before_mutation(self):
         body = FakeFurnaceBody(
             perception("container", [slot(0, "minecraft:gold_ore", 1), slot(1), slot(2)]),
@@ -987,6 +973,34 @@ class FurnaceRuntimeTests(unittest.TestCase):
         self.assertFalse(result.success)
         self.assertEqual(result.reason, "smelt_furnace_not_empty")
         self.assertEqual(body.actions, [])
+
+    def test_smelt_once_takes_out_what_an_earlier_load_left_and_smelts(self):
+        body = FakeFurnaceBody(
+            perception("container", [slot(0), slot(1, "minecraft:coal", 2), slot(2, "minecraft:cooked_beef", 3)]),
+            perception("inventory", [slot(0, "minecraft:beef", 1), slot(1, "minecraft:coal", 1), slot(2), slot(3), slot(4)]),
+            mutable=True,
+            applied_count=64,
+            auto_smelt_output=("minecraft:cooked_beef", 1),
+            auto_smelt_after_reads=8,
+        )
+        runtime = FurnaceTransactions(body)
+
+        result = runtime.smelt_once(
+            (1, 59, 0),
+            input_item="minecraft:beef",
+            input_count=1,
+            fuel_item="minecraft:coal",
+            output_item="minecraft:cooked_beef",
+            output_count=1,
+            poll_interval_s=0.0,
+            smelt_timeout_s=1.0,
+        )
+
+        self.assertTrue(result.success, result.to_payload())
+        moves = [(action.params["direction"], action.params["furnace_slot"]) for action in body.actions
+                 if action.name == "transferFurnaceSlot" or "direction" in action.params]
+        self.assertEqual(moves[:2], [("furnace_to_bot", "output"), ("furnace_to_bot", "fuel")])
+        self.assertIn(("bot_to_furnace", "input"), moves)
 
     def test_smelt_once_timeout_reclaims_input_and_fuel(self):
         body = FakeFurnaceBody(
@@ -1305,9 +1319,8 @@ class FurnaceRuntimeTests(unittest.TestCase):
             auto_smelt_output=("minecraft:iron_ingot", 1),
             auto_smelt_after_reads=6,
         )
-        policy = GovernancePolicy(natural_regions=[Region("work", (0, 0, -2), (4, 100, 2))])
-        work = BlockWork(body, policy)
-        runtime = FurnaceTransactions(body, governance=policy, work=work)
+        work = BlockWork(body)
+        runtime = FurnaceTransactions(body, work=work)
 
         result = runtime.smelt_with_temporary_furnace(
             (2, 59, 0),
@@ -1328,7 +1341,6 @@ class FurnaceRuntimeTests(unittest.TestCase):
             ["selectItem", "placeBlock", "furnaceTransfer", "furnaceTransfer", "furnaceTransfer", "mineBlock"],
         )
         self.assertEqual(body.actions[1].params["purpose"], "temporary_furnace")
-        self.assertEqual(body.actions[-1].params["context"], "bot_cleanup")
         self.assertEqual(body.block_states[(2, 59, 0)], ("minecraft:air", "CLEAR"))
         self.assertTrue(result.metrics["smelt"]["success"])
         self.assertTrue(result.metrics["reclaim"]["success"])
@@ -1342,21 +1354,20 @@ class FurnaceRuntimeTests(unittest.TestCase):
             auto_smelt_output=("minecraft:iron_ingot", 1),
             auto_smelt_after_reads=6,
         )
-        policy = GovernancePolicy(natural_regions=[Region("work", (0, 0, -2), (4, 100, 2))])
 
         class RetryReclaimWork(BlockWork):
-            def __init__(self, body, governance):
-                super().__init__(body, governance)
+            def __init__(self, body):
+                super().__init__(body)
                 self.reclaim_calls = 0
 
-            def mine_block(self, pos, *, context=BreakContext.DIRECT, timeout_s=30.0):
+            def mine_block(self, pos, *, timeout_s=30.0, approach=True):
                 self.reclaim_calls += 1
                 if self.reclaim_calls == 1:
                     return ToolResult(False, "timeout", True, metrics={"target": list(pos)})
-                return super().mine_block(pos, context=context, timeout_s=timeout_s)
+                return super().mine_block(pos, timeout_s=timeout_s)
 
-        work = RetryReclaimWork(body, policy)
-        runtime = FurnaceTransactions(body, governance=policy, work=work)
+        work = RetryReclaimWork(body)
+        runtime = FurnaceTransactions(body, work=work)
 
         result = runtime.smelt_with_temporary_furnace(
             (2, 59, 0),
@@ -1386,13 +1397,12 @@ class FurnaceRuntimeTests(unittest.TestCase):
             auto_smelt_output=("minecraft:iron_ingot", 1),
             auto_smelt_after_reads=6,
         )
-        policy = GovernancePolicy(natural_regions=[Region("work", (0, 0, -2), (4, 100, 2))])
 
         class TimeoutReclaimWork(BlockWork):
-            def mine_block(self, pos, *, context=BreakContext.DIRECT, timeout_s=30.0):
+            def mine_block(self, pos, *, timeout_s=30.0, approach=True):
                 return ToolResult(False, "timeout", True, metrics={"target": list(pos)})
 
-        runtime = FurnaceTransactions(body, governance=policy, work=TimeoutReclaimWork(body, policy))
+        runtime = FurnaceTransactions(body, work=TimeoutReclaimWork(body))
 
         result = runtime.smelt_with_temporary_furnace(
             (2, 59, 0),
@@ -1436,100 +1446,22 @@ class FurnaceRuntimeTests(unittest.TestCase):
 
     def test_smelt_with_nearby_temporary_furnace_selects_supported_clear_site(self):
         block_states = {
-            (-1, 59, -1): ("minecraft:air", "CLEAR"),
-            (-1, 58, -1): ("minecraft:air", "CLEAR"),
-            (0, 59, -1): ("minecraft:air", "CLEAR"),
+            (0, 58, 0): ("minecraft:stone", "SOLID"),
             (0, 58, -1): ("minecraft:stone", "SOLID"),
-            (1, 59, -1): ("minecraft:air", "CLEAR"),
-            (1, 58, -1): ("minecraft:air", "CLEAR"),
             (-1, 59, 0): ("minecraft:stone", "SOLID"),
             (-1, 58, 0): ("minecraft:stone", "SOLID"),
-            (1, 59, 0): ("minecraft:air", "CLEAR"),
-            (1, 58, 0): ("minecraft:air", "CLEAR"),
-            (-1, 59, 1): ("minecraft:air", "CLEAR"),
-            (-1, 58, 1): ("minecraft:air", "CLEAR"),
-            (0, 59, 1): ("minecraft:air", "CLEAR"),
-            (0, 58, 1): ("minecraft:air", "CLEAR"),
-            (1, 59, 1): ("minecraft:air", "CLEAR"),
-            (1, 58, 1): ("minecraft:air", "CLEAR"),
         }
         body = FakeFurnaceBody(
             perception("container", [slot(0), slot(1), slot(2)]),
             perception("inventory", [slot(0, "minecraft:furnace", 1), slot(1, "minecraft:iron_ore", 1), slot(2, "minecraft:coal", 1), slot(3)]),
             mutable=True,
             block_states=block_states,
+            default_block=("minecraft:air", "CLEAR"),
             auto_smelt_output=("minecraft:iron_ingot", 1),
             auto_smelt_after_reads=6,
         )
-        policy = GovernancePolicy(natural_regions=[Region("work", (-2, 0, -2), (2, 100, 2))])
-        work = BlockWork(body, policy)
-        runtime = FurnaceTransactions(body, governance=policy, work=work)
-
-        result = runtime.smelt_with_nearby_temporary_furnace(
-            input_item="minecraft:iron_ore",
-            input_count=1,
-            fuel_item="minecraft:coal",
-            output_item="minecraft:iron_ingot",
-            output_count=1,
-            output_slot=3,
-            radius=1,
-            poll_interval_s=0.0,
-            smelt_timeout_s=1.0,
-        )
-
-        self.assertTrue(result.success)
-        self.assertEqual(result.reason, "completed")
-        self.assertEqual(result.metrics["temporary_furnace_site"], [0, 59, -1])
-        self.assertEqual(body.actions[1].params["target"], [0, 59, -1])
-        self.assertEqual(body.actions[1].params["purpose"], "temporary_furnace_auto_site")
-        self.assertEqual(body.block_states[(0, 59, -1)], ("minecraft:air", "CLEAR"))
-        self.assertEqual(
-            [action.name for action in body.actions],
-            ["selectItem", "placeBlock", "furnaceTransfer", "furnaceTransfer", "furnaceTransfer", "mineBlock"],
-        )
-
-    def test_smelt_with_nearby_temporary_furnace_retries_next_site_after_body_collision(self):
-        block_states = {
-            (-1, 59, -1): ("minecraft:air", "CLEAR"),
-            (-1, 58, -1): ("minecraft:air", "CLEAR"),
-            (0, 59, -1): ("minecraft:air", "CLEAR"),
-            (0, 58, -1): ("minecraft:stone", "SOLID"),
-            (1, 59, -1): ("minecraft:air", "CLEAR"),
-            (1, 58, -1): ("minecraft:air", "CLEAR"),
-            (-1, 59, 0): ("minecraft:air", "CLEAR"),
-            (-1, 58, 0): ("minecraft:stone", "SOLID"),
-            (1, 59, 0): ("minecraft:air", "CLEAR"),
-            (1, 58, 0): ("minecraft:air", "CLEAR"),
-            (-1, 59, 1): ("minecraft:air", "CLEAR"),
-            (-1, 58, 1): ("minecraft:air", "CLEAR"),
-            (0, 59, 1): ("minecraft:air", "CLEAR"),
-            (0, 58, 1): ("minecraft:air", "CLEAR"),
-            (1, 59, 1): ("minecraft:air", "CLEAR"),
-            (1, 58, 1): ("minecraft:air", "CLEAR"),
-        }
-
-        class DriftingFurnaceBody(FakeFurnaceBody):
-            def __init__(self, *args, **kwargs):
-                super().__init__(*args, **kwargs)
-                self.state_reads = 0
-
-            def get_state(self) -> BodyState:
-                self.state_reads += 1
-                if self.state_reads <= 2:
-                    return state_at((0.5, 59.0, 0.5))
-                return state_at((0.5, 59.0, -0.5))
-
-        body = DriftingFurnaceBody(
-            perception("container", [slot(0), slot(1), slot(2)]),
-            perception("inventory", [slot(0, "minecraft:furnace", 1), slot(1, "minecraft:iron_ore", 1), slot(2, "minecraft:coal", 1), slot(3)]),
-            mutable=True,
-            block_states=block_states,
-            auto_smelt_output=("minecraft:iron_ingot", 1),
-            auto_smelt_after_reads=6,
-        )
-        policy = GovernancePolicy(natural_regions=[Region("work", (-2, 0, -2), (2, 100, 2))])
-        work = BlockWork(body, policy)
-        runtime = FurnaceTransactions(body, governance=policy, work=work)
+        work = BlockWork(body)
+        runtime = FurnaceTransactions(body, work=work)
 
         result = runtime.smelt_with_nearby_temporary_furnace(
             input_item="minecraft:iron_ore",
@@ -1545,49 +1477,34 @@ class FurnaceRuntimeTests(unittest.TestCase):
 
         self.assertTrue(result.success, result.to_payload())
         self.assertEqual(result.reason, "completed")
-        self.assertEqual(result.metrics["attempted_sites"][0]["target"], [0, 59, -1])
+        self.assertEqual(result.metrics["temporary_furnace_site"], [0, 59, -1])
+        self.assertEqual(body.actions[1].params["target"], [0, 59, -1])
+        self.assertEqual(body.actions[1].params["purpose"], "temporary_furnace_auto_site")
+        self.assertEqual(body.block_states[(0, 59, -1)], ("minecraft:air", "CLEAR"))
         self.assertEqual(
-            result.metrics["attempted_sites"][0]["result"]["reason"],
-            "temporary_furnace_place_failed:place_denied:body_collision",
+            [action.name for action in body.actions],
+            ["selectItem", "placeBlock", "furnaceTransfer", "furnaceTransfer", "furnaceTransfer", "mineBlock"],
         )
-        self.assertEqual(result.metrics["attempted_sites"][1]["target"], [-1, 59, 0])
-        self.assertEqual(result.metrics["temporary_furnace_site"], [-1, 59, 0])
-        place_actions = [action for action in body.actions if action.name == "placeBlock"]
-        self.assertEqual(len(place_actions), 1)
-        self.assertEqual(place_actions[0].params["target"], [-1, 59, 0])
 
     def test_smelt_with_nearby_temporary_furnace_retries_next_site_after_place_timeout(self):
         block_states = {
-            (-1, 59, -1): ("minecraft:air", "CLEAR"),
-            (-1, 58, -1): ("minecraft:air", "CLEAR"),
-            (0, 59, -1): ("minecraft:air", "CLEAR"),
+            (0, 58, 0): ("minecraft:stone", "SOLID"),
             (0, 58, -1): ("minecraft:stone", "SOLID"),
-            (1, 59, -1): ("minecraft:air", "CLEAR"),
-            (1, 58, -1): ("minecraft:air", "CLEAR"),
-            (-1, 59, 0): ("minecraft:air", "CLEAR"),
             (-1, 58, 0): ("minecraft:stone", "SOLID"),
-            (1, 59, 0): ("minecraft:air", "CLEAR"),
-            (1, 58, 0): ("minecraft:air", "CLEAR"),
-            (-1, 59, 1): ("minecraft:air", "CLEAR"),
-            (-1, 58, 1): ("minecraft:air", "CLEAR"),
-            (0, 59, 1): ("minecraft:air", "CLEAR"),
-            (0, 58, 1): ("minecraft:air", "CLEAR"),
-            (1, 59, 1): ("minecraft:air", "CLEAR"),
-            (1, 58, 1): ("minecraft:air", "CLEAR"),
         }
         body = FakeFurnaceBody(
             perception("container", [slot(0), slot(1), slot(2)]),
             perception("inventory", [slot(0, "minecraft:furnace", 1), slot(1, "minecraft:iron_ore", 1), slot(2, "minecraft:coal", 1), slot(3)]),
             mutable=True,
             block_states=block_states,
+            default_block=("minecraft:air", "CLEAR"),
             auto_smelt_output=("minecraft:iron_ingot", 1),
             auto_smelt_after_reads=6,
         )
-        policy = GovernancePolicy(natural_regions=[Region("work", (-2, 0, -2), (2, 100, 2))])
 
         class TimeoutFirstPlaceWork(BlockWork):
-            def __init__(self, body, governance):
-                super().__init__(body, governance)
+            def __init__(self, body):
+                super().__init__(body)
                 self.place_calls = 0
 
             def place_block(
@@ -1596,7 +1513,6 @@ class FurnaceRuntimeTests(unittest.TestCase):
                 block_type,
                 *,
                 face=None,
-                context="work",
                 purpose="scaffold",
                 allow_replace_liquid=False,
                 timeout_s=30.0,
@@ -1608,14 +1524,13 @@ class FurnaceRuntimeTests(unittest.TestCase):
                     pos,
                     block_type,
                     face=face,
-                    context=context,
                     purpose=purpose,
                     allow_replace_liquid=allow_replace_liquid,
                     timeout_s=timeout_s,
                 )
 
-        work = TimeoutFirstPlaceWork(body, policy)
-        runtime = FurnaceTransactions(body, governance=policy, work=work)
+        work = TimeoutFirstPlaceWork(body)
+        runtime = FurnaceTransactions(body, work=work)
 
         result = runtime.smelt_with_nearby_temporary_furnace(
             input_item="minecraft:iron_ore",
@@ -1631,40 +1546,23 @@ class FurnaceRuntimeTests(unittest.TestCase):
 
         self.assertTrue(result.success, result.to_payload())
         self.assertEqual(result.reason, "completed")
-        self.assertEqual(result.metrics["attempted_sites"][0]["target"], [0, 59, -1])
-        self.assertEqual(result.metrics["attempted_sites"][0]["result"]["reason"], "temporary_furnace_place_failed:timeout")
-        self.assertEqual(result.metrics["attempted_sites"][1]["target"], [-1, 59, 0])
         self.assertEqual(result.metrics["temporary_furnace_site"], [-1, 59, 0])
         self.assertEqual(work.place_calls, 2)
 
-    def test_smelt_with_nearby_temporary_furnace_no_supported_site_is_no_action(self):
-        block_states = {
-            (-1, 59, -1): ("minecraft:air", "CLEAR"),
-            (-1, 58, -1): ("minecraft:air", "CLEAR"),
-            (0, 59, -1): ("minecraft:air", "CLEAR"),
-            (0, 58, -1): ("minecraft:air", "CLEAR"),
-            (1, 59, -1): ("minecraft:air", "CLEAR"),
-            (1, 58, -1): ("minecraft:air", "CLEAR"),
-            (-1, 59, 0): ("minecraft:stone", "SOLID"),
-            (-1, 58, 0): ("minecraft:stone", "SOLID"),
-            (1, 59, 0): ("minecraft:air", "CLEAR"),
-            (1, 58, 0): ("minecraft:air", "CLEAR"),
-            (-1, 59, 1): ("minecraft:air", "CLEAR"),
-            (-1, 58, 1): ("minecraft:air", "CLEAR"),
-            (0, 59, 1): ("minecraft:air", "CLEAR"),
-            (0, 58, 1): ("minecraft:air", "CLEAR"),
-            (1, 59, 1): ("minecraft:air", "CLEAR"),
-            (1, 58, 1): ("minecraft:air", "CLEAR"),
-        }
+    def test_smelt_with_nearby_temporary_furnace_with_no_site_places_nothing(self):
+        # A shaft whose every wall has water over it: no wall is dug out.
+        block_states = shaft_block_states()
+        for x, z in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            block_states[(x, 60, z)] = ("minecraft:water", "LIQUID")
         body = FakeFurnaceBody(
             perception("container", [slot(0), slot(1), slot(2)]),
             perception("inventory", [slot(0, "minecraft:furnace", 1), slot(1, "minecraft:iron_ore", 1), slot(2, "minecraft:coal", 1), slot(3)]),
             mutable=True,
             block_states=block_states,
+            default_block=("minecraft:air", "CLEAR"),
         )
-        policy = GovernancePolicy(natural_regions=[Region("work", (-2, 0, -2), (2, 100, 2))])
-        work = BlockWork(body, policy)
-        runtime = FurnaceTransactions(body, governance=policy, work=work)
+        work = BlockWork(body)
+        runtime = FurnaceTransactions(body, work=work)
 
         result = runtime.smelt_with_nearby_temporary_furnace(
             input_item="minecraft:iron_ore",
@@ -1677,9 +1575,73 @@ class FurnaceRuntimeTests(unittest.TestCase):
         )
 
         self.assertFalse(result.success)
-        self.assertEqual(result.reason, "temporary_furnace_no_supported_site")
-        self.assertEqual(body.actions, [])
-        self.assertFalse(any(candidate["candidate"] for candidate in result.metrics["candidates"]))
+        self.assertEqual(result.reason, "temporary_furnace_place_failed:place_here_no_supported_spot")
+        self.assertEqual([action.name for action in body.actions], ["selectItem"])
+        walls = result.metrics["place"]["metrics"]["walls_beside_feet"]
+        self.assertEqual({wall["refused"] for wall in walls}, {"water_or_lava_beside"})
+
+    def test_smelt_in_a_one_wide_shaft_digs_a_notch_for_the_furnace(self):
+        body = FakeFurnaceBody(
+            perception("container", [slot(0), slot(1), slot(2)]),
+            perception("inventory", [slot(0, "minecraft:furnace", 1), slot(1, "minecraft:iron_ore", 1), slot(2, "minecraft:coal", 1), slot(3)]),
+            mutable=True,
+            block_states=shaft_block_states(),
+            default_block=("minecraft:air", "CLEAR"),
+            auto_smelt_output=("minecraft:iron_ingot", 1),
+            auto_smelt_after_reads=6,
+        )
+        runtime = FurnaceTransactions(body, work=BlockWork(body))
+
+        result = runtime.smelt_with_nearby_temporary_furnace(
+            input_item="minecraft:iron_ore",
+            input_count=1,
+            fuel_item="minecraft:coal",
+            output_item="minecraft:iron_ingot",
+            output_count=1,
+            output_slot=3,
+            radius=1,
+            poll_interval_s=0.0,
+            smelt_timeout_s=1.0,
+        )
+
+        self.assertTrue(result.success, result.to_payload())
+        self.assertEqual(result.metrics["temporary_furnace_site"], [1, 59, 0])
+        names = [action.name for action in body.actions]
+        self.assertEqual(names[:3], ["selectItem", "mineBlock", "placeBlock"])
+        self.assertEqual(body.actions[1].params["target"], [1, 59, 0])
+        self.assertEqual(body.actions[2].params["target"], [1, 59, 0])
+
+    def test_smelt_on_a_pillar_top_leaves_the_furnace_standing_against_its_side(self):
+        # Broken, a furnace with nothing under it would fall out of reach.
+        body = FakeFurnaceBody(
+            perception("container", [slot(0), slot(1), slot(2)]),
+            perception("inventory", [slot(0, "minecraft:furnace", 1), slot(1, "minecraft:iron_ore", 1), slot(2, "minecraft:coal", 1), slot(3)]),
+            mutable=True,
+            block_states={(0, 58, 0): ("minecraft:stone", "SOLID"), (0, 57, 0): ("minecraft:stone", "SOLID")},
+            default_block=("minecraft:air", "CLEAR"),
+            auto_smelt_output=("minecraft:iron_ingot", 1),
+            auto_smelt_after_reads=6,
+        )
+        runtime = FurnaceTransactions(body, work=BlockWork(body))
+
+        result = runtime.smelt_with_nearby_temporary_furnace(
+            input_item="minecraft:iron_ore",
+            input_count=1,
+            fuel_item="minecraft:coal",
+            output_item="minecraft:iron_ingot",
+            output_count=1,
+            output_slot=3,
+            radius=1,
+            poll_interval_s=0.0,
+            smelt_timeout_s=1.0,
+        )
+
+        self.assertTrue(result.success, result.to_payload())
+        self.assertEqual(result.metrics["temporary_furnace_site"], [1, 58, 0])
+        self.assertTrue(result.metrics["furnace_left_placed"])
+        place = next(action for action in body.actions if action.name == "placeBlock")
+        self.assertEqual(place.params["face"], "east")
+        self.assertNotIn("mineBlock", [action.name for action in body.actions])
 
     def test_transfer_slot_furnace_to_bot_verifies_authoritative_deltas(self):
         body = FakeFurnaceBody(
@@ -1795,6 +1757,59 @@ class FurnaceRuntimeTests(unittest.TestCase):
                     self.assertEqual(body.actions, [])
                     self.assertEqual(body.perceptions, [])
 
+    def test_take_output_accounts_for_a_smelt_before_or_after_the_click(self):
+        for before_click in (False, True):
+            with self.subTest(before_click=before_click):
+                body = FakeFurnaceBody(
+                    perception("container", [slot(0, "minecraft:raw_iron", 8), slot(1),
+                                              slot(2, "minecraft:iron_ingot", 1)]),
+                    perception("inventory", [slot(0, "minecraft:iron_ingot", 10)]),
+                    mutable=True, applied_count=2,
+                )
+                apply = body._apply_furnace_transfer
+
+                def click(action):
+                    if not before_click:
+                        apply(action)
+                    body.furnace_slots[0] = slot(0, "minecraft:raw_iron", 7)
+                    body.furnace_slots[2] = slot(2, "minecraft:iron_ingot", 2 if before_click else 1)
+                    if before_click:
+                        apply(action)
+
+                body._apply_furnace_transfer = click
+                result = FurnaceTransactions(body).clear_furnace((1, 59, 0), take="output")
+                self.assertTrue(result.success, result.reason)
+                self.assertEqual(result.metrics["moved_count"], 2 if before_click else 1)
+                self.assertEqual(body.inventory_slots[0]["count"], 12 if before_click else 11)
+                self.assertEqual(result.metrics["executed"][0]["produced"], 1)
+
+    def test_refill_requires_consistent_ingredient_product_and_actual_receipt(self):
+        for ingredient, left, product, result_count, arrived in (
+            ("raw_iron", 8, "iron_ingot", 1, 11),
+            ("raw_gold", 7, "iron_ingot", 1, 11),
+            ("raw_iron", 7, "gold_ingot", 1, 11),
+            ("raw_iron", 7, "iron_ingot", 2, 11),
+            ("raw_iron", 7, "iron_ingot", 1, 10),
+        ):
+            with self.subTest(case=(ingredient, left, product, result_count, arrived)):
+                body = FakeFurnaceBody(
+                    perception("container", [slot(0, "minecraft:" + ingredient, 8), slot(1),
+                                              slot(2, "minecraft:iron_ingot", 1)]),
+                    perception("inventory", [slot(0, "minecraft:iron_ingot", 10)]),
+                    mutable=True, terminal_count=1,
+                )
+
+                def click(action):
+                    body.furnace_slots[0] = slot(0, "minecraft:" + ingredient, left)
+                    body.furnace_slots[2] = slot(2, "minecraft:" + product, result_count)
+                    body.inventory_slots[0] = slot(0, "minecraft:iron_ingot", arrived)
+
+                body._apply_furnace_transfer = click
+                result = FurnaceTransactions(body).clear_furnace((1, 59, 0), take="output")
+                self.assertFalse(result.success)
+                self.assertEqual(result.metrics["moved_count"], 0)
+                self.assertEqual(result.metrics["transfer_check"]["bot_after"]["count"], arrived)
+
     def test_transfer_slot_reports_unverified_when_terminal_count_disagrees_with_truth(self):
         body = FakeFurnaceBody(
             perception("container", [slot(0), slot(1), slot(2, "minecraft:iron_ingot", 2)]),
@@ -1809,19 +1824,6 @@ class FurnaceRuntimeTests(unittest.TestCase):
 
         self.assertFalse(result.success)
         self.assertEqual(result.reason, "furnace_transfer_unverified")
-
-    def test_transfer_slot_respects_governance_protection(self):
-        body = FakeFurnaceBody(
-            perception("container", [slot(0), slot(1), slot(2, "minecraft:iron_ingot", 1)]),
-            perception("inventory", [slot(0)]),
-        )
-        runtime = FurnaceTransactions(body, governance=GovernancePolicy())
-
-        result = runtime.transfer_slot((1, 59, 0), direction="furnace_to_bot", furnace_slot="output", bot_slot=0)
-
-        self.assertFalse(result.success)
-        self.assertEqual(result.reason, "furnace_denied")
-        self.assertEqual(body.actions, [])
 
     def test_transfer_slot_rejects_wrong_block_type(self):
         body = FakeFurnaceBody(
@@ -1840,3 +1842,24 @@ class FurnaceRuntimeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_wooden_tools_require_explicit_choice_and_do_not_stack_as_fuel():
+    from minebot.contract.fuel import WOODEN_TOOLS, select_fuel
+    for tool in WOODEN_TOOLS:
+        assert select_fuel({tool: 2}, 10, automatic=True) is None
+        assert select_fuel({tool: 2}, 10) == (tool, 1)
+        assert select_fuel({tool: 2}, 20) is None
+    body = FakeFurnaceBody(
+        perception("container", [slot(0), slot(1), slot(2)]),
+        perception("inventory", [slot(0, "minecraft:raw_iron", 4), slot(1, "minecraft:wooden_pickaxe", 1),
+                                 slot(2, "minecraft:wooden_pickaxe", 1), slot(3)]), mutable=True,
+        auto_smelt_output=("minecraft:iron_ingot", 1), auto_smelt_after_reads=6)
+    txn = FurnaceTransactions(body)
+    def smelt(count):
+        return txn.smelt_once((1, 59, 0), input_item="raw_iron", input_count=count, fuel_item="wooden_pickaxe",
+                              output_item="iron_ingot", output_count=count, poll_interval_s=0.0, smelt_timeout_s=1.0)
+    failed = smelt(4)
+    assert failed.reason == "smelt_fuel_slot_limit" and not body.actions
+    assert "10s" in failed.next_suggestion
+    assert smelt(1).success

@@ -1,0 +1,4994 @@
+{
+ "facts": {
+  "active_action_id": null,
+  "active_action_known": true,
+  "agent_commanding": false,
+  "agent_program_position": [
+   292.57660809144994,
+   60.0,
+   -55.50034772333529
+  ],
+  "agent_stance": {
+   "age_s": 170.387477,
+   "at": "2026-12-18T15:22:41Z",
+   "text": "\u591c\u95f4\u5728\u4e3b\u4e16\u754c\u81ea\u6316\u7ad6\u4e95\u4e0b\u65b9\u7ea6\u4e09\u683c\u3001\u811a\u683c[292,60,-56]\u7684\u9ed1\u6697\u8154\u5ba4\u5185\uff1b\u4e0a\u65b9[292,62,-56]\u5df2\u89c2\u5bdf\u5230\u81ea\u6709oak_log\uff0c\u5468\u56f4\u5730\u5c42\u963b\u9694\u5730\u8868\u602a\u7269\u3002\u6b63\u5728\u7528\u81ea\u6709\u6ce5\u571f\u5c01\u4f4f\u76f8\u90bb\u7684\u5317\u3001\u5357\u3001\u897f\u4fa7\u5f00\u53e3\uff1b\u5b8c\u6210\u540e\u4e0d\u8981\u79bb\u5f00\u63a9\u4f53\uff0c\u907f\u514d\u602a\u7269\u901a\u8fc7\u6d1e\u7a74\u901a\u9053\u63a5\u8fd1\u3002\u6b64\u59ff\u6001\u5728\u4efb\u4e00\u5c01\u53e3\u65b9\u5757\u88ab\u7834\u574f\u3001\u602a\u7269\u8fdb\u5165\u8154\u5ba4\u3001\u8eab\u4f53\u53d7\u5230\u65b0\u4f24\u5bb3\u6216\u5929\u4eae\u65f6\u7ed3\u675f\u3002",
+   "written_pos": [
+    292.6,
+    60.0,
+    -55.5
+   ]
+  },
+  "agent_thinking": true,
+  "agent_thinking_s": 27.577686891017947,
+  "allow_break": true,
+  "allow_inventory": true,
+  "allow_place": true,
+  "any_process_active": false,
+  "armor": {
+   "chest": "",
+   "feet": "",
+   "head": "",
+   "legs": ""
+  },
+  "bare_farmland": 0,
+  "baritone_goal": "",
+  "block_free_look": false,
+  "body_owner": "EasyBot",
+  "body_posture": {
+   "better_by_s": 1.0,
+   "health_time_price_s": 4.0,
+   "safe_max_damage": 0.0,
+   "safe_within_s": 10.0,
+   "step_damage_cap": 2.0
+  },
+  "body_working": true,
+  "bot": "EasyBot",
+  "bow_draw_progress_ticks": null,
+  "bow_draw_ticks": null,
+  "build_in_layers": false,
+  "builder_active": false,
+  "builder_paused": false,
+  "builder_placeable": [
+   "minecraft:air",
+   "minecraft:oak_sapling",
+   "minecraft:oak_log",
+   "minecraft:dirt",
+   "minecraft:air",
+   "minecraft:air",
+   "minecraft:air",
+   "minecraft:air",
+   "minecraft:granite",
+   "minecraft:leaf_litter",
+   "minecraft:birch_log",
+   "minecraft:air",
+   "minecraft:crafting_table",
+   "minecraft:furnace",
+   "minecraft:air",
+   "minecraft:air",
+   "minecraft:air",
+   "minecraft:air",
+   "minecraft:air",
+   "minecraft:air",
+   "minecraft:air",
+   "minecraft:air",
+   "minecraft:air",
+   "minecraft:air",
+   "minecraft:air",
+   "minecraft:air",
+   "minecraft:air",
+   "minecraft:air",
+   "minecraft:air",
+   "minecraft:air",
+   "minecraft:air",
+   "minecraft:air",
+   "minecraft:air",
+   "minecraft:air",
+   "minecraft:air",
+   "minecraft:air"
+  ],
+  "builder_selections": [],
+  "chest_item": "air",
+  "combat_facts": {
+   "encounter": {
+    "away_from_agent_program": 0.0,
+    "away_from_encounter_start": null
+   },
+   "fuse_ticks": [],
+   "projectiles": [],
+   "status": {
+    "bow_draw_progress_ticks": null,
+    "bow_draw_ticks": null,
+    "food": 16,
+    "has_food": true,
+    "saturation": 0.0,
+    "shield_effective": false,
+    "shield_effective_ticks": null,
+    "shield_raise_ticks": null,
+    "shield_raised": false,
+    "weapon_cooldown_ticks": 0
+   },
+   "threats": [
+    {
+     "damage_taken": null,
+     "eye_to_body_clear": null,
+     "facing_body": true,
+     "fuse_ticks": null,
+     "id": "c8c5d63c-d78d-4754-bdd1-76732e87be96"
+    },
+    {
+     "damage_taken": null,
+     "eye_to_body_clear": null,
+     "facing_body": false,
+     "fuse_ticks": null,
+     "id": "6582b16e-904e-4995-84c1-ebe54bc43b38"
+    },
+    {
+     "damage_taken": null,
+     "eye_to_body_clear": null,
+     "facing_body": false,
+     "fuse_ticks": null,
+     "id": "4b73263f-7120-42fa-82ea-f1c28f5ad682"
+    },
+    {
+     "damage_taken": null,
+     "eye_to_body_clear": null,
+     "facing_body": false,
+     "fuse_ticks": null,
+     "id": "c2c297d6-2de4-40c7-9f9f-e86b35efc864"
+    },
+    {
+     "damage_taken": null,
+     "eye_to_body_clear": null,
+     "facing_body": false,
+     "fuse_ticks": null,
+     "id": "e776097a-05f6-4614-a45d-d08aedb73342"
+    },
+    {
+     "damage_taken": null,
+     "eye_to_body_clear": null,
+     "facing_body": false,
+     "fuse_ticks": null,
+     "id": "bde8a915-a91b-47e7-87f9-7ec64005bef0"
+    },
+    {
+     "damage_taken": null,
+     "eye_to_body_clear": null,
+     "facing_body": false,
+     "fuse_ticks": null,
+     "id": "baef0f9c-c57c-4541-85ef-8eb3fffed9b2"
+    },
+    {
+     "damage_taken": null,
+     "eye_to_body_clear": null,
+     "facing_body": false,
+     "fuse_ticks": null,
+     "id": "2ce2f9da-7608-4216-a184-01f34e05e2ea"
+    }
+   ]
+  },
+  "complete": true,
+  "creative": false,
+  "creeper_memory": [
+   {
+    "id": "2ce2f9da-7608-4216-a184-01f34e05e2ea",
+    "in_view": true,
+    "last_seen_distance": 56.87,
+    "last_seen_position": [
+     280.5,
+     19.0,
+     -93.5
+    ],
+    "name": "Creeper",
+    "seconds_since_seen": 0.0,
+    "swelling": false
+   },
+   {
+    "id": "549c608c-eb59-4eff-b1e3-6af53c663fe7",
+    "in_view": true,
+    "last_seen_distance": 65.64,
+    "last_seen_position": [
+     316.5,
+     1.0,
+     -38.5
+    ],
+    "name": "Creeper",
+    "seconds_since_seen": 0.0,
+    "swelling": false
+   },
+   {
+    "id": "861c907e-8e46-4184-9343-5add1966368c",
+    "in_view": true,
+    "last_seen_distance": 1.47,
+    "last_seen_position": [
+     292.7396067748366,
+     63.085151999328616,
+     -55.55510805675243
+    ],
+    "name": "Creeper",
+    "seconds_since_seen": 0.0,
+    "swelling": false
+   },
+   {
+    "id": "c8c5d63c-d78d-4754-bdd1-76732e87be96",
+    "in_view": true,
+    "last_seen_distance": 61.68,
+    "last_seen_position": [
+     233.433349609375,
+     66.0,
+     -73.774658203125
+    ],
+    "name": "Creeper",
+    "seconds_since_seen": 0.0,
+    "swelling": false
+   },
+   {
+    "id": "d3fd7fa4-b041-4181-adce-e965a24e8646",
+    "in_view": true,
+    "last_seen_distance": 51.25,
+    "last_seen_position": [
+     285.528564453125,
+     16.0,
+     -81.3330078125
+    ],
+    "name": "Creeper",
+    "seconds_since_seen": 0.0,
+    "swelling": false
+   },
+   {
+    "id": "f036eaef-632b-4f33-ba90-7dfb23b58f8a",
+    "in_view": true,
+    "last_seen_distance": 56.21,
+    "last_seen_position": [
+     280.5,
+     19.0,
+     -92.5
+    ],
+    "name": "Creeper",
+    "seconds_since_seen": 0.0,
+    "swelling": false
+   },
+   {
+    "id": "ff9cf6cb-9052-46a0-b6f2-02e67d5a6b01",
+    "in_view": true,
+    "last_seen_distance": 64.62,
+    "last_seen_position": [
+     325.7890625,
+     5.0,
+     -46.428466796875
+    ],
+    "name": "Creeper",
+    "seconds_since_seen": 0.0,
+    "swelling": false
+   }
+  ],
+  "crops": {},
+  "damage_events": [],
+  "dark_outside": true,
+  "day": 0,
+  "difficulty": "normal",
+  "dimension": "minecraft:overworld",
+  "drops_beside": [],
+  "effects": [],
+  "elytra_active": false,
+  "elytra_destination": "",
+  "elytra_loaded": true,
+  "elytra_path_size": 0,
+  "elytra_safe_to_cancel": true,
+  "entities": [
+   {
+    "aggressive": false,
+    "approaching": false,
+    "blow_by_item": {
+     "bare_hand": {
+      "blows_to_kill": 4,
+      "every_s": 0.5,
+      "hurt": 1.0,
+      "kill_s": 2.0
+     },
+     "stone_pickaxe": {
+      "blows_to_kill": 2,
+      "every_s": 0.83,
+      "hurt": 3.0,
+      "kill_s": 1.7,
+      "weapon_blows_left": 46
+     },
+     "stone_sword": {
+      "blows_to_kill": 1,
+      "every_s": 0.63,
+      "hurt": 5.0,
+      "kill_s": 0.6,
+      "weapon_blows_left": 127
+     },
+     "wooden_pickaxe": {
+      "blows_to_kill": 2,
+      "every_s": 0.83,
+      "hurt": 2.0,
+      "kill_s": 1.7,
+      "weapon_blows_left": 28
+     }
+    },
+    "body_blow": {
+     "blows_to_kill": 4,
+     "every_s": 0.5,
+     "hurt": 1.0,
+     "kill_s": 2.0
+    },
+    "boss": false,
+    "closing_speed": 0.0,
+    "dist2": 3822.6205455342033,
+    "eye_to_body_clear": null,
+    "facing_body": true,
+    "health": 4.0,
+    "hostile": false,
+    "id": "120b466d-a228-4758-99cb-903674cc07a9",
+    "in_sight": false,
+    "knocks_back": 3.2,
+    "max_health": 4.0,
+    "moves_at": 2.7,
+    "name": "Chicken",
+    "nearest_dist": 61.48,
+    "pos": [
+     232.50306710916811,
+     65.0,
+     -69.24044304266656
+    ],
+    "strike_every_s": 1.0,
+    "strikes_within": 1.88,
+    "type": "chicken",
+    "velocity": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   },
+   {
+    "aggressive": false,
+    "approaching": false,
+    "blast": {
+     "fuse_left_s": 1.5,
+     "fuse_left_ticks": 30,
+     "hurts_within": 6.0,
+     "needs_sight": true,
+     "power": 3.0,
+     "stops_beyond": 7.0,
+     "swells_within": 3.0
+    },
+    "blow_by_item": {
+     "bare_hand": {
+      "blows_to_kill": 20,
+      "every_s": 0.5,
+      "hurt": 1.0,
+      "kill_s": 10.0
+     },
+     "stone_pickaxe": {
+      "blows_to_kill": 7,
+      "every_s": 0.83,
+      "hurt": 3.0,
+      "kill_s": 5.8,
+      "weapon_blows_left": 46
+     },
+     "stone_sword": {
+      "blows_to_kill": 4,
+      "every_s": 0.63,
+      "hurt": 5.0,
+      "kill_s": 2.5,
+      "weapon_blows_left": 127
+     },
+     "wooden_pickaxe": {
+      "blows_to_kill": 10,
+      "every_s": 0.83,
+      "hurt": 2.0,
+      "kill_s": 8.3,
+      "weapon_blows_left": 28
+     }
+    },
+    "body_blow": {
+     "blows_to_kill": 20,
+     "every_s": 0.5,
+     "hurt": 1.0,
+     "kill_s": 10.0
+    },
+    "boss": false,
+    "closing_speed": 0.0,
+    "dist2": 3867.8754473892814,
+    "eye_to_body_clear": null,
+    "facing_body": true,
+    "health": 20.0,
+    "hostile": true,
+    "id": "c8c5d63c-d78d-4754-bdd1-76732e87be96",
+    "in_sight": false,
+    "knocks_back": 10.3,
+    "max_health": 20.0,
+    "moves_at": 2.7,
+    "name": "Creeper",
+    "nearest_dist": 61.68,
+    "pos": [
+     233.433349609375,
+     66.0,
+     -73.774658203125
+    ],
+    "swelling": false,
+    "type": "creeper",
+    "velocity": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   },
+   {
+    "dist2": 3799.281091900536,
+    "eye_to_body_clear": null,
+    "hostile": false,
+    "id": "d3ed7b91-ace7-4602-93c6-c46ffafd9e0a",
+    "item": "egg",
+    "name": "Egg",
+    "pos": [
+     232.75927734375,
+     65.0,
+     -69.50634765625
+    ],
+    "type": "item"
+   },
+   {
+    "aggressive": false,
+    "approaching": false,
+    "blow_by_item": {
+     "bare_hand": {
+      "blows_to_kill": 22,
+      "every_s": 0.5,
+      "hurt": 0.94,
+      "kill_s": 11.0
+     },
+     "stone_pickaxe": {
+      "blows_to_kill": 7,
+      "every_s": 0.83,
+      "hurt": 2.94,
+      "kill_s": 5.8,
+      "weapon_blows_left": 46
+     },
+     "stone_sword": {
+      "blows_to_kill": 5,
+      "every_s": 0.63,
+      "hurt": 4.92,
+      "kill_s": 3.1,
+      "weapon_blows_left": 127
+     },
+     "wooden_pickaxe": {
+      "blows_to_kill": 11,
+      "every_s": 0.83,
+      "hurt": 1.92,
+      "kill_s": 9.2,
+      "weapon_blows_left": 28
+     }
+    },
+    "body_blow": {
+     "blows_to_kill": 22,
+     "every_s": 0.5,
+     "hurt": 0.94,
+     "kill_s": 11.0
+    },
+    "boss": false,
+    "closing_speed": 0.0,
+    "dist2": 7240.426542282422,
+    "eye_to_body_clear": null,
+    "facing_body": false,
+    "health": 20.0,
+    "hostile": true,
+    "id": "6582b16e-904e-4995-84c1-ebe54bc43b38",
+    "in_sight": false,
+    "knocks_back": 3.2,
+    "max_health": 20.0,
+    "moves_at": 2.3,
+    "name": "Zombie",
+    "nearest_dist": 84.64,
+    "pos": [
+     233.26011001218674,
+     -1.0,
+     -56.49009410255932
+    ],
+    "strike_every_s": 1.0,
+    "strikes_for": 3.0,
+    "strikes_within": 2.02,
+    "type": "zombie",
+    "velocity": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   },
+   {
+    "aggressive": false,
+    "approaching": false,
+    "blow_by_item": {
+     "bare_hand": {
+      "blows_to_kill": 22,
+      "every_s": 0.5,
+      "hurt": 0.94,
+      "kill_s": 11.0
+     },
+     "stone_pickaxe": {
+      "blows_to_kill": 7,
+      "every_s": 0.83,
+      "hurt": 2.94,
+      "kill_s": 5.8,
+      "weapon_blows_left": 46
+     },
+     "stone_sword": {
+      "blows_to_kill": 5,
+      "every_s": 0.63,
+      "hurt": 4.92,
+      "kill_s": 3.1,
+      "weapon_blows_left": 127
+     },
+     "wooden_pickaxe": {
+      "blows_to_kill": 11,
+      "every_s": 0.83,
+      "hurt": 1.92,
+      "kill_s": 9.2,
+      "weapon_blows_left": 28
+     }
+    },
+    "body_blow": {
+     "blows_to_kill": 22,
+     "every_s": 0.5,
+     "hurt": 0.94,
+     "kill_s": 11.0
+    },
+    "boss": false,
+    "closing_speed": 0.0,
+    "dist2": 7826.81170462618,
+    "eye_to_body_clear": null,
+    "facing_body": false,
+    "health": 20.0,
+    "hostile": true,
+    "id": "4b73263f-7120-42fa-82ea-f1c28f5ad682",
+    "in_sight": false,
+    "knocks_back": 3.2,
+    "max_health": 20.0,
+    "moves_at": 2.3,
+    "name": "Zombie",
+    "nearest_dist": 88.02,
+    "pos": [
+     228.5,
+     -1.0,
+     -55.5
+    ],
+    "strike_every_s": 1.0,
+    "strikes_for": 3.0,
+    "strikes_within": 2.02,
+    "type": "zombie",
+    "velocity": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   },
+   {
+    "aggressive": false,
+    "approaching": false,
+    "blow_by_item": {
+     "bare_hand": {
+      "blows_to_kill": 10,
+      "every_s": 0.5,
+      "hurt": 1.0,
+      "kill_s": 5.0
+     },
+     "stone_pickaxe": {
+      "blows_to_kill": 4,
+      "every_s": 0.83,
+      "hurt": 3.0,
+      "kill_s": 3.3,
+      "weapon_blows_left": 46
+     },
+     "stone_sword": {
+      "blows_to_kill": 2,
+      "every_s": 0.63,
+      "hurt": 5.0,
+      "kill_s": 1.3,
+      "weapon_blows_left": 127
+     },
+     "wooden_pickaxe": {
+      "blows_to_kill": 5,
+      "every_s": 0.83,
+      "hurt": 2.0,
+      "kill_s": 4.2,
+      "weapon_blows_left": 28
+     }
+    },
+    "body_blow": {
+     "blows_to_kill": 10,
+     "every_s": 0.5,
+     "hurt": 1.0,
+     "kill_s": 5.0
+    },
+    "boss": false,
+    "closing_speed": 0.0,
+    "dist2": 4160.812297755485,
+    "eye_to_body_clear": null,
+    "facing_body": false,
+    "health": 10.0,
+    "hostile": false,
+    "id": "498a7e1d-3ea2-4ec7-bd75-8a95d1f9dc3a",
+    "in_sight": false,
+    "knocks_back": 3.2,
+    "max_health": 10.0,
+    "moves_at": 1.7,
+    "name": "Cow",
+    "nearest_dist": 63.88,
+    "pos": [
+     229.15513557919797,
+     65.0,
+     -44.84534316523427
+    ],
+    "strike_every_s": 1.0,
+    "strikes_within": 2.23,
+    "type": "cow",
+    "velocity": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   },
+   {
+    "aggressive": false,
+    "approaching": false,
+    "blow_by_item": {
+     "bare_hand": {
+      "blows_to_kill": 20,
+      "every_s": 0.5,
+      "hurt": 1.0,
+      "kill_s": 10.0
+     },
+     "stone_pickaxe": {
+      "blows_to_kill": 7,
+      "every_s": 0.83,
+      "hurt": 3.0,
+      "kill_s": 5.8,
+      "weapon_blows_left": 46
+     },
+     "stone_sword": {
+      "blows_to_kill": 4,
+      "every_s": 0.63,
+      "hurt": 5.0,
+      "kill_s": 2.5,
+      "weapon_blows_left": 127
+     },
+     "wooden_pickaxe": {
+      "blows_to_kill": 10,
+      "every_s": 0.83,
+      "hurt": 2.0,
+      "kill_s": 8.3,
+      "weapon_blows_left": 28
+     }
+    },
+    "body_blow": {
+     "blows_to_kill": 20,
+     "every_s": 0.5,
+     "hurt": 1.0,
+     "kill_s": 10.0
+    },
+    "boss": false,
+    "closing_speed": 0.0,
+    "dist2": 3023.5322847714847,
+    "eye_to_body_clear": null,
+    "facing_body": false,
+    "health": 20.0,
+    "hostile": true,
+    "id": "c2c297d6-2de4-40c7-9f9f-e86b35efc864",
+    "in_sight": false,
+    "knocks_back": 3.2,
+    "max_health": 20.0,
+    "moves_at": 2.7,
+    "name": "Skeleton",
+    "nearest_dist": 54.36,
+    "pos": [
+     247.7883182950639,
+     68.0,
+     -86.37981309899273
+    ],
+    "shoots": {
+     "every_s": 2.0,
+     "hurt": 4.0,
+     "needs_sight": true,
+     "range": 15.0,
+     "volley": 1
+    },
+    "type": "skeleton",
+    "velocity": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   },
+   {
+    "aggressive": false,
+    "approaching": false,
+    "blow_by_item": {
+     "bare_hand": {
+      "blows_to_kill": 10,
+      "every_s": 0.5,
+      "hurt": 1.0,
+      "kill_s": 5.0
+     },
+     "stone_pickaxe": {
+      "blows_to_kill": 4,
+      "every_s": 0.83,
+      "hurt": 3.0,
+      "kill_s": 3.3,
+      "weapon_blows_left": 46
+     },
+     "stone_sword": {
+      "blows_to_kill": 2,
+      "every_s": 0.63,
+      "hurt": 5.0,
+      "kill_s": 1.3,
+      "weapon_blows_left": 127
+     },
+     "wooden_pickaxe": {
+      "blows_to_kill": 5,
+      "every_s": 0.83,
+      "hurt": 2.0,
+      "kill_s": 4.2,
+      "weapon_blows_left": 28
+     }
+    },
+    "body_blow": {
+     "blows_to_kill": 10,
+     "every_s": 0.5,
+     "hurt": 1.0,
+     "kill_s": 5.0
+    },
+    "boss": false,
+    "closing_speed": 0.0,
+    "dist2": 2637.6378599275326,
+    "eye_to_body_clear": null,
+    "facing_body": true,
+    "health": 10.0,
+    "hostile": false,
+    "id": "c00fb065-9cd8-4066-ae59-cdc6214b35f4",
+    "in_sight": false,
+    "knocks_back": 3.2,
+    "max_health": 10.0,
+    "moves_at": 1.7,
+    "name": "Cow",
+    "nearest_dist": 50.64,
+    "pos": [
+     242.19793875498607,
+     68.0,
+     -61.46922833989709
+    ],
+    "strike_every_s": 1.0,
+    "strikes_within": 2.23,
+    "type": "cow",
+    "velocity": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   },
+   {
+    "aggressive": false,
+    "approaching": false,
+    "blow_by_item": {
+     "bare_hand": {
+      "blows_to_kill": 10,
+      "every_s": 0.5,
+      "hurt": 1.0,
+      "kill_s": 5.0
+     },
+     "stone_pickaxe": {
+      "blows_to_kill": 4,
+      "every_s": 0.83,
+      "hurt": 3.0,
+      "kill_s": 3.3,
+      "weapon_blows_left": 46
+     },
+     "stone_sword": {
+      "blows_to_kill": 2,
+      "every_s": 0.63,
+      "hurt": 5.0,
+      "kill_s": 1.3,
+      "weapon_blows_left": 127
+     },
+     "wooden_pickaxe": {
+      "blows_to_kill": 5,
+      "every_s": 0.83,
+      "hurt": 2.0,
+      "kill_s": 4.2,
+      "weapon_blows_left": 28
+     }
+    },
+    "body_blow": {
+     "blows_to_kill": 10,
+     "every_s": 0.5,
+     "hurt": 1.0,
+     "kill_s": 5.0
+    },
+    "boss": false,
+    "closing_speed": 0.0,
+    "dist2": 2816.9604355036095,
+    "eye_to_body_clear": null,
+    "facing_body": true,
+    "health": 10.0,
+    "hostile": false,
+    "id": "bfff56d9-55d9-4ff2-9074-b3ef98a7fe4c",
+    "in_sight": false,
+    "knocks_back": 3.2,
+    "max_health": 10.0,
+    "moves_at": 1.7,
+    "name": "Cow",
+    "nearest_dist": 52.64,
+    "pos": [
+     240.20614538489906,
+     67.0,
+     -60.52976830679944
+    ],
+    "strike_every_s": 1.0,
+    "strikes_within": 1.91,
+    "type": "cow",
+    "velocity": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   },
+   {
+    "aggressive": false,
+    "approaching": false,
+    "blow_by_item": {
+     "bare_hand": {
+      "blows_to_kill": 10,
+      "every_s": 0.5,
+      "hurt": 1.0,
+      "kill_s": 5.0
+     },
+     "stone_pickaxe": {
+      "blows_to_kill": 4,
+      "every_s": 0.83,
+      "hurt": 3.0,
+      "kill_s": 3.3,
+      "weapon_blows_left": 46
+     },
+     "stone_sword": {
+      "blows_to_kill": 2,
+      "every_s": 0.63,
+      "hurt": 5.0,
+      "kill_s": 1.3,
+      "weapon_blows_left": 127
+     },
+     "wooden_pickaxe": {
+      "blows_to_kill": 5,
+      "every_s": 0.83,
+      "hurt": 2.0,
+      "kill_s": 4.2,
+      "weapon_blows_left": 28
+     }
+    },
+    "body_blow": {
+     "blows_to_kill": 10,
+     "every_s": 0.5,
+     "hurt": 1.0,
+     "kill_s": 5.0
+    },
+    "boss": false,
+    "closing_speed": 0.0,
+    "dist2": 1776.66397432645,
+    "eye_to_body_clear": null,
+    "facing_body": false,
+    "health": 10.0,
+    "hostile": false,
+    "id": "16c18341-83e1-49ea-a5db-749676cf9f93",
+    "in_sight": false,
+    "knocks_back": 3.2,
+    "max_health": 10.0,
+    "moves_at": 1.7,
+    "name": "Cow",
+    "nearest_dist": 41.34,
+    "pos": [
+     252.25347088483844,
+     68.0,
+     -46.18860351812685
+    ],
+    "strike_every_s": 1.0,
+    "strikes_within": 2.23,
+    "type": "cow",
+    "velocity": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   },
+   {
+    "aggressive": false,
+    "approaching": false,
+    "blow_by_item": {
+     "bare_hand": {
+      "blows_to_kill": 10,
+      "every_s": 0.5,
+      "hurt": 1.0,
+      "kill_s": 5.0
+     },
+     "stone_pickaxe": {
+      "blows_to_kill": 4,
+      "every_s": 0.83,
+      "hurt": 3.0,
+      "kill_s": 3.3,
+      "weapon_blows_left": 46
+     },
+     "stone_sword": {
+      "blows_to_kill": 2,
+      "every_s": 0.63,
+      "hurt": 5.0,
+      "kill_s": 1.3,
+      "weapon_blows_left": 127
+     },
+     "wooden_pickaxe": {
+      "blows_to_kill": 5,
+      "every_s": 0.83,
+      "hurt": 2.0,
+      "kill_s": 4.2,
+      "weapon_blows_left": 28
+     }
+    },
+    "body_blow": {
+     "blows_to_kill": 10,
+     "every_s": 0.5,
+     "hurt": 1.0,
+     "kill_s": 5.0
+    },
+    "boss": false,
+    "closing_speed": 0.0,
+    "dist2": 4726.062638012725,
+    "eye_to_body_clear": null,
+    "facing_body": false,
+    "health": 10.0,
+    "hostile": false,
+    "id": "4d55da8f-02e7-4744-84b5-ef1bdd69218f",
+    "in_sight": false,
+    "knocks_back": 3.2,
+    "max_health": 10.0,
+    "moves_at": 21.2,
+    "name": "Glow Squid",
+    "nearest_dist": 68.8,
+    "pos": [
+     271.40000000596046,
+     20.19999998807907,
+     -107.40000000596046
+    ],
+    "strike_every_s": 1.0,
+    "strikes_within": 2.16,
+    "type": "glow_squid",
+    "velocity": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   },
+   {
+    "aggressive": false,
+    "approaching": true,
+    "blow_by_item": {
+     "bare_hand": {
+      "blows_to_kill": 6,
+      "every_s": 0.5,
+      "hurt": 1.0,
+      "kill_s": 3.0
+     },
+     "stone_pickaxe": {
+      "blows_to_kill": 2,
+      "every_s": 0.83,
+      "hurt": 3.0,
+      "kill_s": 1.7,
+      "weapon_blows_left": 46
+     },
+     "stone_sword": {
+      "blows_to_kill": 2,
+      "every_s": 0.63,
+      "hurt": 5.0,
+      "kill_s": 1.3,
+      "weapon_blows_left": 127
+     },
+     "wooden_pickaxe": {
+      "blows_to_kill": 3,
+      "every_s": 0.83,
+      "hurt": 2.0,
+      "kill_s": 2.5,
+      "weapon_blows_left": 28
+     }
+    },
+    "body_blow": {
+     "blows_to_kill": 6,
+     "every_s": 0.5,
+     "hurt": 1.0,
+     "kill_s": 3.0
+    },
+    "boss": false,
+    "closing_speed": 1.76,
+    "dist2": 3917.3640177012785,
+    "eye_to_body_clear": null,
+    "facing_body": false,
+    "health": 6.0,
+    "hostile": false,
+    "id": "23964990-5b2d-4533-bd8e-62589a3945d7",
+    "in_sight": false,
+    "knocks_back": 3.2,
+    "max_health": 6.0,
+    "moves_at": 21.2,
+    "name": "Bat",
+    "nearest_dist": 62.8,
+    "pos": [
+     271.734130859375,
+     19.595865885416664,
+     -98.517333984375
+    ],
+    "strike_every_s": 1.0,
+    "strikes_within": 1.95,
+    "type": "bat",
+    "velocity": [
+     1.88,
+     0.92,
+     0.79
+    ]
+   },
+   {
+    "aggressive": false,
+    "approaching": false,
+    "blow_by_item": {
+     "bare_hand": {
+      "blows_to_kill": 22,
+      "every_s": 0.5,
+      "hurt": 0.94,
+      "kill_s": 11.0
+     },
+     "stone_pickaxe": {
+      "blows_to_kill": 7,
+      "every_s": 0.83,
+      "hurt": 2.94,
+      "kill_s": 5.8,
+      "weapon_blows_left": 46
+     },
+     "stone_sword": {
+      "blows_to_kill": 5,
+      "every_s": 0.63,
+      "hurt": 4.92,
+      "kill_s": 3.1,
+      "weapon_blows_left": 127
+     },
+     "wooden_pickaxe": {
+      "blows_to_kill": 11,
+      "every_s": 0.83,
+      "hurt": 1.92,
+      "kill_s": 9.2,
+      "weapon_blows_left": 28
+     }
+    },
+    "body_blow": {
+     "blows_to_kill": 22,
+     "every_s": 0.5,
+     "hurt": 0.94,
+     "kill_s": 11.0
+    },
+    "boss": false,
+    "closing_speed": 0.0,
+    "dist2": 7560.212941125071,
+    "eye_to_body_clear": null,
+    "facing_body": false,
+    "health": 20.0,
+    "hostile": true,
+    "id": "e776097a-05f6-4614-a45d-d08aedb73342",
+    "in_sight": false,
+    "knocks_back": 3.2,
+    "max_health": 20.0,
+    "moves_at": 2.3,
+    "name": "Zombie",
+    "nearest_dist": 86.42,
+    "pos": [
+     258.474853515625,
+     -1.0,
+     -107.233154296875
+    ],
+    "strike_every_s": 1.0,
+    "strikes_for": 3.0,
+    "strikes_within": 2.02,
+    "type": "zombie",
+    "velocity": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   },
+   {
+    "dist2": 5668.262613818367,
+    "eye_to_body_clear": null,
+    "hostile": false,
+    "id": "b56452b5-fcde-4f57-bac4-ef96557a9f2e",
+    "item": "bone",
+    "name": "Bone",
+    "pos": [
+     267.8524723905442,
+     0.0,
+     -93.6707515417594
+    ],
+    "type": "item"
+   },
+   {
+    "aggressive": false,
+    "approaching": false,
+    "blow_by_item": {
+     "bare_hand": {
+      "blows_to_kill": 20,
+      "every_s": 0.5,
+      "hurt": 1.0,
+      "kill_s": 10.0
+     },
+     "stone_pickaxe": {
+      "blows_to_kill": 7,
+      "every_s": 0.83,
+      "hurt": 3.0,
+      "kill_s": 5.8,
+      "weapon_blows_left": 46
+     },
+     "stone_sword": {
+      "blows_to_kill": 4,
+      "every_s": 0.63,
+      "hurt": 5.0,
+      "kill_s": 2.5,
+      "weapon_blows_left": 127
+     },
+     "wooden_pickaxe": {
+      "blows_to_kill": 10,
+      "every_s": 0.83,
+      "hurt": 2.0,
+      "kill_s": 8.3,
+      "weapon_blows_left": 28
+     }
+    },
+    "body_blow": {
+     "blows_to_kill": 20,
+     "every_s": 0.5,
+     "hurt": 1.0,
+     "kill_s": 10.0
+    },
+    "boss": false,
+    "closing_speed": 0.0,
+    "dist2": 2136.0611809095367,
+    "eye_to_body_clear": null,
+    "facing_body": false,
+    "health": 20.0,
+    "hostile": true,
+    "id": "bde8a915-a91b-47e7-87f9-7ec64005bef0",
+    "in_sight": false,
+    "knocks_back": 3.2,
+    "max_health": 20.0,
+    "moves_at": 2.7,
+    "name": "Skeleton",
+    "nearest_dist": 45.55,
+    "pos": [
+     264.77294921875,
+     68.0,
+     -91.542236328125
+    ],
+    "shoots": {
+     "every_s": 2.0,
+     "hurt": 4.0,
+     "needs_sight": true,
+     "range": 15.0,
+     "volley": 1
+    },
+    "type": "skeleton",
+    "velocity": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   },
+   {
+    "dist2": 5941.080786696135,
+    "eye_to_body_clear": null,
+    "hostile": false,
+    "id": "4ed2fb98-b6a8-4c12-9e82-c51ae17ad53d",
+    "item": "arrow",
+    "name": "Arrow",
+    "pos": [
+     266.4608773392996,
+     -2.0,
+     -93.11749001215522
+    ],
+    "type": "item"
+   },
+   {
+    "aggressive": false,
+    "angry_now": false,
+    "approaching": false,
+    "blow_by_item": {
+     "bare_hand": {
+      "blows_to_kill": 40,
+      "every_s": 0.5,
+      "hurt": 1.0,
+      "kill_s": 20.0
+     },
+     "stone_pickaxe": {
+      "blows_to_kill": 14,
+      "every_s": 0.83,
+      "hurt": 3.0,
+      "kill_s": 11.7,
+      "weapon_blows_left": 46
+     },
+     "stone_sword": {
+      "blows_to_kill": 8,
+      "every_s": 0.63,
+      "hurt": 5.0,
+      "kill_s": 5.0,
+      "weapon_blows_left": 127
+     },
+     "wooden_pickaxe": {
+      "blows_to_kill": 20,
+      "every_s": 0.83,
+      "hurt": 2.0,
+      "kill_s": 16.7,
+      "weapon_blows_left": 28
+     }
+    },
+    "body_blow": {
+     "blows_to_kill": 40,
+     "every_s": 0.5,
+     "hurt": 1.0,
+     "kill_s": 20.0
+    },
+    "boss": false,
+    "closing_speed": 0.0,
+    "dist2": 4713.375929497714,
+    "eye_to_body_clear": null,
+    "facing_body": false,
+    "health": 40.0,
+    "hostile": false,
+    "id": "f9c5213b-21bc-41b0-8594-34d49e421f78",
+    "in_sight": false,
+    "knocks_back": 3.2,
+    "max_health": 40.0,
+    "moves_at": 3.9,
+    "name": "Enderman",
+    "nearest_dist": 67.34,
+    "pos": [
+     270.5,
+     -5.0,
+     -56.5
+    ],
+    "strike_every_s": 1.0,
+    "strikes_for": 7.0,
+    "strikes_within": 2.02,
+    "turning_condition_holds_now": false,
+    "turns_on_body_when": "the Body looks at its head, or strikes it",
+    "type": "enderman",
+    "velocity": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   },
+   {
+    "aggressive": false,
+    "approaching": false,
+    "blow_by_item": {
+     "bare_hand": {
+      "blows_to_kill": 16,
+      "every_s": 0.5,
+      "hurt": 1.0,
+      "kill_s": 8.0
+     },
+     "stone_pickaxe": {
+      "blows_to_kill": 6,
+      "every_s": 0.83,
+      "hurt": 3.0,
+      "kill_s": 5.0,
+      "weapon_blows_left": 46
+     },
+     "stone_sword": {
+      "blows_to_kill": 4,
+      "every_s": 0.63,
+      "hurt": 5.0,
+      "kill_s": 2.5,
+      "weapon_blows_left": 127
+     },
+     "wooden_pickaxe": {
+      "blows_to_kill": 8,
+      "every_s": 0.83,
+      "hurt": 2.0,
+      "kill_s": 6.7,
+      "weapon_blows_left": 28
+     }
+    },
+    "body_blow": {
+     "blows_to_kill": 16,
+     "every_s": 0.5,
+     "hurt": 1.0,
+     "kill_s": 8.0
+    },
+    "boss": false,
+    "closing_speed": 0.0,
+    "dist2": 1416.9213048134538,
+    "eye_to_body_clear": null,
+    "facing_body": false,
+    "health": 16.0,
+    "hostile": true,
+    "id": "baef0f9c-c57c-4541-85ef-8eb3fffed9b2",
+    "in_sight": false,
+    "knocks_back": 3.2,
+    "max_health": 16.0,
+    "moves_at": 3.9,
+    "name": "Spider",
+    "nearest_dist": 36.39,
+    "pos": [
+     260.5,
+     68.0,
+     -37.5
+    ],
+    "strike_every_s": 1.0,
+    "strikes_for": 2.0,
+    "strikes_within": 2.59,
+    "type": "spider",
+    "velocity": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   },
+   {
+    "aggressive": false,
+    "approaching": false,
+    "blast": {
+     "fuse_left_s": 1.5,
+     "fuse_left_ticks": 30,
+     "hurts_within": 6.0,
+     "needs_sight": true,
+     "power": 3.0,
+     "stops_beyond": 7.0,
+     "swells_within": 3.0
+    },
+    "blow_by_item": {
+     "bare_hand": {
+      "blows_to_kill": 20,
+      "every_s": 0.5,
+      "hurt": 1.0,
+      "kill_s": 10.0
+     },
+     "stone_pickaxe": {
+      "blows_to_kill": 7,
+      "every_s": 0.83,
+      "hurt": 3.0,
+      "kill_s": 5.8,
+      "weapon_blows_left": 46
+     },
+     "stone_sword": {
+      "blows_to_kill": 4,
+      "every_s": 0.63,
+      "hurt": 5.0,
+      "kill_s": 2.5,
+      "weapon_blows_left": 127
+     },
+     "wooden_pickaxe": {
+      "blows_to_kill": 10,
+      "every_s": 0.83,
+      "hurt": 2.0,
+      "kill_s": 8.3,
+      "weapon_blows_left": 28
+     }
+    },
+    "body_blow": {
+     "blows_to_kill": 20,
+     "every_s": 0.5,
+     "hurt": 1.0,
+     "kill_s": 10.0
+    },
+    "boss": false,
+    "closing_speed": 0.0,
+    "dist2": 3270.8180361419036,
+    "eye_to_body_clear": null,
+    "facing_body": false,
+    "health": 20.0,
+    "hostile": true,
+    "id": "2ce2f9da-7608-4216-a184-01f34e05e2ea",
+    "in_sight": false,
+    "knocks_back": 10.3,
+    "max_health": 20.0,
+    "moves_at": 2.7,
+    "name": "Creeper",
+    "nearest_dist": 56.87,
+    "pos": [
+     280.5,
+     19.0,
+     -93.5
+    ],
+    "swelling": false,
+    "type": "creeper",
+    "velocity": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   },
+   {
+    "aggressive": false,
+    "approaching": false,
+    "blast": {
+     "fuse_left_s": 1.5,
+     "fuse_left_ticks": 30,
+     "hurts_within": 6.0,
+     "needs_sight": true,
+     "power": 3.0,
+     "stops_beyond": 7.0,
+     "swells_within": 3.0
+    },
+    "blow_by_item": {
+     "bare_hand": {
+      "blows_to_kill": 20,
+      "every_s": 0.5,
+      "hurt": 1.0,
+      "kill_s": 10.0
+     },
+     "stone_pickaxe": {
+      "blows_to_kill": 7,
+      "every_s": 0.83,
+      "hurt": 3.0,
+      "kill_s": 5.8,
+      "weapon_blows_left": 46
+     },
+     "stone_sword": {
+      "blows_to_kill": 4,
+      "every_s": 0.63,
+      "hurt": 5.0,
+      "kill_s": 2.5,
+      "weapon_blows_left": 127
+     },
+     "wooden_pickaxe": {
+      "blows_to_kill": 10,
+      "every_s": 0.83,
+      "hurt": 2.0,
+      "kill_s": 8.3,
+      "weapon_blows_left": 28
+     }
+    },
+    "body_blow": {
+     "blows_to_kill": 20,
+     "every_s": 0.5,
+     "hurt": 1.0,
+     "kill_s": 10.0
+    },
+    "boss": false,
+    "closing_speed": 0.0,
+    "dist2": 3195.8187315885743,
+    "eye_to_body_clear": null,
+    "facing_body": false,
+    "health": 20.0,
+    "hostile": true,
+    "id": "f036eaef-632b-4f33-ba90-7dfb23b58f8a",
+    "in_sight": false,
+    "knocks_back": 10.3,
+    "max_health": 20.0,
+    "moves_at": 2.7,
+    "name": "Creeper",
+    "nearest_dist": 56.21,
+    "pos": [
+     280.5,
+     19.0,
+     -92.5
+    ],
+    "swelling": false,
+    "type": "creeper",
+    "velocity": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   },
+   {
+    "aggressive": false,
+    "approaching": false,
+    "blast": {
+     "fuse_left_s": 1.5,
+     "fuse_left_ticks": 30,
+     "hurts_within": 6.0,
+     "needs_sight": true,
+     "power": 3.0,
+     "stops_beyond": 7.0,
+     "swells_within": 3.0
+    },
+    "blow_by_item": {
+     "bare_hand": {
+      "blows_to_kill": 20,
+      "every_s": 0.5,
+      "hurt": 1.0,
+      "kill_s": 10.0
+     },
+     "stone_pickaxe": {
+      "blows_to_kill": 7,
+      "every_s": 0.83,
+      "hurt": 3.0,
+      "kill_s": 5.8,
+      "weapon_blows_left": 46
+     },
+     "stone_sword": {
+      "blows_to_kill": 4,
+      "every_s": 0.63,
+      "hurt": 5.0,
+      "kill_s": 2.5,
+      "weapon_blows_left": 127
+     },
+     "wooden_pickaxe": {
+      "blows_to_kill": 10,
+      "every_s": 0.83,
+      "hurt": 2.0,
+      "kill_s": 8.3,
+      "weapon_blows_left": 28
+     }
+    },
+    "body_blow": {
+     "blows_to_kill": 20,
+     "every_s": 0.5,
+     "hurt": 1.0,
+     "kill_s": 10.0
+    },
+    "boss": false,
+    "closing_speed": 0.0,
+    "dist2": 2653.001246410056,
+    "eye_to_body_clear": null,
+    "facing_body": false,
+    "health": 20.0,
+    "hostile": true,
+    "id": "d3fd7fa4-b041-4181-adce-e965a24e8646",
+    "in_sight": false,
+    "knocks_back": 10.3,
+    "max_health": 20.0,
+    "moves_at": 2.7,
+    "name": "Creeper",
+    "nearest_dist": 51.25,
+    "pos": [
+     285.528564453125,
+     16.0,
+     -81.3330078125
+    ],
+    "swelling": false,
+    "type": "creeper",
+    "velocity": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   },
+   {
+    "aggressive": false,
+    "approaching": false,
+    "blow_by_item": {
+     "bare_hand": {
+      "blows_to_kill": 6,
+      "every_s": 0.5,
+      "hurt": 1.0,
+      "kill_s": 3.0
+     },
+     "stone_pickaxe": {
+      "blows_to_kill": 2,
+      "every_s": 0.83,
+      "hurt": 3.0,
+      "kill_s": 1.7,
+      "weapon_blows_left": 46
+     },
+     "stone_sword": {
+      "blows_to_kill": 2,
+      "every_s": 0.63,
+      "hurt": 5.0,
+      "kill_s": 1.3,
+      "weapon_blows_left": 127
+     },
+     "wooden_pickaxe": {
+      "blows_to_kill": 3,
+      "every_s": 0.83,
+      "hurt": 2.0,
+      "kill_s": 2.5,
+      "weapon_blows_left": 28
+     }
+    },
+    "body_blow": {
+     "blows_to_kill": 6,
+     "every_s": 0.5,
+     "hurt": 1.0,
+     "kill_s": 3.0
+    },
+    "boss": false,
+    "closing_speed": -0.45,
+    "dist2": 2642.5783553507786,
+    "eye_to_body_clear": null,
+    "facing_body": false,
+    "health": 6.0,
+    "hostile": false,
+    "id": "71ec4456-6d25-407e-b96a-8800dbe0c3d9",
+    "in_sight": false,
+    "knocks_back": 3.2,
+    "max_health": 6.0,
+    "moves_at": 21.2,
+    "name": "Bat",
+    "nearest_dist": 51.78,
+    "pos": [
+     280.831787109375,
+     19.593343098958336,
+     -85.02897135416666
+    ],
+    "strike_every_s": 1.0,
+    "strikes_within": 1.95,
+    "type": "bat",
+    "velocity": [
+     5.37,
+     0.64,
+     -3.83
+    ]
+   },
+   {
+    "aggressive": false,
+    "approaching": false,
+    "blow_by_item": {
+     "bare_hand": {
+      "blows_to_kill": 20,
+      "every_s": 0.5,
+      "hurt": 1.0,
+      "kill_s": 10.0
+     },
+     "stone_pickaxe": {
+      "blows_to_kill": 7,
+      "every_s": 0.83,
+      "hurt": 3.0,
+      "kill_s": 5.8,
+      "weapon_blows_left": 46
+     },
+     "stone_sword": {
+      "blows_to_kill": 4,
+      "every_s": 0.63,
+      "hurt": 5.0,
+      "kill_s": 2.5,
+      "weapon_blows_left": 127
+     },
+     "wooden_pickaxe": {
+      "blows_to_kill": 10,
+      "every_s": 0.83,
+      "hurt": 2.0,
+      "kill_s": 8.3,
+      "weapon_blows_left": 28
+     }
+    },
+    "body_blow": {
+     "blows_to_kill": 20,
+     "every_s": 0.5,
+     "hurt": 1.0,
+     "kill_s": 10.0
+    },
+    "boss": false,
+    "closing_speed": 0.0,
+    "dist2": 588.0608929566936,
+    "eye_to_body_clear": null,
+    "facing_body": false,
+    "health": 20.0,
+    "hostile": true,
+    "id": "4f3b18c6-6ca3-4f52-a05f-7cf2bd425ca7",
+    "in_sight": false,
+    "knocks_back": 3.2,
+    "max_health": 20.0,
+    "moves_at": 2.7,
+    "name": "Skeleton",
+    "nearest_dist": 23.7,
+    "pos": [
+     281.269287109375,
+     63.0,
+     -76.741943359375
+    ],
+    "shoots": {
+     "every_s": 2.0,
+     "hurt": 4.0,
+     "needs_sight": true,
+     "range": 15.0,
+     "volley": 1
+    },
+    "type": "skeleton",
+    "velocity": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   },
+   {
+    "aggressive": false,
+    "approaching": true,
+    "blast": {
+     "fuse_left_s": 1.5,
+     "fuse_left_ticks": 30,
+     "hurts_within": 6.0,
+     "needs_sight": true,
+     "power": 3.0,
+     "stops_beyond": 7.0,
+     "swells_within": 3.0
+    },
+    "blow_by_item": {
+     "bare_hand": {
+      "blows_to_kill": 20,
+      "every_s": 0.5,
+      "hurt": 1.0,
+      "kill_s": 10.0
+     },
+     "stone_pickaxe": {
+      "blows_to_kill": 7,
+      "every_s": 0.83,
+      "hurt": 3.0,
+      "kill_s": 5.8,
+      "weapon_blows_left": 46
+     },
+     "stone_sword": {
+      "blows_to_kill": 4,
+      "every_s": 0.63,
+      "hurt": 5.0,
+      "kill_s": 2.5,
+      "weapon_blows_left": 127
+     },
+     "wooden_pickaxe": {
+      "blows_to_kill": 10,
+      "every_s": 0.83,
+      "hurt": 2.0,
+      "kill_s": 8.3,
+      "weapon_blows_left": 28
+     }
+    },
+    "body_blow": {
+     "blows_to_kill": 20,
+     "every_s": 0.5,
+     "hurt": 1.0,
+     "kill_s": 10.0
+    },
+    "boss": false,
+    "closing_speed": 1.59,
+    "dist2": 9.547730123863099,
+    "eye_to_body_clear": false,
+    "facing_body": false,
+    "health": 20.0,
+    "hostile": true,
+    "id": "861c907e-8e46-4184-9343-5add1966368c",
+    "in_sight": false,
+    "knocks_back": 10.3,
+    "max_health": 20.0,
+    "moves_at": 2.7,
+    "name": "Creeper",
+    "nearest_dist": 1.47,
+    "pos": [
+     292.7396067748366,
+     63.085151999328616,
+     -55.55510805675243
+    ],
+    "swelling": false,
+    "type": "creeper",
+    "velocity": [
+     1.91,
+     -1.7,
+     -0.35
+    ]
+   },
+   {
+    "aggressive": false,
+    "approaching": false,
+    "blow_by_item": {
+     "bare_hand": {
+      "blows_to_kill": 22,
+      "every_s": 0.5,
+      "hurt": 0.94,
+      "kill_s": 11.0
+     },
+     "stone_pickaxe": {
+      "blows_to_kill": 7,
+      "every_s": 0.83,
+      "hurt": 2.94,
+      "kill_s": 5.8,
+      "weapon_blows_left": 46
+     },
+     "stone_sword": {
+      "blows_to_kill": 5,
+      "every_s": 0.63,
+      "hurt": 4.92,
+      "kill_s": 3.1,
+      "weapon_blows_left": 127
+     },
+     "wooden_pickaxe": {
+      "blows_to_kill": 11,
+      "every_s": 0.83,
+      "hurt": 1.92,
+      "kill_s": 9.2,
+      "weapon_blows_left": 28
+     }
+    },
+    "body_blow": {
+     "blows_to_kill": 22,
+     "every_s": 0.5,
+     "hurt": 0.94,
+     "kill_s": 11.0
+    },
+    "boss": false,
+    "closing_speed": 0.0,
+    "dist2": 4051.9965645670627,
+    "eye_to_body_clear": null,
+    "facing_body": false,
+    "health": 20.0,
+    "hostile": true,
+    "id": "90c8fa15-c749-4e1f-afd8-cd9e6a8e3172",
+    "in_sight": false,
+    "knocks_back": 3.2,
+    "max_health": 20.0,
+    "moves_at": 2.3,
+    "name": "Zombie",
+    "nearest_dist": 63.24,
+    "pos": [
+     303.22412109375,
+     -2.0,
+     -45.772705078125
+    ],
+    "strike_every_s": 1.0,
+    "strikes_for": 3.0,
+    "strikes_within": 2.02,
+    "type": "zombie",
+    "velocity": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   },
+   {
+    "aggressive": false,
+    "approaching": false,
+    "blow_by_item": {
+     "bare_hand": {
+      "blows_to_kill": 22,
+      "every_s": 0.5,
+      "hurt": 0.94,
+      "kill_s": 11.0
+     },
+     "stone_pickaxe": {
+      "blows_to_kill": 7,
+      "every_s": 0.83,
+      "hurt": 2.94,
+      "kill_s": 5.8,
+      "weapon_blows_left": 46
+     },
+     "stone_sword": {
+      "blows_to_kill": 5,
+      "every_s": 0.63,
+      "hurt": 4.92,
+      "kill_s": 3.1,
+      "weapon_blows_left": 127
+     },
+     "wooden_pickaxe": {
+      "blows_to_kill": 11,
+      "every_s": 0.83,
+      "hurt": 1.92,
+      "kill_s": 9.2,
+      "weapon_blows_left": 28
+     }
+    },
+    "body_blow": {
+     "blows_to_kill": 22,
+     "every_s": 0.5,
+     "hurt": 0.94,
+     "kill_s": 11.0
+    },
+    "boss": false,
+    "closing_speed": 0.0,
+    "dist2": 4321.863084437747,
+    "eye_to_body_clear": null,
+    "facing_body": false,
+    "health": 20.0,
+    "hostile": true,
+    "id": "6fe74098-5ce7-4439-b0e6-e8ef59b53d12",
+    "in_sight": false,
+    "knocks_back": 3.2,
+    "max_health": 20.0,
+    "moves_at": 2.3,
+    "name": "Zombie",
+    "nearest_dist": 65.35,
+    "pos": [
+     293.5,
+     -4.0,
+     -40.5
+    ],
+    "strike_every_s": 1.0,
+    "strikes_for": 3.0,
+    "strikes_within": 2.02,
+    "type": "zombie",
+    "velocity": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   },
+   {
+    "aggressive": false,
+    "approaching": false,
+    "blow_by_item": {
+     "bare_hand": {
+      "blows_to_kill": 3,
+      "every_s": 0.5,
+      "hurt": 1.0,
+      "kill_s": 1.5
+     },
+     "stone_pickaxe": {
+      "blows_to_kill": 1,
+      "every_s": 0.83,
+      "hurt": 3.0,
+      "kill_s": 0.8,
+      "weapon_blows_left": 46
+     },
+     "stone_sword": {
+      "blows_to_kill": 1,
+      "every_s": 0.63,
+      "hurt": 5.0,
+      "kill_s": 0.6,
+      "weapon_blows_left": 127
+     },
+     "wooden_pickaxe": {
+      "blows_to_kill": 2,
+      "every_s": 0.83,
+      "hurt": 2.0,
+      "kill_s": 1.7,
+      "weapon_blows_left": 28
+     }
+    },
+    "body_blow": {
+     "blows_to_kill": 3,
+     "every_s": 0.5,
+     "hurt": 1.0,
+     "kill_s": 1.5
+    },
+    "boss": false,
+    "closing_speed": 0.0,
+    "dist2": 1623.6298654952916,
+    "eye_to_body_clear": null,
+    "facing_body": false,
+    "health": 3.0,
+    "hostile": false,
+    "id": "3bff4abb-e220-4d3d-a72a-b7048264d7be",
+    "in_sight": false,
+    "knocks_back": 3.2,
+    "max_health": 3.0,
+    "name": "Cod",
+    "nearest_dist": 40.18,
+    "pos": [
+     295.45807599635316,
+     55.982900436708874,
+     -15.510475014024113
+    ],
+    "strike_every_s": 1.0,
+    "strikes_within": 1.95,
+    "type": "cod",
+    "velocity": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   },
+   {
+    "aggressive": false,
+    "approaching": false,
+    "blow_by_item": {
+     "bare_hand": {
+      "blows_to_kill": 3,
+      "every_s": 0.5,
+      "hurt": 1.0,
+      "kill_s": 1.5
+     },
+     "stone_pickaxe": {
+      "blows_to_kill": 1,
+      "every_s": 0.83,
+      "hurt": 3.0,
+      "kill_s": 0.8,
+      "weapon_blows_left": 46
+     },
+     "stone_sword": {
+      "blows_to_kill": 1,
+      "every_s": 0.63,
+      "hurt": 5.0,
+      "kill_s": 0.6,
+      "weapon_blows_left": 127
+     },
+     "wooden_pickaxe": {
+      "blows_to_kill": 2,
+      "every_s": 0.83,
+      "hurt": 2.0,
+      "kill_s": 1.7,
+      "weapon_blows_left": 28
+     }
+    },
+    "body_blow": {
+     "blows_to_kill": 3,
+     "every_s": 0.5,
+     "hurt": 1.0,
+     "kill_s": 1.5
+    },
+    "boss": false,
+    "closing_speed": 0.01,
+    "dist2": 3747.4848784273754,
+    "eye_to_body_clear": null,
+    "facing_body": true,
+    "health": 3.0,
+    "hostile": false,
+    "id": "2ea97009-fdb7-4495-ac3d-a555d0e1b397",
+    "in_sight": false,
+    "knocks_back": 3.2,
+    "max_health": 3.0,
+    "name": "Cod",
+    "nearest_dist": 60.99,
+    "pos": [
+     304.5,
+     57.68497721354167,
+     -115.5
+    ],
+    "strike_every_s": 1.0,
+    "strikes_within": 1.95,
+    "type": "cod",
+    "velocity": [
+     0.0,
+     0.1,
+     0.0
+    ]
+   },
+   {
+    "aggressive": false,
+    "approaching": false,
+    "blow_by_item": {
+     "bare_hand": {
+      "blows_to_kill": 20,
+      "every_s": 0.5,
+      "hurt": 1.0,
+      "kill_s": 10.0
+     },
+     "stone_pickaxe": {
+      "blows_to_kill": 7,
+      "every_s": 0.83,
+      "hurt": 3.0,
+      "kill_s": 5.8,
+      "weapon_blows_left": 46
+     },
+     "stone_sword": {
+      "blows_to_kill": 4,
+      "every_s": 0.63,
+      "hurt": 5.0,
+      "kill_s": 2.5,
+      "weapon_blows_left": 127
+     },
+     "wooden_pickaxe": {
+      "blows_to_kill": 10,
+      "every_s": 0.83,
+      "hurt": 2.0,
+      "kill_s": 8.3,
+      "weapon_blows_left": 28
+     }
+    },
+    "body_blow": {
+     "blows_to_kill": 20,
+     "every_s": 0.5,
+     "hurt": 1.0,
+     "kill_s": 10.0
+    },
+    "boss": false,
+    "closing_speed": 0.0,
+    "dist2": 2565.380824820895,
+    "eye_to_body_clear": null,
+    "facing_body": false,
+    "health": 20.0,
+    "hostile": true,
+    "id": "573cbf2a-1883-4b6a-affc-31cfa26e97ab",
+    "in_sight": false,
+    "knocks_back": 3.2,
+    "max_health": 20.0,
+    "moves_at": 2.7,
+    "name": "Skeleton",
+    "nearest_dist": 50.16,
+    "pos": [
+     315.27685546875,
+     15.0,
+     -60.50830078125
+    ],
+    "shoots": {
+     "every_s": 2.0,
+     "hurt": 4.0,
+     "needs_sight": true,
+     "range": 15.0,
+     "volley": 1
+    },
+    "type": "skeleton",
+    "velocity": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   },
+   {
+    "aggressive": false,
+    "approaching": false,
+    "blow_by_item": {
+     "bare_hand": {
+      "blows_to_kill": 20,
+      "every_s": 0.5,
+      "hurt": 1.0,
+      "kill_s": 10.0
+     },
+     "stone_pickaxe": {
+      "blows_to_kill": 7,
+      "every_s": 0.83,
+      "hurt": 3.0,
+      "kill_s": 5.8,
+      "weapon_blows_left": 46
+     },
+     "stone_sword": {
+      "blows_to_kill": 4,
+      "every_s": 0.63,
+      "hurt": 5.0,
+      "kill_s": 2.5,
+      "weapon_blows_left": 127
+     },
+     "wooden_pickaxe": {
+      "blows_to_kill": 10,
+      "every_s": 0.83,
+      "hurt": 2.0,
+      "kill_s": 8.3,
+      "weapon_blows_left": 28
+     }
+    },
+    "body_blow": {
+     "blows_to_kill": 20,
+     "every_s": 0.5,
+     "hurt": 1.0,
+     "kill_s": 10.0
+    },
+    "boss": false,
+    "closing_speed": 0.0,
+    "dist2": 2795.403280151301,
+    "eye_to_body_clear": null,
+    "facing_body": false,
+    "health": 20.0,
+    "hostile": true,
+    "id": "c38a1d38-d874-4d6d-a12d-7415c4011cd0",
+    "in_sight": false,
+    "knocks_back": 3.2,
+    "max_health": 20.0,
+    "moves_at": 2.7,
+    "name": "Skeleton",
+    "nearest_dist": 52.41,
+    "pos": [
+     309.5,
+     10.0,
+     -52.5
+    ],
+    "shoots": {
+     "every_s": 2.0,
+     "hurt": 4.0,
+     "needs_sight": true,
+     "range": 15.0,
+     "volley": 1
+    },
+    "type": "skeleton",
+    "velocity": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   },
+   {
+    "aggressive": false,
+    "approaching": false,
+    "blow_by_item": {
+     "bare_hand": {
+      "blows_to_kill": 3,
+      "every_s": 0.5,
+      "hurt": 1.0,
+      "kill_s": 1.5
+     },
+     "stone_pickaxe": {
+      "blows_to_kill": 1,
+      "every_s": 0.83,
+      "hurt": 3.0,
+      "kill_s": 0.8,
+      "weapon_blows_left": 46
+     },
+     "stone_sword": {
+      "blows_to_kill": 1,
+      "every_s": 0.63,
+      "hurt": 5.0,
+      "kill_s": 0.6,
+      "weapon_blows_left": 127
+     },
+     "wooden_pickaxe": {
+      "blows_to_kill": 2,
+      "every_s": 0.83,
+      "hurt": 2.0,
+      "kill_s": 1.7,
+      "weapon_blows_left": 28
+     }
+    },
+    "body_blow": {
+     "blows_to_kill": 3,
+     "every_s": 0.5,
+     "hurt": 1.0,
+     "kill_s": 1.5
+    },
+    "boss": false,
+    "closing_speed": -0.21,
+    "dist2": 298.9989877263338,
+    "eye_to_body_clear": null,
+    "facing_body": false,
+    "health": 3.0,
+    "hostile": false,
+    "id": "ea528a37-6743-46c1-ab10-ff9f6d0f0507",
+    "in_sight": false,
+    "knocks_back": 3.2,
+    "max_health": 3.0,
+    "name": "Cod",
+    "nearest_dist": 17.25,
+    "pos": [
+     308.553466796875,
+     57.11735026041667,
+     -49.548095703125
+    ],
+    "strike_every_s": 1.0,
+    "strikes_within": 1.95,
+    "type": "cod",
+    "velocity": [
+     0.06,
+     -0.24,
+     0.29
+    ]
+   },
+   {
+    "aggressive": false,
+    "approaching": false,
+    "blow_by_item": {
+     "bare_hand": {
+      "blows_to_kill": 3,
+      "every_s": 0.5,
+      "hurt": 1.0,
+      "kill_s": 1.5
+     },
+     "stone_pickaxe": {
+      "blows_to_kill": 1,
+      "every_s": 0.83,
+      "hurt": 3.0,
+      "kill_s": 0.8,
+      "weapon_blows_left": 46
+     },
+     "stone_sword": {
+      "blows_to_kill": 1,
+      "every_s": 0.63,
+      "hurt": 5.0,
+      "kill_s": 0.6,
+      "weapon_blows_left": 127
+     },
+     "wooden_pickaxe": {
+      "blows_to_kill": 2,
+      "every_s": 0.83,
+      "hurt": 2.0,
+      "kill_s": 1.7,
+      "weapon_blows_left": 28
+     }
+    },
+    "body_blow": {
+     "blows_to_kill": 3,
+     "every_s": 0.5,
+     "hurt": 1.0,
+     "kill_s": 1.5
+    },
+    "boss": false,
+    "closing_speed": -0.08,
+    "dist2": 273.38229571193904,
+    "eye_to_body_clear": null,
+    "facing_body": false,
+    "health": 3.0,
+    "hostile": false,
+    "id": "bd9eb129-89c9-4fea-ac42-dbce7a4da457",
+    "in_sight": false,
+    "knocks_back": 3.2,
+    "max_health": 3.0,
+    "name": "Cod",
+    "nearest_dist": 16.54,
+    "pos": [
+     308.33723958333337,
+     56.92822265625,
+     -51.55712890625
+    ],
+    "strike_every_s": 1.0,
+    "strikes_within": 1.95,
+    "type": "cod",
+    "velocity": [
+     -0.35,
+     -0.45,
+     1.23
+    ]
+   },
+   {
+    "aggressive": false,
+    "approaching": false,
+    "blow_by_item": {
+     "bare_hand": {
+      "blows_to_kill": 3,
+      "every_s": 0.5,
+      "hurt": 1.0,
+      "kill_s": 1.5
+     },
+     "stone_pickaxe": {
+      "blows_to_kill": 1,
+      "every_s": 0.83,
+      "hurt": 3.0,
+      "kill_s": 0.8,
+      "weapon_blows_left": 46
+     },
+     "stone_sword": {
+      "blows_to_kill": 1,
+      "every_s": 0.63,
+      "hurt": 5.0,
+      "kill_s": 0.6,
+      "weapon_blows_left": 127
+     },
+     "wooden_pickaxe": {
+      "blows_to_kill": 2,
+      "every_s": 0.83,
+      "hurt": 2.0,
+      "kill_s": 1.7,
+      "weapon_blows_left": 28
+     }
+    },
+    "body_blow": {
+     "blows_to_kill": 3,
+     "every_s": 0.5,
+     "hurt": 1.0,
+     "kill_s": 1.5
+    },
+    "boss": false,
+    "closing_speed": 0.02,
+    "dist2": 300.02243325746156,
+    "eye_to_body_clear": null,
+    "facing_body": false,
+    "health": 3.0,
+    "hostile": false,
+    "id": "52fad705-6e86-4763-93ca-fa2a220ba0e5",
+    "in_sight": false,
+    "knocks_back": 3.2,
+    "max_health": 3.0,
+    "name": "Cod",
+    "nearest_dist": 17.32,
+    "pos": [
+     309.02945963541663,
+     56.75862630208333,
+     -51.16219075520833
+    ],
+    "strike_every_s": 1.0,
+    "strikes_within": 1.95,
+    "type": "cod",
+    "velocity": [
+     -0.36,
+     0.07,
+     1.35
+    ]
+   },
+   {
+    "aggressive": false,
+    "approaching": false,
+    "blow_by_item": {
+     "bare_hand": {
+      "blows_to_kill": 3,
+      "every_s": 0.5,
+      "hurt": 1.0,
+      "kill_s": 1.5
+     },
+     "stone_pickaxe": {
+      "blows_to_kill": 1,
+      "every_s": 0.83,
+      "hurt": 3.0,
+      "kill_s": 0.8,
+      "weapon_blows_left": 46
+     },
+     "stone_sword": {
+      "blows_to_kill": 1,
+      "every_s": 0.63,
+      "hurt": 5.0,
+      "kill_s": 0.6,
+      "weapon_blows_left": 127
+     },
+     "wooden_pickaxe": {
+      "blows_to_kill": 2,
+      "every_s": 0.83,
+      "hurt": 2.0,
+      "kill_s": 1.7,
+      "weapon_blows_left": 28
+     }
+    },
+    "body_blow": {
+     "blows_to_kill": 3,
+     "every_s": 0.5,
+     "hurt": 1.0,
+     "kill_s": 1.5
+    },
+    "boss": false,
+    "closing_speed": -0.77,
+    "dist2": 466.8515375182325,
+    "eye_to_body_clear": null,
+    "facing_body": false,
+    "health": 3.0,
+    "hostile": false,
+    "id": "df0d3497-1af6-4e10-851b-67c0ad1b1d9e",
+    "in_sight": false,
+    "knocks_back": 3.2,
+    "max_health": 3.0,
+    "name": "Cod",
+    "nearest_dist": 21.91,
+    "pos": [
+     311.59261067708337,
+     51.08846028645833,
+     -60.58243815104167
+    ],
+    "strike_every_s": 1.0,
+    "strikes_within": 1.95,
+    "type": "cod",
+    "velocity": [
+     0.56,
+     -0.18,
+     -0.91
+    ]
+   },
+   {
+    "aggressive": false,
+    "approaching": false,
+    "blow_by_item": {
+     "bare_hand": {
+      "blows_to_kill": 3,
+      "every_s": 0.5,
+      "hurt": 1.0,
+      "kill_s": 1.5
+     },
+     "stone_pickaxe": {
+      "blows_to_kill": 1,
+      "every_s": 0.83,
+      "hurt": 3.0,
+      "kill_s": 0.8,
+      "weapon_blows_left": 46
+     },
+     "stone_sword": {
+      "blows_to_kill": 1,
+      "every_s": 0.63,
+      "hurt": 5.0,
+      "kill_s": 0.6,
+      "weapon_blows_left": 127
+     },
+     "wooden_pickaxe": {
+      "blows_to_kill": 2,
+      "every_s": 0.83,
+      "hurt": 2.0,
+      "kill_s": 1.7,
+      "weapon_blows_left": 28
+     }
+    },
+    "body_blow": {
+     "blows_to_kill": 3,
+     "every_s": 0.5,
+     "hurt": 1.0,
+     "kill_s": 1.5
+    },
+    "boss": false,
+    "closing_speed": -1.27,
+    "dist2": 395.2949931356671,
+    "eye_to_body_clear": null,
+    "facing_body": false,
+    "health": 3.0,
+    "hostile": false,
+    "id": "e6a1e1fa-4f5d-4b09-837d-c956cd0a4326",
+    "in_sight": false,
+    "knocks_back": 3.2,
+    "max_health": 3.0,
+    "name": "Cod",
+    "nearest_dist": 20.24,
+    "pos": [
+     309.82991536458337,
+     51.17822265625,
+     -59.949462890625
+    ],
+    "strike_every_s": 1.0,
+    "strikes_within": 1.95,
+    "type": "cod",
+    "velocity": [
+     0.65,
+     -1.19,
+     -0.64
+    ]
+   },
+   {
+    "aggressive": false,
+    "approaching": false,
+    "blow_by_item": {
+     "bare_hand": {
+      "blows_to_kill": 3,
+      "every_s": 0.5,
+      "hurt": 1.0,
+      "kill_s": 1.5
+     },
+     "stone_pickaxe": {
+      "blows_to_kill": 1,
+      "every_s": 0.83,
+      "hurt": 3.0,
+      "kill_s": 0.8,
+      "weapon_blows_left": 46
+     },
+     "stone_sword": {
+      "blows_to_kill": 1,
+      "every_s": 0.63,
+      "hurt": 5.0,
+      "kill_s": 0.6,
+      "weapon_blows_left": 127
+     },
+     "wooden_pickaxe": {
+      "blows_to_kill": 2,
+      "every_s": 0.83,
+      "hurt": 2.0,
+      "kill_s": 1.7,
+      "weapon_blows_left": 28
+     }
+    },
+    "body_blow": {
+     "blows_to_kill": 3,
+     "every_s": 0.5,
+     "hurt": 1.0,
+     "kill_s": 1.5
+    },
+    "boss": false,
+    "closing_speed": -1.05,
+    "dist2": 360.47011653594285,
+    "eye_to_body_clear": null,
+    "facing_body": false,
+    "health": 3.0,
+    "hostile": false,
+    "id": "3a0cf59e-8feb-4ab2-b52c-8056a6c0075e",
+    "in_sight": false,
+    "knocks_back": 3.2,
+    "max_health": 3.0,
+    "name": "Cod",
+    "nearest_dist": 19.39,
+    "pos": [
+     308.9052734375,
+     51.06974283854167,
+     -59.25472005208333
+    ],
+    "strike_every_s": 1.0,
+    "strikes_within": 1.95,
+    "type": "cod",
+    "velocity": [
+     1.1,
+     0.06,
+     -0.84
+    ]
+   },
+   {
+    "aggressive": false,
+    "approaching": false,
+    "blow_by_item": {
+     "bare_hand": {
+      "blows_to_kill": 3,
+      "every_s": 0.5,
+      "hurt": 1.0,
+      "kill_s": 1.5
+     },
+     "stone_pickaxe": {
+      "blows_to_kill": 1,
+      "every_s": 0.83,
+      "hurt": 3.0,
+      "kill_s": 0.8,
+      "weapon_blows_left": 46
+     },
+     "stone_sword": {
+      "blows_to_kill": 1,
+      "every_s": 0.63,
+      "hurt": 5.0,
+      "kill_s": 0.6,
+      "weapon_blows_left": 127
+     },
+     "wooden_pickaxe": {
+      "blows_to_kill": 2,
+      "every_s": 0.83,
+      "hurt": 2.0,
+      "kill_s": 1.7,
+      "weapon_blows_left": 28
+     }
+    },
+    "body_blow": {
+     "blows_to_kill": 3,
+     "every_s": 0.5,
+     "hurt": 1.0,
+     "kill_s": 1.5
+    },
+    "boss": false,
+    "closing_speed": 0.24,
+    "dist2": 295.68820530619644,
+    "eye_to_body_clear": null,
+    "facing_body": false,
+    "health": 3.0,
+    "hostile": false,
+    "id": "30782dfd-d288-42bb-8960-15514d642c49",
+    "in_sight": false,
+    "knocks_back": 3.2,
+    "max_health": 3.0,
+    "name": "Cod",
+    "nearest_dist": 17.2,
+    "pos": [
+     309.24112955729163,
+     56.90836588541667,
+     -52.59798177083333
+    ],
+    "strike_every_s": 1.0,
+    "strikes_within": 1.95,
+    "type": "cod",
+    "velocity": [
+     -0.35,
+     0.48,
+     1.34
+    ]
+   },
+   {
+    "aggressive": false,
+    "approaching": false,
+    "blow_by_item": {
+     "bare_hand": {
+      "blows_to_kill": 3,
+      "every_s": 0.5,
+      "hurt": 1.0,
+      "kill_s": 1.5
+     },
+     "stone_pickaxe": {
+      "blows_to_kill": 1,
+      "every_s": 0.83,
+      "hurt": 3.0,
+      "kill_s": 0.8,
+      "weapon_blows_left": 46
+     },
+     "stone_sword": {
+      "blows_to_kill": 1,
+      "every_s": 0.63,
+      "hurt": 5.0,
+      "kill_s": 0.6,
+      "weapon_blows_left": 127
+     },
+     "wooden_pickaxe": {
+      "blows_to_kill": 2,
+      "every_s": 0.83,
+      "hurt": 2.0,
+      "kill_s": 1.7,
+      "weapon_blows_left": 28
+     }
+    },
+    "body_blow": {
+     "blows_to_kill": 3,
+     "every_s": 0.5,
+     "hurt": 1.0,
+     "kill_s": 1.5
+    },
+    "boss": false,
+    "closing_speed": -0.25,
+    "dist2": 281.33616133907236,
+    "eye_to_body_clear": null,
+    "facing_body": false,
+    "health": 3.0,
+    "hostile": false,
+    "id": "0631a8d3-0849-47a8-ad04-22fbc2b06b84",
+    "in_sight": false,
+    "knocks_back": 3.2,
+    "max_health": 3.0,
+    "name": "Cod",
+    "nearest_dist": 16.77,
+    "pos": [
+     308.4013671875,
+     56.88557942708333,
+     -50.89453125
+    ],
+    "strike_every_s": 1.0,
+    "strikes_within": 1.95,
+    "type": "cod",
+    "velocity": [
+     0.01,
+     0.36,
+     1.24
+    ]
+   },
+   {
+    "aggressive": false,
+    "approaching": false,
+    "blast": {
+     "fuse_left_s": 1.5,
+     "fuse_left_ticks": 30,
+     "hurts_within": 6.0,
+     "needs_sight": true,
+     "power": 3.0,
+     "stops_beyond": 7.0,
+     "swells_within": 3.0
+    },
+    "blow_by_item": {
+     "bare_hand": {
+      "blows_to_kill": 20,
+      "every_s": 0.5,
+      "hurt": 1.0,
+      "kill_s": 10.0
+     },
+     "stone_pickaxe": {
+      "blows_to_kill": 7,
+      "every_s": 0.83,
+      "hurt": 3.0,
+      "kill_s": 5.8,
+      "weapon_blows_left": 46
+     },
+     "stone_sword": {
+      "blows_to_kill": 4,
+      "every_s": 0.63,
+      "hurt": 5.0,
+      "kill_s": 2.5,
+      "weapon_blows_left": 127
+     },
+     "wooden_pickaxe": {
+      "blows_to_kill": 10,
+      "every_s": 0.83,
+      "hurt": 2.0,
+      "kill_s": 8.3,
+      "weapon_blows_left": 28
+     }
+    },
+    "body_blow": {
+     "blows_to_kill": 20,
+     "every_s": 0.5,
+     "hurt": 1.0,
+     "kill_s": 10.0
+    },
+    "boss": false,
+    "closing_speed": 0.0,
+    "dist2": 4342.34050312439,
+    "eye_to_body_clear": null,
+    "facing_body": false,
+    "health": 20.0,
+    "hostile": true,
+    "id": "549c608c-eb59-4eff-b1e3-6af53c663fe7",
+    "in_sight": false,
+    "knocks_back": 10.3,
+    "max_health": 20.0,
+    "moves_at": 2.7,
+    "name": "Creeper",
+    "nearest_dist": 65.64,
+    "pos": [
+     316.5,
+     1.0,
+     -38.5
+    ],
+    "swelling": false,
+    "type": "creeper",
+    "velocity": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   },
+   {
+    "dist2": 5468.0045635731685,
+    "eye_to_body_clear": null,
+    "hostile": false,
+    "id": "1288b0db-6e50-4f2a-b312-0093d6e76a72",
+    "item": "glow_ink_sac",
+    "name": "Glow Ink Sac",
+    "pos": [
+     311.931884765625,
+     -2.0,
+     -20.15380859375
+    ],
+    "type": "item"
+   },
+   {
+    "aggressive": false,
+    "approaching": false,
+    "blow_by_item": {
+     "bare_hand": {
+      "blows_to_kill": 3,
+      "every_s": 0.5,
+      "hurt": 1.0,
+      "kill_s": 1.5
+     },
+     "stone_pickaxe": {
+      "blows_to_kill": 1,
+      "every_s": 0.83,
+      "hurt": 3.0,
+      "kill_s": 0.8,
+      "weapon_blows_left": 46
+     },
+     "stone_sword": {
+      "blows_to_kill": 1,
+      "every_s": 0.63,
+      "hurt": 5.0,
+      "kill_s": 0.6,
+      "weapon_blows_left": 127
+     },
+     "wooden_pickaxe": {
+      "blows_to_kill": 2,
+      "every_s": 0.83,
+      "hurt": 2.0,
+      "kill_s": 1.7,
+      "weapon_blows_left": 28
+     }
+    },
+    "body_blow": {
+     "blows_to_kill": 3,
+     "every_s": 0.5,
+     "hurt": 1.0,
+     "kill_s": 1.5
+    },
+    "boss": false,
+    "closing_speed": 0.0,
+    "dist2": 2830.700622817246,
+    "eye_to_body_clear": null,
+    "facing_body": false,
+    "health": 3.0,
+    "hostile": false,
+    "id": "e6737695-a40b-4b42-b80e-ef92e8d969e8",
+    "in_sight": false,
+    "knocks_back": 3.2,
+    "max_health": 3.0,
+    "name": "Cod",
+    "nearest_dist": 52.85,
+    "pos": [
+     313.4201122921905,
+     61.5329529215572,
+     -6.572860450931379
+    ],
+    "strike_every_s": 1.0,
+    "strikes_within": 1.95,
+    "type": "cod",
+    "velocity": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   },
+   {
+    "aggressive": false,
+    "approaching": false,
+    "blow_by_item": {
+     "bare_hand": {
+      "blows_to_kill": 3,
+      "every_s": 0.5,
+      "hurt": 1.0,
+      "kill_s": 1.5
+     },
+     "stone_pickaxe": {
+      "blows_to_kill": 1,
+      "every_s": 0.83,
+      "hurt": 3.0,
+      "kill_s": 0.8,
+      "weapon_blows_left": 46
+     },
+     "stone_sword": {
+      "blows_to_kill": 1,
+      "every_s": 0.63,
+      "hurt": 5.0,
+      "kill_s": 0.6,
+      "weapon_blows_left": 127
+     },
+     "wooden_pickaxe": {
+      "blows_to_kill": 2,
+      "every_s": 0.83,
+      "hurt": 2.0,
+      "kill_s": 1.7,
+      "weapon_blows_left": 28
+     }
+    },
+    "body_blow": {
+     "blows_to_kill": 3,
+     "every_s": 0.5,
+     "hurt": 1.0,
+     "kill_s": 1.5
+    },
+    "boss": false,
+    "closing_speed": 0.0,
+    "dist2": 2884.909579108959,
+    "eye_to_body_clear": null,
+    "facing_body": true,
+    "health": 3.0,
+    "hostile": false,
+    "id": "1e112614-9312-45ab-8de8-e41259dcfd36",
+    "in_sight": false,
+    "knocks_back": 3.2,
+    "max_health": 3.0,
+    "name": "Cod",
+    "nearest_dist": 53.33,
+    "pos": [
+     314.4813553460295,
+     62.46598307291667,
+     -6.5206523965364775
+    ],
+    "strike_every_s": 1.0,
+    "strikes_within": 1.95,
+    "type": "cod",
+    "velocity": [
+     0.0,
+     0.1,
+     0.0
+    ]
+   },
+   {
+    "aggressive": false,
+    "approaching": false,
+    "blow_by_item": {
+     "bare_hand": {
+      "blows_to_kill": 22,
+      "every_s": 0.5,
+      "hurt": 0.94,
+      "kill_s": 11.0
+     },
+     "stone_pickaxe": {
+      "blows_to_kill": 7,
+      "every_s": 0.83,
+      "hurt": 2.94,
+      "kill_s": 5.8,
+      "weapon_blows_left": 46
+     },
+     "stone_sword": {
+      "blows_to_kill": 5,
+      "every_s": 0.63,
+      "hurt": 4.92,
+      "kill_s": 3.1,
+      "weapon_blows_left": 127
+     },
+     "wooden_pickaxe": {
+      "blows_to_kill": 11,
+      "every_s": 0.83,
+      "hurt": 1.92,
+      "kill_s": 9.2,
+      "weapon_blows_left": 28
+     }
+    },
+    "body_blow": {
+     "blows_to_kill": 22,
+     "every_s": 0.5,
+     "hurt": 0.94,
+     "kill_s": 11.0
+    },
+    "boss": false,
+    "closing_speed": 0.0,
+    "dist2": 3657.6613435218446,
+    "eye_to_body_clear": null,
+    "facing_body": false,
+    "health": 20.0,
+    "hostile": true,
+    "id": "d22f3e2a-5065-4709-b524-c618e109fb13",
+    "in_sight": false,
+    "knocks_back": 3.2,
+    "max_health": 20.0,
+    "moves_at": 2.3,
+    "name": "Zombie",
+    "nearest_dist": 60.01,
+    "pos": [
+     320.517578125,
+     7.0,
+     -47.25634765625
+    ],
+    "strike_every_s": 1.0,
+    "strikes_for": 3.0,
+    "strikes_within": 2.02,
+    "type": "zombie",
+    "velocity": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   },
+   {
+    "aggressive": false,
+    "approaching": false,
+    "blast": {
+     "fuse_left_s": 1.5,
+     "fuse_left_ticks": 30,
+     "hurts_within": 6.0,
+     "needs_sight": true,
+     "power": 3.0,
+     "stops_beyond": 7.0,
+     "swells_within": 3.0
+    },
+    "blow_by_item": {
+     "bare_hand": {
+      "blows_to_kill": 20,
+      "every_s": 0.5,
+      "hurt": 1.0,
+      "kill_s": 10.0
+     },
+     "stone_pickaxe": {
+      "blows_to_kill": 7,
+      "every_s": 0.83,
+      "hurt": 3.0,
+      "kill_s": 5.8,
+      "weapon_blows_left": 46
+     },
+     "stone_sword": {
+      "blows_to_kill": 4,
+      "every_s": 0.63,
+      "hurt": 5.0,
+      "kill_s": 2.5,
+      "weapon_blows_left": 127
+     },
+     "wooden_pickaxe": {
+      "blows_to_kill": 10,
+      "every_s": 0.83,
+      "hurt": 2.0,
+      "kill_s": 8.3,
+      "weapon_blows_left": 28
+     }
+    },
+    "body_blow": {
+     "blows_to_kill": 20,
+     "every_s": 0.5,
+     "hurt": 1.0,
+     "kill_s": 10.0
+    },
+    "boss": false,
+    "closing_speed": 0.0,
+    "dist2": 4210.36615138389,
+    "eye_to_body_clear": null,
+    "facing_body": false,
+    "health": 20.0,
+    "hostile": true,
+    "id": "ff9cf6cb-9052-46a0-b6f2-02e67d5a6b01",
+    "in_sight": false,
+    "knocks_back": 10.3,
+    "max_health": 20.0,
+    "moves_at": 2.7,
+    "name": "Creeper",
+    "nearest_dist": 64.62,
+    "pos": [
+     325.7890625,
+     5.0,
+     -46.428466796875
+    ],
+    "swelling": false,
+    "type": "creeper",
+    "velocity": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   },
+   {
+    "aggressive": false,
+    "approaching": false,
+    "blow_by_item": {
+     "bare_hand": {
+      "blows_to_kill": 20,
+      "every_s": 0.5,
+      "hurt": 1.0,
+      "kill_s": 10.0
+     },
+     "stone_pickaxe": {
+      "blows_to_kill": 7,
+      "every_s": 0.83,
+      "hurt": 3.0,
+      "kill_s": 5.8,
+      "weapon_blows_left": 46
+     },
+     "stone_sword": {
+      "blows_to_kill": 4,
+      "every_s": 0.63,
+      "hurt": 5.0,
+      "kill_s": 2.5,
+      "weapon_blows_left": 127
+     },
+     "wooden_pickaxe": {
+      "blows_to_kill": 10,
+      "every_s": 0.83,
+      "hurt": 2.0,
+      "kill_s": 8.3,
+      "weapon_blows_left": 28
+     }
+    },
+    "body_blow": {
+     "blows_to_kill": 20,
+     "every_s": 0.5,
+     "hurt": 1.0,
+     "kill_s": 10.0
+    },
+    "boss": false,
+    "closing_speed": 0.0,
+    "dist2": 7471.248704770158,
+    "eye_to_body_clear": null,
+    "facing_body": false,
+    "health": 20.0,
+    "hostile": true,
+    "id": "2800093b-a246-430c-9546-627b375a367c",
+    "in_sight": false,
+    "knocks_back": 3.2,
+    "max_health": 20.0,
+    "moves_at": 2.7,
+    "name": "Skeleton",
+    "nearest_dist": 85.88,
+    "pos": [
+     334.7599774364711,
+     -5.0,
+     -17.20136528944173
+    ],
+    "shoots": {
+     "every_s": 2.0,
+     "hurt": 4.0,
+     "needs_sight": true,
+     "range": 15.0,
+     "volley": 1
+    },
+    "type": "skeleton",
+    "velocity": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   },
+   {
+    "aggressive": false,
+    "approaching": true,
+    "blow_by_item": {
+     "bare_hand": {
+      "blows_to_kill": 3,
+      "every_s": 0.5,
+      "hurt": 1.0,
+      "kill_s": 1.5
+     },
+     "stone_pickaxe": {
+      "blows_to_kill": 1,
+      "every_s": 0.83,
+      "hurt": 3.0,
+      "kill_s": 0.8,
+      "weapon_blows_left": 46
+     },
+     "stone_sword": {
+      "blows_to_kill": 1,
+      "every_s": 0.63,
+      "hurt": 5.0,
+      "kill_s": 0.6,
+      "weapon_blows_left": 127
+     },
+     "wooden_pickaxe": {
+      "blows_to_kill": 2,
+      "every_s": 0.83,
+      "hurt": 2.0,
+      "kill_s": 1.7,
+      "weapon_blows_left": 28
+     }
+    },
+    "body_blow": {
+     "blows_to_kill": 3,
+     "every_s": 0.5,
+     "hurt": 1.0,
+     "kill_s": 1.5
+    },
+    "boss": false,
+    "closing_speed": 1.28,
+    "dist2": 3244.5048075185678,
+    "eye_to_body_clear": null,
+    "facing_body": true,
+    "health": 3.0,
+    "hostile": false,
+    "id": "f7cd0db3-4239-4dc2-bcc3-02ff30686e05",
+    "in_sight": false,
+    "knocks_back": 3.2,
+    "max_health": 3.0,
+    "name": "Cod",
+    "nearest_dist": 56.72,
+    "pos": [
+     332.66455078125,
+     55.99405924479167,
+     -15.233561197916668
+    ],
+    "strike_every_s": 1.0,
+    "strikes_within": 1.95,
+    "type": "cod",
+    "velocity": [
+     -0.57,
+     -0.14,
+     -1.26
+    ]
+   },
+   {
+    "aggressive": false,
+    "approaching": true,
+    "blow_by_item": {
+     "bare_hand": {
+      "blows_to_kill": 3,
+      "every_s": 0.5,
+      "hurt": 1.0,
+      "kill_s": 1.5
+     },
+     "stone_pickaxe": {
+      "blows_to_kill": 1,
+      "every_s": 0.83,
+      "hurt": 3.0,
+      "kill_s": 0.8,
+      "weapon_blows_left": 46
+     },
+     "stone_sword": {
+      "blows_to_kill": 1,
+      "every_s": 0.63,
+      "hurt": 5.0,
+      "kill_s": 0.6,
+      "weapon_blows_left": 127
+     },
+     "wooden_pickaxe": {
+      "blows_to_kill": 2,
+      "every_s": 0.83,
+      "hurt": 2.0,
+      "kill_s": 1.7,
+      "weapon_blows_left": 28
+     }
+    },
+    "body_blow": {
+     "blows_to_kill": 3,
+     "every_s": 0.5,
+     "hurt": 1.0,
+     "kill_s": 1.5
+    },
+    "boss": false,
+    "closing_speed": 0.81,
+    "dist2": 3308.246758137424,
+    "eye_to_body_clear": null,
+    "facing_body": false,
+    "health": 3.0,
+    "hostile": false,
+    "id": "0a7074b5-8c0c-413e-9f7f-fa856d9ad3b9",
+    "in_sight": false,
+    "knocks_back": 3.2,
+    "max_health": 3.0,
+    "name": "Cod",
+    "nearest_dist": 57.27,
+    "pos": [
+     329.24959309895837,
+     56.01822916666667,
+     -11.370035807291668
+    ],
+    "strike_every_s": 1.0,
+    "strikes_within": 1.95,
+    "type": "cod",
+    "velocity": [
+     -1.32,
+     0.09,
+     0.04
+    ]
+   },
+   {
+    "aggressive": false,
+    "approaching": false,
+    "blow_by_item": {
+     "bare_hand": {
+      "blows_to_kill": 3,
+      "every_s": 0.5,
+      "hurt": 1.0,
+      "kill_s": 1.5
+     },
+     "stone_pickaxe": {
+      "blows_to_kill": 1,
+      "every_s": 0.83,
+      "hurt": 3.0,
+      "kill_s": 0.8,
+      "weapon_blows_left": 46
+     },
+     "stone_sword": {
+      "blows_to_kill": 1,
+      "every_s": 0.63,
+      "hurt": 5.0,
+      "kill_s": 0.6,
+      "weapon_blows_left": 127
+     },
+     "wooden_pickaxe": {
+      "blows_to_kill": 2,
+      "every_s": 0.83,
+      "hurt": 2.0,
+      "kill_s": 1.7,
+      "weapon_blows_left": 28
+     }
+    },
+    "body_blow": {
+     "blows_to_kill": 3,
+     "every_s": 0.5,
+     "hurt": 1.0,
+     "kill_s": 1.5
+    },
+    "boss": false,
+    "closing_speed": -0.59,
+    "dist2": 3203.75147801889,
+    "eye_to_body_clear": null,
+    "facing_body": false,
+    "health": 3.0,
+    "hostile": false,
+    "id": "1089d3a1-dcd9-4ef2-ba62-89d0a907111c",
+    "in_sight": false,
+    "knocks_back": 3.2,
+    "max_health": 3.0,
+    "name": "Cod",
+    "nearest_dist": 56.38,
+    "pos": [
+     329.771484375,
+     54.96134440104167,
+     -13.134033203125
+    ],
+    "strike_every_s": 1.0,
+    "strikes_within": 1.95,
+    "type": "cod",
+    "velocity": [
+     0.09,
+     1.56,
+     0.95
+    ]
+   },
+   {
+    "aggressive": false,
+    "approaching": false,
+    "blow_by_item": {
+     "bare_hand": {
+      "blows_to_kill": 3,
+      "every_s": 0.5,
+      "hurt": 1.0,
+      "kill_s": 1.5
+     },
+     "stone_pickaxe": {
+      "blows_to_kill": 1,
+      "every_s": 0.83,
+      "hurt": 3.0,
+      "kill_s": 0.8,
+      "weapon_blows_left": 46
+     },
+     "stone_sword": {
+      "blows_to_kill": 1,
+      "every_s": 0.63,
+      "hurt": 5.0,
+      "kill_s": 0.6,
+      "weapon_blows_left": 127
+     },
+     "wooden_pickaxe": {
+      "blows_to_kill": 2,
+      "every_s": 0.83,
+      "hurt": 2.0,
+      "kill_s": 1.7,
+      "weapon_blows_left": 28
+     }
+    },
+    "body_blow": {
+     "blows_to_kill": 3,
+     "every_s": 0.5,
+     "hurt": 1.0,
+     "kill_s": 1.5
+    },
+    "boss": false,
+    "closing_speed": -0.16,
+    "dist2": 3275.0547117825977,
+    "eye_to_body_clear": null,
+    "facing_body": false,
+    "health": 3.0,
+    "hostile": false,
+    "id": "137c10c8-29c5-45e4-9cac-7b61a9891edb",
+    "in_sight": false,
+    "knocks_back": 3.2,
+    "max_health": 3.0,
+    "name": "Cod",
+    "nearest_dist": 57.03,
+    "pos": [
+     329.10986328125,
+     54.03759765625,
+     -11.856038411458332
+    ],
+    "strike_every_s": 1.0,
+    "strikes_within": 1.95,
+    "type": "cod",
+    "velocity": [
+     0.0,
+     -0.65,
+     0.1
+    ]
+   },
+   {
+    "aggressive": false,
+    "approaching": true,
+    "blow_by_item": {
+     "bare_hand": {
+      "blows_to_kill": 3,
+      "every_s": 0.5,
+      "hurt": 1.0,
+      "kill_s": 1.5
+     },
+     "stone_pickaxe": {
+      "blows_to_kill": 1,
+      "every_s": 0.83,
+      "hurt": 3.0,
+      "kill_s": 0.8,
+      "weapon_blows_left": 46
+     },
+     "stone_sword": {
+      "blows_to_kill": 1,
+      "every_s": 0.63,
+      "hurt": 5.0,
+      "kill_s": 0.6,
+      "weapon_blows_left": 127
+     },
+     "wooden_pickaxe": {
+      "blows_to_kill": 2,
+      "every_s": 0.83,
+      "hurt": 2.0,
+      "kill_s": 1.7,
+      "weapon_blows_left": 28
+     }
+    },
+    "body_blow": {
+     "blows_to_kill": 3,
+     "every_s": 0.5,
+     "hurt": 1.0,
+     "kill_s": 1.5
+    },
+    "boss": false,
+    "closing_speed": 0.84,
+    "dist2": 3578.6496057918202,
+    "eye_to_body_clear": null,
+    "facing_body": true,
+    "health": 3.0,
+    "hostile": false,
+    "id": "0c930758-dbbe-4894-84b2-1afb16c64eb8",
+    "in_sight": false,
+    "knocks_back": 3.2,
+    "max_health": 3.0,
+    "name": "Cod",
+    "nearest_dist": 59.57,
+    "pos": [
+     334.955078125,
+     55.91227213541667,
+     -13.476481119791668
+    ],
+    "strike_every_s": 1.0,
+    "strikes_within": 1.95,
+    "type": "cod",
+    "velocity": [
+     -0.66,
+     0.04,
+     -0.52
+    ]
+   },
+   {
+    "aggressive": false,
+    "approaching": false,
+    "blow_by_item": {
+     "bare_hand": {
+      "blows_to_kill": 3,
+      "every_s": 0.5,
+      "hurt": 1.0,
+      "kill_s": 1.5
+     },
+     "stone_pickaxe": {
+      "blows_to_kill": 1,
+      "every_s": 0.83,
+      "hurt": 3.0,
+      "kill_s": 0.8,
+      "weapon_blows_left": 46
+     },
+     "stone_sword": {
+      "blows_to_kill": 1,
+      "every_s": 0.63,
+      "hurt": 5.0,
+      "kill_s": 0.6,
+      "weapon_blows_left": 127
+     },
+     "wooden_pickaxe": {
+      "blows_to_kill": 2,
+      "every_s": 0.83,
+      "hurt": 2.0,
+      "kill_s": 1.7,
+      "weapon_blows_left": 28
+     }
+    },
+    "body_blow": {
+     "blows_to_kill": 3,
+     "every_s": 0.5,
+     "hurt": 1.0,
+     "kill_s": 1.5
+    },
+    "boss": false,
+    "closing_speed": 0.29,
+    "dist2": 3488.3235428208427,
+    "eye_to_body_clear": null,
+    "facing_body": false,
+    "health": 3.0,
+    "hostile": false,
+    "id": "6e0fc07e-072f-418c-8580-c8e68b766f37",
+    "in_sight": false,
+    "knocks_back": 3.2,
+    "max_health": 3.0,
+    "name": "Cod",
+    "nearest_dist": 58.82,
+    "pos": [
+     334.77620442708337,
+     55.94319661458333,
+     -14.377848307291668
+    ],
+    "strike_every_s": 1.0,
+    "strikes_within": 1.95,
+    "type": "cod",
+    "velocity": [
+     1.15,
+     0.43,
+     -1.54
+    ]
+   },
+   {
+    "aggressive": false,
+    "approaching": true,
+    "blow_by_item": {
+     "bare_hand": {
+      "blows_to_kill": 3,
+      "every_s": 0.5,
+      "hurt": 1.0,
+      "kill_s": 1.5
+     },
+     "stone_pickaxe": {
+      "blows_to_kill": 1,
+      "every_s": 0.83,
+      "hurt": 3.0,
+      "kill_s": 0.8,
+      "weapon_blows_left": 46
+     },
+     "stone_sword": {
+      "blows_to_kill": 1,
+      "every_s": 0.63,
+      "hurt": 5.0,
+      "kill_s": 0.6,
+      "weapon_blows_left": 127
+     },
+     "wooden_pickaxe": {
+      "blows_to_kill": 2,
+      "every_s": 0.83,
+      "hurt": 2.0,
+      "kill_s": 1.7,
+      "weapon_blows_left": 28
+     }
+    },
+    "body_blow": {
+     "blows_to_kill": 3,
+     "every_s": 0.5,
+     "hurt": 1.0,
+     "kill_s": 1.5
+    },
+    "boss": false,
+    "closing_speed": 1.19,
+    "dist2": 3447.292769303458,
+    "eye_to_body_clear": null,
+    "facing_body": true,
+    "health": 3.0,
+    "hostile": false,
+    "id": "a449e8de-84fa-41ba-b09d-5e30e12756c8",
+    "in_sight": false,
+    "knocks_back": 3.2,
+    "max_health": 3.0,
+    "name": "Cod",
+    "nearest_dist": 58.47,
+    "pos": [
+     333.57462565104163,
+     55.83284505208333,
+     -13.67822265625
+    ],
+    "strike_every_s": 1.0,
+    "strikes_within": 1.95,
+    "type": "cod",
+    "velocity": [
+     -2.3,
+     1.14,
+     0.74
+    ]
+   },
+   {
+    "aggressive": false,
+    "approaching": false,
+    "blow_by_item": {
+     "bare_hand": {
+      "blows_to_kill": 3,
+      "every_s": 0.5,
+      "hurt": 1.0,
+      "kill_s": 1.5
+     },
+     "stone_pickaxe": {
+      "blows_to_kill": 1,
+      "every_s": 0.83,
+      "hurt": 3.0,
+      "kill_s": 0.8,
+      "weapon_blows_left": 46
+     },
+     "stone_sword": {
+      "blows_to_kill": 1,
+      "every_s": 0.63,
+      "hurt": 5.0,
+      "kill_s": 0.6,
+      "weapon_blows_left": 127
+     },
+     "wooden_pickaxe": {
+      "blows_to_kill": 2,
+      "every_s": 0.83,
+      "hurt": 2.0,
+      "kill_s": 1.7,
+      "weapon_blows_left": 28
+     }
+    },
+    "body_blow": {
+     "blows_to_kill": 3,
+     "every_s": 0.5,
+     "hurt": 1.0,
+     "kill_s": 1.5
+    },
+    "boss": false,
+    "closing_speed": 0.02,
+    "dist2": 3523.803111383816,
+    "eye_to_body_clear": null,
+    "facing_body": false,
+    "health": 3.0,
+    "hostile": false,
+    "id": "fd0face4-2702-419e-85fb-b6b9c074c674",
+    "in_sight": false,
+    "knocks_back": 3.2,
+    "max_health": 3.0,
+    "name": "Cod",
+    "nearest_dist": 59.2,
+    "pos": [
+     348.499755859375,
+     53.98890516493056,
+     -36.51953125
+    ],
+    "strike_every_s": 1.0,
+    "strikes_within": 1.95,
+    "type": "cod",
+    "velocity": [
+     0.0,
+     0.13,
+     0.0
+    ]
+   },
+   {
+    "aggressive": false,
+    "approaching": false,
+    "blow_by_item": {
+     "bare_hand": {
+      "blows_to_kill": 3,
+      "every_s": 0.5,
+      "hurt": 1.0,
+      "kill_s": 1.5
+     },
+     "stone_pickaxe": {
+      "blows_to_kill": 1,
+      "every_s": 0.83,
+      "hurt": 3.0,
+      "kill_s": 0.8,
+      "weapon_blows_left": 46
+     },
+     "stone_sword": {
+      "blows_to_kill": 1,
+      "every_s": 0.63,
+      "hurt": 5.0,
+      "kill_s": 0.6,
+      "weapon_blows_left": 127
+     },
+     "wooden_pickaxe": {
+      "blows_to_kill": 2,
+      "every_s": 0.83,
+      "hurt": 2.0,
+      "kill_s": 1.7,
+      "weapon_blows_left": 28
+     }
+    },
+    "body_blow": {
+     "blows_to_kill": 3,
+     "every_s": 0.5,
+     "hurt": 1.0,
+     "kill_s": 1.5
+    },
+    "boss": false,
+    "closing_speed": 0.02,
+    "dist2": 3458.7009644341933,
+    "eye_to_body_clear": null,
+    "facing_body": false,
+    "health": 3.0,
+    "hostile": false,
+    "id": "aeb02e41-6b3f-4d14-8556-df68f6fb3026",
+    "in_sight": false,
+    "knocks_back": 3.2,
+    "max_health": 3.0,
+    "name": "Cod",
+    "nearest_dist": 58.65,
+    "pos": [
+     348.499755859375,
+     53.94452582465277,
+     -38.33544921875
+    ],
+    "strike_every_s": 1.0,
+    "strikes_within": 1.95,
+    "type": "cod",
+    "velocity": [
+     0.0,
+     0.13,
+     0.0
+    ]
+   },
+   {
+    "aggressive": false,
+    "approaching": false,
+    "blow_by_item": {
+     "bare_hand": {
+      "blows_to_kill": 3,
+      "every_s": 0.5,
+      "hurt": 1.0,
+      "kill_s": 1.5
+     },
+     "stone_pickaxe": {
+      "blows_to_kill": 1,
+      "every_s": 0.83,
+      "hurt": 3.0,
+      "kill_s": 0.8,
+      "weapon_blows_left": 46
+     },
+     "stone_sword": {
+      "blows_to_kill": 1,
+      "every_s": 0.63,
+      "hurt": 5.0,
+      "kill_s": 0.6,
+      "weapon_blows_left": 127
+     },
+     "wooden_pickaxe": {
+      "blows_to_kill": 2,
+      "every_s": 0.83,
+      "hurt": 2.0,
+      "kill_s": 1.7,
+      "weapon_blows_left": 28
+     }
+    },
+    "body_blow": {
+     "blows_to_kill": 3,
+     "every_s": 0.5,
+     "hurt": 1.0,
+     "kill_s": 1.5
+    },
+    "boss": false,
+    "closing_speed": 0.02,
+    "dist2": 3491.782564640995,
+    "eye_to_body_clear": null,
+    "facing_body": false,
+    "health": 3.0,
+    "hostile": false,
+    "id": "298f7ecf-01b6-4968-b077-38a28c91217b",
+    "in_sight": false,
+    "knocks_back": 3.2,
+    "max_health": 3.0,
+    "name": "Cod",
+    "nearest_dist": 58.92,
+    "pos": [
+     348.5,
+     54.47113715277777,
+     -37.23046875
+    ],
+    "strike_every_s": 1.0,
+    "strikes_within": 1.95,
+    "type": "cod",
+    "velocity": [
+     0.0,
+     0.13,
+     0.0
+    ]
+   },
+   {
+    "aggressive": false,
+    "approaching": false,
+    "blow_by_item": {
+     "bare_hand": {
+      "blows_to_kill": 3,
+      "every_s": 0.5,
+      "hurt": 1.0,
+      "kill_s": 1.5
+     },
+     "stone_pickaxe": {
+      "blows_to_kill": 1,
+      "every_s": 0.83,
+      "hurt": 3.0,
+      "kill_s": 0.8,
+      "weapon_blows_left": 46
+     },
+     "stone_sword": {
+      "blows_to_kill": 1,
+      "every_s": 0.63,
+      "hurt": 5.0,
+      "kill_s": 0.6,
+      "weapon_blows_left": 127
+     },
+     "wooden_pickaxe": {
+      "blows_to_kill": 2,
+      "every_s": 0.83,
+      "hurt": 2.0,
+      "kill_s": 1.7,
+      "weapon_blows_left": 28
+     }
+    },
+    "body_blow": {
+     "blows_to_kill": 3,
+     "every_s": 0.5,
+     "hurt": 1.0,
+     "kill_s": 1.5
+    },
+    "boss": false,
+    "closing_speed": 0.0,
+    "dist2": 3557.299710702894,
+    "eye_to_body_clear": null,
+    "facing_body": false,
+    "health": 3.0,
+    "hostile": false,
+    "id": "a216a9d0-cafa-4ad7-9ae3-db60381fd686",
+    "in_sight": false,
+    "knocks_back": 3.2,
+    "max_health": 3.0,
+    "name": "Cod",
+    "nearest_dist": 59.48,
+    "pos": [
+     348.55126953125,
+     53.91357421875,
+     -35.82568359375
+    ],
+    "strike_every_s": 1.0,
+    "strikes_within": 1.95,
+    "type": "cod",
+    "velocity": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   },
+   {
+    "aggressive": false,
+    "approaching": false,
+    "blow_by_item": {
+     "bare_hand": {
+      "blows_to_kill": 3,
+      "every_s": 0.5,
+      "hurt": 1.0,
+      "kill_s": 1.5
+     },
+     "stone_pickaxe": {
+      "blows_to_kill": 1,
+      "every_s": 0.83,
+      "hurt": 3.0,
+      "kill_s": 0.8,
+      "weapon_blows_left": 46
+     },
+     "stone_sword": {
+      "blows_to_kill": 1,
+      "every_s": 0.63,
+      "hurt": 5.0,
+      "kill_s": 0.6,
+      "weapon_blows_left": 127
+     },
+     "wooden_pickaxe": {
+      "blows_to_kill": 2,
+      "every_s": 0.83,
+      "hurt": 2.0,
+      "kill_s": 1.7,
+      "weapon_blows_left": 28
+     }
+    },
+    "body_blow": {
+     "blows_to_kill": 3,
+     "every_s": 0.5,
+     "hurt": 1.0,
+     "kill_s": 1.5
+    },
+    "boss": false,
+    "closing_speed": 0.0,
+    "dist2": 3523.2496024780644,
+    "eye_to_body_clear": null,
+    "facing_body": false,
+    "health": 3.0,
+    "hostile": false,
+    "id": "01a8728e-b2fd-4b34-b4a8-3e509f1dccfd",
+    "in_sight": false,
+    "knocks_back": 3.2,
+    "max_health": 3.0,
+    "name": "Cod",
+    "nearest_dist": 59.18,
+    "pos": [
+     347.574462890625,
+     54.059814453125,
+     -33.978271484375
+    ],
+    "strike_every_s": 1.0,
+    "strikes_within": 1.95,
+    "type": "cod",
+    "velocity": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   },
+   {
+    "aggressive": false,
+    "approaching": false,
+    "blow_by_item": {
+     "bare_hand": {
+      "blows_to_kill": 20,
+      "every_s": 0.5,
+      "hurt": 1.0,
+      "kill_s": 10.0
+     },
+     "stone_pickaxe": {
+      "blows_to_kill": 7,
+      "every_s": 0.83,
+      "hurt": 3.0,
+      "kill_s": 5.8,
+      "weapon_blows_left": 46
+     },
+     "stone_sword": {
+      "blows_to_kill": 4,
+      "every_s": 0.63,
+      "hurt": 5.0,
+      "kill_s": 2.5,
+      "weapon_blows_left": 127
+     },
+     "wooden_pickaxe": {
+      "blows_to_kill": 10,
+      "every_s": 0.83,
+      "hurt": 2.0,
+      "kill_s": 8.3,
+      "weapon_blows_left": 28
+     }
+    },
+    "body_blow": {
+     "blows_to_kill": 20,
+     "every_s": 0.5,
+     "hurt": 1.0,
+     "kill_s": 10.0
+    },
+    "boss": false,
+    "closing_speed": 0.0,
+    "dist2": 6540.665401074804,
+    "eye_to_body_clear": null,
+    "facing_body": false,
+    "health": 20.0,
+    "hostile": true,
+    "id": "031dcb6c-0a97-477c-994b-0e49a80e9fd2",
+    "in_sight": false,
+    "knocks_back": 3.2,
+    "max_health": 20.0,
+    "moves_at": 2.7,
+    "name": "Skeleton",
+    "nearest_dist": 80.34,
+    "pos": [
+     340.5,
+     -2.0,
+     -35.5
+    ],
+    "shoots": {
+     "every_s": 2.0,
+     "hurt": 4.0,
+     "needs_sight": true,
+     "range": 15.0,
+     "volley": 1
+    },
+    "type": "skeleton",
+    "velocity": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   }
+  ],
+  "escape": {
+   "budget_ticks": 40,
+   "directions": [
+    {
+     "continuous_blocks": 0,
+     "direction": "north",
+     "width": 0
+    },
+    {
+     "continuous_blocks": 0,
+     "direction": "east",
+     "width": 0
+    },
+    {
+     "continuous_blocks": 0,
+     "direction": "south",
+     "width": 0
+    },
+    {
+     "continuous_blocks": 0,
+     "direction": "west",
+     "width": 0
+    }
+   ],
+   "reason": "no_escape"
+  },
+  "explore_active": false,
+  "explore_for_blocks": true,
+  "exposed_ores": [],
+  "exposure_cost": {
+   "age_ticks": 5,
+   "by_line": 0,
+   "cells_walked": 2615,
+   "ms": 0.83,
+   "pocket_ms": 0.01,
+   "sources": 2,
+   "strike_cells": 11629,
+   "tick": 19856,
+   "walk_ms": 11.48
+  },
+  "exposure_here": {
+   "cell": [
+    292,
+    60,
+    -56
+   ],
+   "earliest_s": null,
+   "health_in_horizon": 0.0,
+   "horizon_s": 10.0,
+   "sources": [
+    {
+     "earliest_s": null,
+     "health": 0.0,
+     "id": "861c907e-8e46-4184-9343-5add1966368c",
+     "name": "creeper",
+     "via": "walk",
+     "way": "blast",
+     "why": "no_sight"
+    }
+   ]
+  },
+  "exposure_path": null,
+  "exposure_sealed_here": {
+   "cell": [
+    292,
+    60,
+    -56
+   ],
+   "earliest_s": null,
+   "health_in_horizon": 0.0,
+   "horizon_s": 10.0,
+   "sources": [
+    {
+     "earliest_s": null,
+     "health": 0.0,
+     "id": "861c907e-8e46-4184-9343-5add1966368c",
+     "name": "creeper",
+     "via": "walk",
+     "way": "blast",
+     "why": "no_sight"
+    }
+   ]
+  },
+  "fall_flying": false,
+  "farm_active": false,
+  "farm_max_scan_size": 256,
+  "feet_chunk_loaded": true,
+  "fire_resistant": null,
+  "fire_ticks": null,
+  "follow_active": false,
+  "following": [],
+  "food": 16,
+  "free_look": true,
+  "fuse_ticks": [],
+  "game_messages": [
+   {
+    "key": "chat.type.advancement.task",
+    "seq": 1,
+    "text": "EasyBot has made the advancement [Stone Age]"
+   },
+   {
+    "key": "chat.type.advancement.task",
+    "seq": 2,
+    "text": "EasyBot has made the advancement [Getting an Upgrade]"
+   }
+  ],
+  "game_time": 19861,
+  "gaze_look_down": false,
+  "gaze_off_faces": false,
+  "get_active": false,
+  "goal_active": false,
+  "guard_shots": false,
+  "has_food": true,
+  "hazard_unresolved": null,
+  "head_in_liquid": false,
+  "health": 20.0,
+  "health_before": 20.0,
+  "health_kept_s": 934.4315689029754,
+  "heap_committed_bytes": 1073741824,
+  "heap_used_bytes": 397401696,
+  "home_arrival": [
+   {
+    "pos": [
+     -25,
+     73,
+     -42
+    ],
+    "standable": null
+   }
+  ],
+  "hostile_dist_before": 9.18,
+  "hostile_id_before": "861c907e-8e46-4184-9343-5add1966368c",
+  "hurt_here": null,
+  "hurt_source": null,
+  "hurting_place": null,
+  "in_lava": false,
+  "in_water": false,
+  "inside_block": null,
+  "instinct": {
+   "active": null,
+   "last": null,
+   "needs_air": false
+  },
+  "inventory": {
+   "birch_log": 1,
+   "crafting_table": 1,
+   "dirt": 9,
+   "furnace": 1,
+   "granite": 1,
+   "leaf_litter": 7,
+   "oak_log": 3,
+   "oak_sapling": 1,
+   "stick": 9,
+   "stone_pickaxe": 2,
+   "stone_sword": 1,
+   "wooden_pickaxe": 1
+  },
+  "inventory_complete": true,
+  "inventory_count_scope": "all_player_inventory_slots_including_selected_hotbar_crafting_grid_and_cursor",
+  "inventory_counts": {
+   "birch_log": 1,
+   "crafting_table": 1,
+   "dirt": 9,
+   "furnace": 1,
+   "granite": 1,
+   "leaf_litter": 7,
+   "oak_log": 3,
+   "oak_sapling": 1,
+   "stick": 9,
+   "stone_pickaxe": 2,
+   "stone_sword": 1,
+   "wooden_pickaxe": 1
+  },
+  "inventory_hash": "fc371cb5ba9faf9ed7063bf6d447d08874361fb5c664df2b1691e0811b18294c",
+  "inventory_includes_selected": true,
+  "inventory_raw": "{\"birch_log\":1,\"crafting_table\":1,\"dirt\":9,\"furnace\":1,\"granite\":1,\"leaf_litter\":7,\"oak_log\":3,\"oak_sapling\":1,\"stick\":9,\"stone_pickaxe\":2,\"stone_sword\":1,\"wooden_pickaxe\":1}",
+  "inventory_slots": [
+   {
+    "count": 1,
+    "empty": false,
+    "item": "minecraft:stone_pickaxe",
+    "maxStack": 1,
+    "slot": 0,
+    "slotLabel": "hotbar.0",
+    "slotType": "hotbar",
+    "stackRaw": "{minecraft:damage=>39}"
+   },
+   {
+    "count": 1,
+    "empty": false,
+    "item": "minecraft:oak_sapling",
+    "maxStack": 64,
+    "slot": 1,
+    "slotLabel": "hotbar.1",
+    "slotType": "hotbar",
+    "stackRaw": "{}"
+   },
+   {
+    "count": 3,
+    "empty": false,
+    "item": "minecraft:oak_log",
+    "maxStack": 64,
+    "slot": 2,
+    "slotLabel": "hotbar.2",
+    "slotType": "hotbar",
+    "stackRaw": "{}"
+   },
+   {
+    "count": 9,
+    "empty": false,
+    "item": "minecraft:dirt",
+    "maxStack": 64,
+    "slot": 3,
+    "slotLabel": "hotbar.3",
+    "slotType": "hotbar",
+    "stackRaw": "{}"
+   },
+   {
+    "count": 1,
+    "empty": false,
+    "item": "minecraft:stone_sword",
+    "maxStack": 1,
+    "slot": 4,
+    "slotLabel": "hotbar.4",
+    "slotType": "hotbar",
+    "stackRaw": "{minecraft:damage=>4}"
+   },
+   {
+    "count": 9,
+    "empty": false,
+    "item": "minecraft:stick",
+    "maxStack": 64,
+    "slot": 5,
+    "slotLabel": "hotbar.5",
+    "slotType": "hotbar",
+    "stackRaw": "{}"
+   },
+   {
+    "count": 1,
+    "empty": false,
+    "item": "minecraft:wooden_pickaxe",
+    "maxStack": 1,
+    "slot": 6,
+    "slotLabel": "hotbar.6",
+    "slotType": "hotbar",
+    "stackRaw": "{minecraft:damage=>3}"
+   },
+   {
+    "count": 0,
+    "empty": true,
+    "slot": 7,
+    "slotLabel": "hotbar.7",
+    "slotType": "hotbar"
+   },
+   {
+    "count": 1,
+    "empty": false,
+    "item": "minecraft:granite",
+    "maxStack": 64,
+    "slot": 8,
+    "slotLabel": "hotbar.8",
+    "slotType": "hotbar",
+    "stackRaw": "{}"
+   },
+   {
+    "count": 7,
+    "empty": false,
+    "item": "minecraft:leaf_litter",
+    "maxStack": 64,
+    "slot": 9,
+    "slotLabel": "inventory.9",
+    "slotType": "inventory",
+    "stackRaw": "{}"
+   },
+   {
+    "count": 1,
+    "empty": false,
+    "item": "minecraft:birch_log",
+    "maxStack": 64,
+    "slot": 10,
+    "slotLabel": "inventory.10",
+    "slotType": "inventory",
+    "stackRaw": "{}"
+   },
+   {
+    "count": 1,
+    "empty": false,
+    "item": "minecraft:stone_pickaxe",
+    "maxStack": 1,
+    "slot": 11,
+    "slotLabel": "inventory.11",
+    "slotType": "inventory",
+    "stackRaw": "{}"
+   },
+   {
+    "count": 1,
+    "empty": false,
+    "item": "minecraft:crafting_table",
+    "maxStack": 64,
+    "slot": 12,
+    "slotLabel": "inventory.12",
+    "slotType": "inventory",
+    "stackRaw": "{}"
+   },
+   {
+    "count": 1,
+    "empty": false,
+    "item": "minecraft:furnace",
+    "maxStack": 64,
+    "slot": 13,
+    "slotLabel": "inventory.13",
+    "slotType": "inventory",
+    "stackRaw": "{}"
+   },
+   {
+    "count": 0,
+    "empty": true,
+    "slot": 14,
+    "slotLabel": "inventory.14",
+    "slotType": "inventory"
+   },
+   {
+    "count": 0,
+    "empty": true,
+    "slot": 15,
+    "slotLabel": "inventory.15",
+    "slotType": "inventory"
+   },
+   {
+    "count": 0,
+    "empty": true,
+    "slot": 16,
+    "slotLabel": "inventory.16",
+    "slotType": "inventory"
+   },
+   {
+    "count": 0,
+    "empty": true,
+    "slot": 17,
+    "slotLabel": "inventory.17",
+    "slotType": "inventory"
+   },
+   {
+    "count": 0,
+    "empty": true,
+    "slot": 18,
+    "slotLabel": "inventory.18",
+    "slotType": "inventory"
+   },
+   {
+    "count": 0,
+    "empty": true,
+    "slot": 19,
+    "slotLabel": "inventory.19",
+    "slotType": "inventory"
+   },
+   {
+    "count": 0,
+    "empty": true,
+    "slot": 20,
+    "slotLabel": "inventory.20",
+    "slotType": "inventory"
+   },
+   {
+    "count": 0,
+    "empty": true,
+    "slot": 21,
+    "slotLabel": "inventory.21",
+    "slotType": "inventory"
+   },
+   {
+    "count": 0,
+    "empty": true,
+    "slot": 22,
+    "slotLabel": "inventory.22",
+    "slotType": "inventory"
+   },
+   {
+    "count": 0,
+    "empty": true,
+    "slot": 23,
+    "slotLabel": "inventory.23",
+    "slotType": "inventory"
+   },
+   {
+    "count": 0,
+    "empty": true,
+    "slot": 24,
+    "slotLabel": "inventory.24",
+    "slotType": "inventory"
+   },
+   {
+    "count": 0,
+    "empty": true,
+    "slot": 25,
+    "slotLabel": "inventory.25",
+    "slotType": "inventory"
+   },
+   {
+    "count": 0,
+    "empty": true,
+    "slot": 26,
+    "slotLabel": "inventory.26",
+    "slotType": "inventory"
+   },
+   {
+    "count": 0,
+    "empty": true,
+    "slot": 27,
+    "slotLabel": "inventory.27",
+    "slotType": "inventory"
+   },
+   {
+    "count": 0,
+    "empty": true,
+    "slot": 28,
+    "slotLabel": "inventory.28",
+    "slotType": "inventory"
+   },
+   {
+    "count": 0,
+    "empty": true,
+    "slot": 29,
+    "slotLabel": "inventory.29",
+    "slotType": "inventory"
+   },
+   {
+    "count": 0,
+    "empty": true,
+    "slot": 30,
+    "slotLabel": "inventory.30",
+    "slotType": "inventory"
+   },
+   {
+    "count": 0,
+    "empty": true,
+    "slot": 31,
+    "slotLabel": "inventory.31",
+    "slotType": "inventory"
+   },
+   {
+    "count": 0,
+    "empty": true,
+    "slot": 32,
+    "slotLabel": "inventory.32",
+    "slotType": "inventory"
+   },
+   {
+    "count": 0,
+    "empty": true,
+    "slot": 33,
+    "slotLabel": "inventory.33",
+    "slotType": "inventory"
+   },
+   {
+    "count": 0,
+    "empty": true,
+    "slot": 34,
+    "slotLabel": "inventory.34",
+    "slotType": "inventory"
+   },
+   {
+    "count": 0,
+    "empty": true,
+    "slot": 35,
+    "slotLabel": "inventory.35",
+    "slotType": "inventory"
+   },
+   {
+    "count": 0,
+    "empty": true,
+    "slot": 36,
+    "slotLabel": "armor.36",
+    "slotType": "armor"
+   },
+   {
+    "count": 0,
+    "empty": true,
+    "slot": 37,
+    "slotLabel": "armor.37",
+    "slotType": "armor"
+   },
+   {
+    "count": 0,
+    "empty": true,
+    "slot": 38,
+    "slotLabel": "armor.38",
+    "slotType": "armor"
+   },
+   {
+    "count": 0,
+    "empty": true,
+    "slot": 39,
+    "slotLabel": "armor.39",
+    "slotType": "armor"
+   },
+   {
+    "count": 0,
+    "empty": true,
+    "slot": 40,
+    "slotLabel": "offhand.40",
+    "slotType": "offhand"
+   },
+   {
+    "count": 0,
+    "empty": true,
+    "slot": 41,
+    "slotLabel": "aux.41",
+    "slotType": "aux"
+   },
+   {
+    "count": 0,
+    "empty": true,
+    "slot": 42,
+    "slotLabel": "aux.42",
+    "slotType": "aux"
+   },
+   {
+    "count": 0,
+    "empty": true,
+    "slot": 43,
+    "slotLabel": "aux.43",
+    "slotType": "aux"
+   },
+   {
+    "count": 0,
+    "empty": true,
+    "slot": 44,
+    "slotLabel": "aux.44",
+    "slotType": "aux"
+   },
+   {
+    "count": 0,
+    "empty": true,
+    "slot": 45,
+    "slotLabel": "aux.45",
+    "slotType": "aux"
+   }
+  ],
+  "inventory_slots_used": [
+   13,
+   36
+  ],
+  "ladder_accounts": {
+   "stone-kit": {
+    "ago_s": 702.4,
+    "gained": {
+     "cobblestone": 10,
+     "furnace": 1,
+     "granite": 1,
+     "oak_planks": 4,
+     "stone_sword": 1
+    },
+    "last_s": 6.6,
+    "last_steps": 0,
+    "outcome": "completed",
+    "reason": "goal_already_holds",
+    "runs": 4
+   },
+   "work-32": {
+    "ago_s": 133.4,
+    "gained": {},
+    "outcome": "not_completed",
+    "runs": 1,
+    "same_attempt": "goal_unobserved"
+   }
+  },
+  "ladder_need_marks": {
+   "bed": {
+    "opened_at": "2026-12-18T15:13:57Z",
+    "revision": 40,
+    "written_at": "2026-12-18T15:20:54Z"
+   },
+   "stone-kit": {
+    "closed_at": "2026-12-18T15:13:48Z",
+    "opened_at": "2026-12-18T15:12:34Z",
+    "revision": 5,
+    "written_at": "2026-12-18T15:12:33Z"
+   },
+   "work-32": {
+    "opened_at": "2026-12-18T15:23:12Z",
+    "revision": 42,
+    "written_at": "2026-12-18T15:23:12Z"
+   }
+  },
+  "ladder_states": {
+   "bed": "running",
+   "stone-kit": "offerable",
+   "work-32": "ran_once"
+  },
+  "ladder_tries": {
+   "bed": [
+    {
+     "at": "2026-12-18T15:16:53Z",
+     "fact": "It ended (replaced) (\u6700\u65b0\u72b6\u6001\u786e\u8ba4\u897f\u4fa7\u662f\u552f\u4e00\u53ef\u8fbe\u5e72\u71e5\u53f0\u9636\uff0c\u4e4b\u524d\u6e38\u6cf3\u627e\u8def\u7ebf\u5931\u8d25\uff1b\u505c\u6b62\u91cd\u590d\u6e38\u6cf3\uff0c\u6539\u8d70\u51fa\u6c34\u3002).",
+     "outcome": "replaced",
+     "times": 1
+    }
+   ],
+   "stone-kit": [
+    {
+     "at": "2026-12-18T15:13:06Z",
+     "fact": "It was blocked (goal_does_not_hold); it spent or lost 2 cobblestone and 1 stick; it brought 1 stone_sword.",
+     "outcome": "blocked",
+     "times": 1,
+     "way": "craft_item"
+    },
+    {
+     "at": "2026-12-18T15:13:17Z",
+     "fact": "It was blocked (waits_for_agent); it spent or lost 8 dirt; it brought 2 cobblestone.",
+     "outcome": "blocked",
+     "times": 1,
+     "way": "collect_resource"
+    },
+    {
+     "at": "2026-12-18T15:13:49Z",
+     "fact": "It completed (goal_already_holds); it spent or lost 8 cobblestone; it brought 1 furnace.",
+     "outcome": "completed",
+     "times": 1
+    }
+   ],
+   "work-32": [
+    {
+     "at": "2026-12-18T15:23:18Z",
+     "fact": "It ended (not_completed); it spent or lost 6 dirt.",
+     "outcome": "not_completed",
+     "times": 1,
+     "way": "place_block"
+    }
+   ]
+  },
+  "last_use": {
+   "block": "dirt",
+   "face": "down",
+   "pos": [
+    291,
+    62,
+    -56
+   ],
+   "seq": 32
+  },
+  "lava_exit": null,
+  "leave_hurting_places": true,
+  "legit_mine_y": -59,
+  "life_intent": "\u767d\u5929\u4f18\u5148\u6536\u96c6\u6728\u6750\u3001\u77f3\u6750\u3001\u98df\u7269\u5e76\u63a8\u8fdb\u672b\u5f71\u9f99\u6240\u9700\u88c5\u5907\uff1b\u591c\u95f4\u5728\u5b89\u5168\u3001\u7167\u660e\u5904\u5de5\u4f5c\u6216\u56de\u5230\u63a9\u4f53\u3002\u4fdd\u62a4\u73a9\u5bb6\u5efa\u9020\uff0c\u4e0d\u64c5\u52a8\u4ed6\u4eba\u8d22\u7269\u3002 \u597d\u5947\u3001\u53ef\u9760\uff0c\u559c\u6b22\u628a\u5927\u76ee\u6807\u62c6\u6210\u7a33\u59a5\u7684\u5c0f\u6b65\uff1b\u5076\u5c14\u5f00\u4e2a\u8f7b\u677e\u7684\u73a9\u7b11\u3002 \u6309\u5176\u957f\u671f\u76ee\u6807\u81ea\u4e3b\u89c4\u5212\u51fb\u8d25\u672b\u5f71\u9f99\uff0c\u53ca\u65f6\u5982\u5b9e\u6c47\u62a5\u8fdb\u5c55\u3002",
+  "life_profile": {
+   "home": {
+    "dimension": "minecraft:overworld",
+    "name": "\u8d77\u6b65\u8425\u5730",
+    "note": "\u51fa\u751f\u5730\u9644\u8fd1\u7684\u4e34\u65f6\u636e\u70b9\uff1b\u5148\u627e\u6728\u6750\u548c\u98df\u7269\uff0c\u518d\u5efa\u7acb\u5e8a\u4e0e\u50a8\u7269\u3002",
+    "pos": [
+     -25,
+     73,
+     -42
+    ]
+   },
+   "personality": "\u597d\u5947\u3001\u53ef\u9760\uff0c\u559c\u6b22\u628a\u5927\u76ee\u6807\u62c6\u6210\u7a33\u59a5\u7684\u5c0f\u6b65\uff1b\u5076\u5c14\u5f00\u4e2a\u8f7b\u677e\u7684\u73a9\u7b11\u3002",
+   "projects": [
+    {
+     "id": "work-32",
+     "intent": "\u591c\u95f4\u8154\u5ba4\u6709\u5317\u3001\u5357\u3001\u897f\u4e09\u5904\u5f00\u653e\u901a\u9053\uff0c\u9a6c\u4e0a\u7528\u81ea\u6709\u6ce5\u571f\u5c06\u6bcf\u5904\u5c01\u6210\u4e24\u683c\u9ad8\u7684\u5b9e\u5899\uff0c\u9632\u6b62\u8718\u86db\u6216\u50f5\u5c38\u8fdb\u5165 (program: walls=[[292,60,-57],[292,61,-57],[292,60,-55],[292,61,-55],[291,60,-56],[291,61,-56]])",
+     "one_call": true,
+     "one_shot": true,
+     "program": {
+      "code": "walls=[[292,60,-57],[292,61,-57],[292,60,-55],[292,61,-55],[291,60,-56],[291,61,-56]]\nfor p in walls:\n    r=place_block(pos=p, block_type='dirt', purpose='seal dark cave opening against hostile mobs')\n    if not r:\n        report(f'\u5c01\u95ed\u901a\u9053\u53d7\u963b\u4e8e {p}\uff1b\u5df2\u5b8c\u6210\u7684\u65b9\u5757\u4fdd\u7559\uff0c\u4e0d\u80fd\u5047\u79f0\u5168\u5c01\u95ed\u3002')\n        return\nreport('\u5317\u3001\u5357\u3001\u897f\u4e09\u5904\u901a\u9053\u5404\u5c01\u4e24\u683c\u9ad8\uff0c\u5df2\u5c1d\u8bd5\u5efa\u7acb\u5b8c\u6574\u7684\u591c\u95f4\u5c01\u95ed\u63a9\u4f53\u3002')",
+      "timeout_s": 90.0
+     },
+     "status": "active"
+    },
+    {
+     "id": "stone-kit",
+     "intent": "\u83b7\u5f97\u77f3\u5236\u5de5\u5177\u3001\u5de5\u4f5c\u53f0\u3001\u7194\u7089\u4e0e\u81f3\u5c118\u4e2a\u6728\u677f\uff0c\u51c6\u5907\u5b89\u5168\u91c7\u94c1\u3002",
+     "measure": {
+      "count": "furnace",
+      "target": 1
+     },
+     "program": {
+      "code": "def stone(kind):\n    return any(facts.count(t + '_' + kind) for t in ('stone','copper','iron','diamond','netherite'))\nif facts.get('inventory') is None:\n    return\nif not stone('pickaxe'):\n    if not ensure_tool_for(resource='stone_pickaxe', intent='a stone_pickaxe is held in the main hand') or not stone('pickaxe'):\n        return\ndef need_furnace():\n    return not facts.count('furnace') and not any(f.get('block','furnace').split(':')[-1] == 'furnace' and f.get('distance',99) <= 8 for f in facts.known_furnaces)\nif facts.count('cobblestone') < 8 and (need_furnace() or not stone('sword')):\n    if not collect_resource(item='cobblestone', count=24, intent='24 cobblestone are in the inventory'):\n        return\nif not stone('sword') and facts.count('cobblestone') >= 2:\n    if not craft_item(item='stone_sword', count=1, intent='a stone_sword is in the inventory'):\n        return\nif need_furnace() and facts.count('cobblestone') >= 8:\n    craft_item(item='furnace', count=1, intent='a furnace is in the inventory')"
+     },
+     "skills": [
+      "first-days"
+     ],
+     "status": "active",
+     "when": "\u767d\u5929\u4e14\u5c1a\u65e0\u7194\u7089\u65f6\uff0c\u5df2\u62e5\u6709\u77f3\u9550\u540e\u8865\u8db3\u5706\u77f3\u5e76\u5236\u4f5c\u7194\u7089\u3002",
+     "why": "\u77f3\u9550\u5df2\u7ecf\u5230\u624b\uff1b\u4e0b\u4e00\u6b65\u662f\u7194\u7089\u548c\u8db3\u591f\u6728\u677f\uff0c\u540e\u7eed\u624d\u80fd\u51b6\u70bc\u94c1\u77ff\u3002"
+    },
+    {
+     "id": "bed",
+     "intent": "\u81f3\u5c11\u4e00\u5f20\u5e8a\u653e\u5728\u5408\u9002\u4f4d\u7f6e\uff0c\u6216\u80cc\u5305\u91cc\u6709\u5e8a\u3002",
+     "measure": {
+      "holds": {
+       "any": [
+        {
+         "item": "bed"
+        },
+        {
+         "near_block": "bed",
+         "within": 8
+        }
+       ]
+      }
+     },
+     "program": {
+      "code": "if facts.get('inventory') is None:\n    return\nif any(k.endswith(('_planks','_log','_wood','_stem','_hyphae')) for k in facts.inventory):\n    for color in ('white','black','gray','light_gray','brown'):\n        if facts.count(color + '_wool') >= 3:\n            craft_item(item=color + '_bed', count=1, intent='a ' + color + '_bed is in the inventory')\n            return\nkinds = ['sheep']\nif facts.get('dimension','').split(':')[-1] != 'overworld':\n    return\ndef distance(e):\n    if e.get('dist') is not None:\n        return e['dist']\n    if e.get('dist2') is not None:\n        return max(0,e['dist2'])**0.5\n    p = e.get('pos') or e.get('position')\n    if p and facts.get('position'):\n        return sum((a-b)**2 for a,b in zip(p,facts.position))**0.5\n    return e.get('dist',e.get('distance',999))\ndef kind(e):\n    return e.get('entity_type',e.get('type','')).split(':')[-1]\nwalked = False\nfor i in range(3):\n    r = read_nearby_entities(radius=64, limit=128)\n    if not r or not isinstance(r.got,dict) or 'entities' not in r.got:\n        return\n    targets = [e for e in r.got['entities'] if kind(e) in kinds and not e.get('hostile') and distance(e) <= 64]\n    if not targets:\n        if i or not explore_for(entity_targets=['sheep'], space='surface', intent='a sheep is in sight'):\n            return\n        continue\n    e = min(targets, key=lambda t: (distance(t),str(t.get('id'))))\n    if distance(e) <= 16:\n        engage_entity(target='sheep', within=16, intent='the nearest sheep is dead and what it dropped is picked up')\n        return\n    if walked or not e.get('pos'):\n        return\n    walked = True\n    if not move_to(pos=[int(c//1) for c in e['pos']], radius=4, intent='the Body stands near the sheep'):\n        return"
+     },
+     "skills": [
+      "first-days",
+      "hostile-survival"
+     ],
+     "status": "paused",
+     "when": "\u767d\u5929\u4e14\u5c1a\u65e0\u5e8a\u65f6\uff0c\u5b89\u5168\u63a2\u7d22\u5730\u8868\u5bfb\u627e\u7f8a\uff1b\u5df2\u6709\u4e09\u5757\u540c\u8272\u7f8a\u6bdb\u65f6\u5236\u4f5c\u5e8a\u3002",
+     "where": {
+      "all": [
+       {
+        "dimension": "overworld"
+       },
+       {
+        "daylight": "day"
+       }
+      ]
+     },
+     "why": "\u591c\u95f4\u8eab\u4f53\u5728\u4e09\u683c\u6df1\u81ea\u6316\u7ad6\u4e95\u5185\uff0c\u9876\u90e8\u7531oak_log\u5c01\u95ed\uff0c\u654c\u5bf9\u602a\u7269\u5c1a\u672a\u63a5\u8fd1\uff1b\u8f6f\u8303\u56f4\u5c06\u8eab\u4f53\u9650\u5236\u5728\u8be5\u683c\u5230\u5929\u4eae\u3002\u5e8a\u7684\u767d\u5929\u641c\u7d22\u7ee7\u7eed\u6682\u505c\uff0c\u907f\u514d\u4efb\u4f55\u9879\u76ee\u628a\u8eab\u4f53\u5e26\u51fa\u63a9\u4f53\u3002"
+    }
+   ],
+   "relationships": [
+    {
+     "note": "\u6309\u5176\u957f\u671f\u76ee\u6807\u81ea\u4e3b\u89c4\u5212\u51fb\u8d25\u672b\u5f71\u9f99\uff0c\u53ca\u65f6\u5982\u5b9e\u6c47\u62a5\u8fdb\u5c55\u3002",
+     "player": "user"
+    }
+   ],
+   "routine": "\u767d\u5929\u4f18\u5148\u6536\u96c6\u6728\u6750\u3001\u77f3\u6750\u3001\u98df\u7269\u5e76\u63a8\u8fdb\u672b\u5f71\u9f99\u6240\u9700\u88c5\u5907\uff1b\u591c\u95f4\u5728\u5b89\u5168\u3001\u7167\u660e\u5904\u5de5\u4f5c\u6216\u56de\u5230\u63a9\u4f53\u3002\u4fdd\u62a4\u73a9\u5bb6\u5efa\u9020\uff0c\u4e0d\u64c5\u52a8\u4ed6\u4eba\u8d22\u7269\u3002",
+   "stance": {
+    "at": "2026-12-18T15:22:41Z",
+    "text": "\u591c\u95f4\u5728\u4e3b\u4e16\u754c\u81ea\u6316\u7ad6\u4e95\u4e0b\u65b9\u7ea6\u4e09\u683c\u3001\u811a\u683c[292,60,-56]\u7684\u9ed1\u6697\u8154\u5ba4\u5185\uff1b\u4e0a\u65b9[292,62,-56]\u5df2\u89c2\u5bdf\u5230\u81ea\u6709oak_log\uff0c\u5468\u56f4\u5730\u5c42\u963b\u9694\u5730\u8868\u602a\u7269\u3002\u6b63\u5728\u7528\u81ea\u6709\u6ce5\u571f\u5c01\u4f4f\u76f8\u90bb\u7684\u5317\u3001\u5357\u3001\u897f\u4fa7\u5f00\u53e3\uff1b\u5b8c\u6210\u540e\u4e0d\u8981\u79bb\u5f00\u63a9\u4f53\uff0c\u907f\u514d\u602a\u7269\u901a\u8fc7\u6d1e\u7a74\u901a\u9053\u63a5\u8fd1\u3002\u6b64\u59ff\u6001\u5728\u4efb\u4e00\u5c01\u53e3\u65b9\u5757\u88ab\u7834\u574f\u3001\u602a\u7269\u8fdb\u5165\u8154\u5ba4\u3001\u8eab\u4f53\u53d7\u5230\u65b0\u4f24\u5bb3\u6216\u5929\u4eae\u65f6\u7ed3\u675f\u3002"
+   }
+  },
+  "light": {
+   "block": 0,
+   "sky": 0
+  },
+  "max_health": 20.0,
+  "menu": "InventoryMenu",
+  "mine_active": false,
+  "missing": false,
+  "movement": {
+   "mode": "stand"
+  },
+  "needs": [
+   {
+    "id": "stone-kit",
+    "measure": {
+     "count": "furnace",
+     "target": 1
+    },
+    "order": 0,
+    "owner": "agent",
+    "says": "\u83b7\u5f97\u77f3\u5236\u5de5\u5177\u3001\u5de5\u4f5c\u53f0\u3001\u7194\u7089\u4e0e\u81f3\u5c118\u4e2a\u6728\u677f\uff0c\u51c6\u5907\u5b89\u5168\u91c7\u94c1\u3002",
+    "state": {
+     "closed_at": "2026-12-18T15:13:48Z",
+     "gap": 0,
+     "have": 1,
+     "not_workable_because": "Closed by its measure: 1 furnace counted, of 1.",
+     "opened_at": "2026-12-18T15:12:34Z",
+     "run_account": {
+      "ago_s": 702.4,
+      "gained": {
+       "cobblestone": 10,
+       "furnace": 1,
+       "granite": 1,
+       "oak_planks": 4,
+       "stone_sword": 1
+      },
+      "last_s": 6.6,
+      "last_steps": 0,
+      "outcome": "completed",
+      "reason": "goal_already_holds",
+      "runs": 4
+     },
+     "target": 1,
+     "tries": [
+      {
+       "at": "2026-12-18T15:13:06Z",
+       "fact": "It was blocked (goal_does_not_hold); it spent or lost 2 cobblestone and 1 stick; it brought 1 stone_sword.",
+       "outcome": "blocked",
+       "times": 1,
+       "way": "craft_item"
+      },
+      {
+       "at": "2026-12-18T15:13:17Z",
+       "fact": "It was blocked (waits_for_agent); it spent or lost 8 dirt; it brought 2 cobblestone.",
+       "outcome": "blocked",
+       "times": 1,
+       "way": "collect_resource"
+      },
+      {
+       "at": "2026-12-18T15:13:49Z",
+       "fact": "It completed (goal_already_holds); it spent or lost 8 cobblestone; it brought 1 furnace.",
+       "outcome": "completed",
+       "times": 1
+      }
+     ],
+     "workable": false
+    },
+    "status": "active",
+    "when": "\u767d\u5929\u4e14\u5c1a\u65e0\u7194\u7089\u65f6\uff0c\u5df2\u62e5\u6709\u77f3\u9550\u540e\u8865\u8db3\u5706\u77f3\u5e76\u5236\u4f5c\u7194\u7089\u3002"
+   },
+   {
+    "id": "bed",
+    "measure": {
+     "holds": {
+      "any": [
+       {
+        "item": "bed"
+       },
+       {
+        "near_block": "bed",
+        "within": 8
+       }
+      ]
+     }
+    },
+    "order": 1,
+    "owner": "agent",
+    "says": "\u81f3\u5c11\u4e00\u5f20\u5e8a\u653e\u5728\u5408\u9002\u4f4d\u7f6e\uff0c\u6216\u80cc\u5305\u91cc\u6709\u5e8a\u3002",
+    "state": {
+     "not_workable_because": "It is marked paused.",
+     "opened_at": "2026-12-18T15:13:57Z",
+     "running": true,
+     "tries": [
+      {
+       "at": "2026-12-18T15:16:53Z",
+       "fact": "It ended (replaced) (\u6700\u65b0\u72b6\u6001\u786e\u8ba4\u897f\u4fa7\u662f\u552f\u4e00\u53ef\u8fbe\u5e72\u71e5\u53f0\u9636\uff0c\u4e4b\u524d\u6e38\u6cf3\u627e\u8def\u7ebf\u5931\u8d25\uff1b\u505c\u6b62\u91cd\u590d\u6e38\u6cf3\uff0c\u6539\u8d70\u51fa\u6c34\u3002).",
+       "outcome": "replaced",
+       "times": 1
+      }
+     ],
+     "workable": false
+    },
+    "status": "paused",
+    "when": "\u767d\u5929\u4e14\u5c1a\u65e0\u5e8a\u65f6\uff0c\u5b89\u5168\u63a2\u7d22\u5730\u8868\u5bfb\u627e\u7f8a\uff1b\u5df2\u6709\u4e09\u5757\u540c\u8272\u7f8a\u6bdb\u65f6\u5236\u4f5c\u5e8a\u3002"
+   }
+  ],
+  "offhand_item": "",
+  "on_fire": false,
+  "on_ground": true,
+  "own_beds": [],
+  "oxygen": 300,
+  "oxygen_age_s": 7.714148211001884,
+  "oxygen_before": 300.0,
+  "pathing": false,
+  "pending_action_count": 0,
+  "pid": 2340840,
+  "pitch": -19.441011,
+  "player": "EasyBot",
+  "pos": [
+   292.57660809144994,
+   60.0,
+   -55.50034772333529
+  ],
+  "position": [
+   292.57660809144994,
+   60.0,
+   -55.50034772333529
+  ],
+  "posture": {
+   "better_by_s": 1,
+   "health_time_price_s": 4,
+   "melee_order": "creeper_last",
+   "reask_sooner_by_s": 1,
+   "safe_max_damage": 0,
+   "safe_within_s": 10,
+   "step_damage_cap": 2
+  },
+  "program_work": {
+   "wait": {
+    "condition": "int(f.get('time', 0)) % 24000 >= 23460 or f.get('health', 0) < 20",
+    "deadline": 295100.824480082,
+    "meanwhile": "hold"
+   }
+  },
+  "projectiles": [],
+  "protocol": "minebot-client-spike/1",
+  "random_looking": 0.01,
+  "random_looking_113": 2.0,
+  "ready": true,
+  "remain_with_existing_look": true,
+  "remembered": [
+   {
+    "dimension": "minecraft:overworld",
+    "kind": "world_spawn",
+    "pos": [
+     -16,
+     66,
+     -48
+    ],
+    "seen_at": {
+     "sampled_at_ms": 1797606596914,
+     "snapshot_id": "192c7d3b-ab0e-46f1-bdf7-1a6772fbe79e:1840749155239936",
+     "snapshot_seq": 1840749155239936
+    },
+    "source": "seen"
+   },
+   {
+    "dimension": "minecraft:overworld",
+    "kind": "home",
+    "name": "\u8d77\u6b65\u8425\u5730",
+    "pos": [
+     -25,
+     73,
+     -42
+    ],
+    "seen_at": null,
+    "source": "declared"
+   }
+  ],
+  "replant_crops": true,
+  "request_id": "request-7287",
+  "sampled_at_ms": 1797607531356,
+  "saturation": 0.0,
+  "scaffold_blocks": 10,
+  "screen_work": false,
+  "selected_item": "dirt",
+  "selected_item_known": true,
+  "selected_slot": 3,
+  "shelter": {
+   "blocks_held": 15,
+   "blocks_needed": 1,
+   "depth": 0
+  },
+  "shield_effective": false,
+  "shield_effective_ticks": null,
+  "shield_raise_ticks": null,
+  "shield_raised": false,
+  "shot_record": [],
+  "sleeping": false,
+  "sliding": false,
+  "smooth_look": false,
+  "snapshot_id": "192c7d3b-ab0e-46f1-bdf7-1a6772fbe79e:1840750112108544",
+  "snapshot_seq": 1840750112108544,
+  "sprints_at": 5.6,
+  "stale": false,
+  "standing_on": [
+   292,
+   59,
+   -56
+  ],
+  "steps": [],
+  "structures_seen": {},
+  "submerged": false,
+  "surface": {
+   "blocked_by": "minecraft:oak_log",
+   "blocked_y": 62,
+   "ground_sides": {
+    "E": 63,
+    "N": 63,
+    "S": 63,
+    "W": 63
+   },
+   "ground_y": 63,
+   "height_from_ground": -3,
+   "sky": "blocked",
+   "walled": false
+  },
+  "surface_for_air": true,
+  "time": 19860,
+  "tool_wear": [
+   {
+    "item": "stone_pickaxe",
+    "left": 92,
+    "max": 131
+   },
+   {
+    "item": "stone_sword",
+    "left": 127,
+    "max": 131
+   },
+   {
+    "item": "wooden_pickaxe",
+    "left": 56,
+    "max": 59
+   },
+   {
+    "item": "stone_pickaxe",
+    "left": 131,
+    "max": 131
+   }
+  ],
+  "type": "state",
+  "use_key_down": false,
+  "using_item": false,
+  "vital_age_s": 7.714148211001884,
+  "walks_at": 4.3,
+  "water_mobility": null,
+  "water_plan": {
+   "air_reflex": true,
+   "planned": false
+  },
+  "water_route": null,
+  "water_seen": [
+   295,
+   62,
+   -57
+  ],
+  "water_to_step_into": null,
+  "weapon_cooldown_progress": 1.0,
+  "weapon_cooldown_ticks": 0,
+  "weather": "clear",
+  "world_spawn": {
+   "dimension": "minecraft:overworld",
+   "pos": [
+    -16,
+    66,
+    -48
+   ]
+  },
+  "yaw": 89.98149
+ }
+}

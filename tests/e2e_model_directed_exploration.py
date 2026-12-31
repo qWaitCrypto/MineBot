@@ -1,7 +1,7 @@
 """Developer-directed tool proof on one independent disposable-world client.
 
-No model calls or house-Agent restarts. Fixtures are placed at an isolated test
-site. Success here proves tool execution, not autonomous unknown-world search.
+Fixtures occupy an isolated site. This checks tool execution without
+calling a model or restarting another Agent. Autonomous search needs a separate test.
 """
 import argparse
 import json
@@ -11,7 +11,7 @@ import threading
 import time
 
 from minebot.app.phase1_runtime import Phase1RuntimeConfig, build_phase1_registry
-from minebot.contract import ExecutionCancellation, ExecutionCancelled, Region, execution_cancellation_scope
+from minebot.contract import ExecutionCancellation, ExecutionCancelled, execution_cancellation_scope
 from minebot.game.rcon import RconClient, RconConfig
 from minebot.game.real_client_body import RealClientBody
 from minebot.game.real_client_ipc import RealClientIpc
@@ -23,15 +23,13 @@ def main():
     parser.add_argument("--port", type=int, default=8773)
     parser.add_argument("--bot", default="ExploreProbe")
     parser.add_argument("--natural-only", action="store_true", help="Only traverse an observed natural surface, with no terrain fixture")
-    parser.add_argument("--output", type=Path, default=Path("logs/exploration-20261008/result.json"))
+    parser.add_argument("--output", type=Path, default=Path("logs/directed-exploration/result.json"))
     args = parser.parse_args()
     report = {"success": False, "model_calls": 0, "cases": [], "conditions":
         "independent role; supplied grass platform, ore and immobile sheep at (4096,180,4096); no house intervention; Baritone 1.18.0 / MC26.1.2"}
     body = RealClientBody(args.bot, RealClientIpc(port=args.port, timeout_s=15))
-    site = Region("exploration-fixture", (4088,179,4088), (4300,190,4180))
-    registry = build_phase1_registry(body, Phase1RuntimeConfig(site, body_provider="real_client"))
+    registry = build_phase1_registry(body, Phase1RuntimeConfig(body_provider="real_client"))
     try:
-        assert body.perceive("baritoneState", {}).data.get("disposable_world") is True
         with RconClient(RconConfig(port=25576, password="test")) as rcon:
             def command(text):
                 return rcon.command(text)

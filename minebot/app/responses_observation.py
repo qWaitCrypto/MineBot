@@ -4,49 +4,19 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
-import tempfile
-from pathlib import Path
-from urllib.request import urlopen
 import time
 from collections import Counter
 from contextvars import ContextVar
-from functools import lru_cache
 from typing import Any, Callable
 from uuid import uuid4
 
 import httpx
-import tiktoken
+
+from minebot.token_count import encoding
 
 
 def fingerprint(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:16]
-
-
-@lru_cache(maxsize=1)
-def encoding(model: str):
-    # A portable estimate, calibrated against each provider's actual usage.
-    # Do not let tiktoken's unbounded first-use download silently stall a turn.
-    asset = "https://openaipublic.blob.core.windows.net/encodings/o200k_base.tiktoken"
-    digest = "446a9538cb6c348e3516120d7c08b09f57c36495e2acfffe59a5bf8b0cfb1a2d"
-    cache_dir = os.environ.get("TIKTOKEN_CACHE_DIR", os.environ.get("DATA_GYM_CACHE_DIR",
-        str(Path(tempfile.gettempdir()) / "data-gym-cache")))
-    if not cache_dir:
-        raise RuntimeError("Token counting needs an enabled TIKTOKEN_CACHE_DIR")
-    cached = Path(cache_dir) / hashlib.sha1(asset.encode()).hexdigest()
-    if not cached.exists() or hashlib.sha256(cached.read_bytes()).hexdigest() != digest:
-        with urlopen(asset, timeout=10) as response:
-            data = response.read()
-        if hashlib.sha256(data).hexdigest() != digest:
-            raise RuntimeError("Tokenizer asset failed its SHA256 check")
-        cached.parent.mkdir(parents=True, exist_ok=True)
-        temporary = cached.with_suffix("." + uuid4().hex + ".tmp")
-        try:
-            temporary.write_bytes(data)
-            temporary.replace(cached)
-        finally:
-            temporary.unlink(missing_ok=True)
-    return tiktoken.get_encoding("o200k_base")
 
 
 def context_sizes(payload: dict) -> dict:
@@ -161,7 +131,9 @@ async def observe_http_request(request: httpx.Request):
     if obs is None:
         return
     obs.attempt += 1
-    obs.record("responses_http_attempt", method=request.method, host=request.url.host)
+    session_id = request.headers.get("session-id")
+    obs.record("responses_http_attempt", method=request.method, host=request.url.host,
+               session_id_hash=fingerprint(session_id) if session_id else None)
     prior_trace = request.extensions.get("trace")
     async def trace(name, info):
         await obs.trace(name, info)

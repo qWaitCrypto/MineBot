@@ -22,12 +22,22 @@ public abstract class AttentionMixin {
     private void minebot$target(Rotation rotation, boolean blockInteract, CallbackInfo ci) {
         minebot$hasTarget = true;
         minebot$blockInteract = blockInteract;
+        MineBotClientBody.rememberWalkLook(blockInteract ? null : rotation);
     }
 
     @Inject(method = "onPlayerUpdate", at = @At("HEAD"))
     private void minebot$beforeUpdate(PlayerUpdateEvent event, CallbackInfo ci) {
         if (event.getState() == EventState.PRE && Minecraft.getInstance().player != null) {
             minebot$previousYaw = Minecraft.getInstance().player.getYRot();
+        }
+    }
+
+    /** Every return, as with no look target the method returns early: the
+     * rotation set by now is what this tick's movement packet sends. */
+    @Inject(method = "onPlayerUpdate", at = @At("RETURN"))
+    private void minebot$eyesOff(PlayerUpdateEvent event, CallbackInfo ci) {
+        if (event.getState() == EventState.PRE) {
+            MineBotClientBody.keepEyesOffFaces(minebot$hasTarget && minebot$blockInteract);
         }
     }
 

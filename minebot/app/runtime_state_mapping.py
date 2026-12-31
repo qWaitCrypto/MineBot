@@ -1,6 +1,6 @@
 """Row/record mapping, payload projection, and validation for runtime state.
 
-Extracted verbatim from ``app/runtime_state.py`` (framework §12 H2). This is
+Extracted verbatim from ``app/runtime_state.py``. This is
 the pure half of the control-plane store: nothing here touches a connection,
 a lock, or a transaction, so the shapes MineBot persists can be read and
 tested without the SQLite owner. ``RuntimeStateStore`` imports these back and
@@ -403,7 +403,20 @@ def _memory_from_row(row: sqlite3.Row) -> MemoryRecord:
         updated_at=str(row["updated_at"]),
         evidence_handles=_memory_evidence_handles(row),
         superseded_by=_memory_superseded_by(row),
+        occurrences=_memory_occurrences(row),
     )
+
+
+def _memory_occurrences(row: sqlite3.Row) -> int:
+    """Rows from a store opened before the column existed count once."""
+    try:
+        raw = row["occurrences"]
+    except (IndexError, KeyError):
+        return 1
+    try:
+        return max(1, int(raw))
+    except (TypeError, ValueError):
+        return 1
 
 
 def _normalized_evidence_handles(raw: object) -> tuple[str, ...]:
@@ -461,6 +474,7 @@ def _memory_payload(record: MemoryRecord, *, include_content: bool) -> dict[str,
         "region": None if record.region is None else list(record.region),
         "created_at": record.created_at,
         "updated_at": record.updated_at,
+        "occurrences": record.occurrences,
     }
     if include_content:
         payload["content"] = record.content
@@ -759,38 +773,6 @@ def _progress_epoch_from_row(row: sqlite3.Row) -> dict[str, object]:
     }
 
 
-def _exploration_coverage_from_row(row: sqlite3.Row) -> dict[str, object]:
-    center = _json_load(row["center_json"], default=[])
-    observations = _json_load(row["observations_json"], default=[])
-    negative_evidence = _json_load(row["negative_evidence_json"], default=[])
-    uncertainty = _json_load(row["uncertainty_json"], default=[])
-    if not isinstance(center, list) or len(center) != 3:
-        raise RuntimeStateError("stored exploration coverage center is corrupt")
-    if not isinstance(observations, list) or not all(isinstance(item, dict) for item in observations):
-        raise RuntimeStateError("stored exploration coverage observations are corrupt")
-    if not isinstance(negative_evidence, list) or not all(
-        isinstance(item, str) for item in negative_evidence
-    ):
-        raise RuntimeStateError("stored exploration negative evidence is corrupt")
-    if not isinstance(uncertainty, list) or not all(isinstance(item, dict) for item in uncertainty):
-        raise RuntimeStateError("stored exploration uncertainty is corrupt")
-    return {
-        "cursor": int(row["cursor"]),
-        "scope_key": str(row["scope_key"]),
-        "dimension": str(row["dimension"]),
-        "query_signature": str(row["query_signature"]),
-        "region_x": int(row["region_x"]),
-        "region_z": int(row["region_z"]),
-        "status": str(row["status"]),
-        "center": [int(value) for value in center],
-        "reason": str(row["reason"]),
-        "observations": [dict(item) for item in observations],
-        "negative_evidence": list(negative_evidence),
-        "uncertainty": [dict(item) for item in uncertainty],
-        "created_at": str(row["created_at"]),
-    }
-
-
 def _tool_observation_from_row(
     row: sqlite3.Row,
     *,
@@ -904,30 +886,6 @@ def _validated_string_tuple(
     return tuple(clean)
 
 
-def _validated_json_objects(
-    field_name: str,
-    values: object,
-    *,
-    max_items: int,
-) -> list[dict[str, object]]:
-    if not isinstance(values, (list, tuple)):
-        raise ValueError(f"{field_name} must be a list of objects")
-    if len(values) > max_items:
-        raise ValueError(f"{field_name} exceeds {max_items} items")
-    normalized: list[dict[str, object]] = []
-    for value in values:
-        if not isinstance(value, dict):
-            raise ValueError(f"{field_name} must contain only objects")
-        encoded = _json_dump(value)
-        if len(encoded.encode("utf-8")) > 16_384:
-            raise ValueError(f"{field_name} item exceeds 16384 bytes")
-        decoded = json.loads(encoded)
-        if not isinstance(decoded, dict):
-            raise ValueError(f"{field_name} must contain only objects")
-        normalized.append(decoded)
-    return normalized
-
-
 def _bounded_text(value: object, *, max_length: int) -> str:
     return " ".join(str(value or "").strip().split())[:max_length]
 
@@ -976,7 +934,6 @@ def _utc_now() -> str:
 
 
 def _utc_after(seconds: float) -> str:
-    from datetime import timedelta
 
     return (datetime.now(UTC) + timedelta(seconds=max(0.0, float(seconds)))).isoformat(
         timespec="milliseconds"

@@ -66,7 +66,21 @@ def test_the_model_never_reads_the_receipt():
 
 
 def test_a_change_the_server_has_not_confirmed_makes_the_receipt_incomplete():
-    # House run 2026-10-18: a clear ended on the client's view of the last
-    # break, before the server confirmed it; one of two cells had a receipt.
+    # A clear ended on the client's view of the last break, before the
+    # server confirmed it; not every cell had a receipt.
     receipt = _run(ReceiptIpc(frames=[[_edit(0, [0, 64, 0], "diorite", "air", "break")]], count=1, unconfirmed=1))
     assert receipt["complete"] is False and receipt["unconfirmed_edits"] == 1
+
+
+def test_interrupted_work_keeps_edits_in_the_world_that_was_actually_changed():
+    class Crossing(ReceiptIpc):
+        def command(self, objective, *, action_id, timeout_ms, on_progress):
+            result = super().command(objective, action_id=action_id, timeout_ms=timeout_ms, on_progress=on_progress)
+            return RealClientTerminal(action_id, "failed", "dimension_changed", {
+                **result.payload, "dimension": "minecraft:the_nether", "action_dimension": "minecraft:overworld"})
+
+    receipt = _run(Crossing(frames=[[_edit(0, [-5, 71, -6], "spruce_leaves", "air", "break")]], count=1,
+                            unconfirmed=1))
+    assert receipt["dimension"] == "minecraft:overworld"
+    assert receipt["edits"][0]["before"] == "spruce_leaves"
+    assert receipt["complete"] is False

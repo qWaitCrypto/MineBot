@@ -1,4 +1,4 @@
-"""Interactive R0 probe for the typed observer-control channel.
+"""Interactive probe for the typed observer-control channel.
 
 This is an isolated-test driver, not part of the Camera production package.
 It never accepts Minecraft commands and never prints its generated lease id.
@@ -23,7 +23,7 @@ PROTOCOL = "observer-control/1"
 
 
 class ProbeError(RuntimeError):
-    """Raised when the bridge rejects an R0 probe request."""
+    """Raised when the bridge rejects a probe request."""
 
 
 class ObserverControlProbe:

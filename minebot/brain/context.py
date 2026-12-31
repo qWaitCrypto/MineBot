@@ -1,17 +1,7 @@
-"""AgentContext — owned seam ③: goal single-ownership + state injection.
+"""Own the Agent goal and the latest observations for each turn.
 
-The SDK's Sessions manage conversation history; they do not own the goal, inject
-per-turn Body state, or re-inject the goal as context scrolls. Per
-``agent-loop.md`` §5 the goal must have exactly one textual owner, re-injected on
-a fixed cadence. ``AgentContext`` is that owner.
-
-This is the **thin** version (``agent-layer-architecture.md`` §10): the slot
-physically exists and is unit-testable. Sliding-window/summary depth and the
-exact re-injection cadence are deferred to the first long-running e2e (§12); the
-single-ownership contract is what must exist now so the stance-FSM, Skills, and
-memory/RAG slots are additive later (§8).
-
-Framework-agnostic: imports only ``minebot.contract``.
+AgentContext keeps the goal available as conversation history scrolls,
+collects Body observations and passes a snapshot to the context compiler.
 """
 
 from __future__ import annotations
@@ -20,6 +10,8 @@ from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
 import json
+import math
+import time
 
 from minebot.brain.context_compiler import (
     CompiledContext,
@@ -30,14 +22,14 @@ from minebot.brain.context_compiler import (
 from minebot.brain.modes import RuntimeProfile
 from minebot.contract import BodyState
 
-# Re-inject the goal every N model turns so it never scrolls out of the window.
-DEFAULT_GOAL_REINJECT_EVERY = 5
-
 # Marks a harness fact inside turn input, which the model receives as user-role text.
 HARNESS_FACT_PREFIX = "HARNESS_FACT: "
+TURN_INPUT_CHARS = 30_000
+"""One turn's folded input stays under the per-item cut (context_compaction.MAX_ITEM_CHARS), which keeps
+only the head: past it every fact queued after a large one would be lost whole."""
 
-# First line of a mounted Skill's message, and the one-line unmount message
-# (agent-skills-v2-20261105.md §2.1). Each is one user-role conversation item.
+# First line of a mounted Skill's message, and the one-line unmount message.
+# Each is one user-role conversation item.
 SKILL_MOUNTED_PREFIX = "SKILL_MOUNTED "
 SKILL_UNMOUNTED_PREFIX = "SKILL_UNMOUNTED "
 
@@ -66,10 +58,13 @@ class AgentContext:
 
     system_prompt: str
     goal_text: str
-    goal_reinject_every: int = DEFAULT_GOAL_REINJECT_EVERY
     language: str = "English"
     max_session_messages: int = 8
     _turn: int = 0
+    # When the goal text was given (epoch seconds): GOAL says its age, so text
+    # given hours ago is not read as the Body now.
+    goal_given_at: float | None = field(default_factory=time.time)
+    _first_goal_location: tuple[str, int, int, int] | None = field(default=None, repr=False)
     _last_state: BodyState | None = field(default=None, repr=False)
     _nearby_entities: tuple[Mapping[str, object], ...] = field(default=(), repr=False)
     _goal_facts: dict[str, object] | None = field(default=None, repr=False)
@@ -83,24 +78,44 @@ class AgentContext:
     _skill_catalog_revision: str | None = field(default=None, repr=False)
     _skill_descriptors: list[dict[str, object]] = field(default_factory=list, repr=False)
     _available_skills_rendered: str = field(default="", repr=False)
+    # The catalog the instructions show: taken at the first observation and again at each fold_skills.
+    _skills_shown: str | None = field(default=None, repr=False)
     _active_skills: list[dict[str, object]] = field(default_factory=list, repr=False)
+    _goal_followup: tuple[float, str] | None = field(default=None, repr=False)
+    _turns_after_followup: int = field(default=0, repr=False)
     _session_messages: list[tuple[str, str]] = field(default_factory=list, repr=False)
     _pending_turn_messages: list[tuple[str, str, str | None]] = field(default_factory=list, repr=False)
 
     # -- goal ownership -------------------------------------------------------
 
-    def set_goal(self, goal_text: str) -> None:
+    def set_goal(self, goal_text: str, *, given_at: float | None = None, fresh: bool = False) -> None:
         """Replace the goal. Re-injection cadence restarts so the new goal is
-        guaranteed to appear on the very next turn."""
+        guaranteed to appear on the very next turn. given_at (epoch seconds) is
+        when the goal was given; the same text set again keeps its time."""
+        if fresh or goal_text != self.goal_text:
+            self._first_goal_location = None
+            self._goal_followup = None
+            self._turns_after_followup = 0
+        if given_at is not None:
+            self.goal_given_at = given_at
+        elif fresh or goal_text != self.goal_text or self.goal_given_at is None:
+            self.goal_given_at = time.time()
         self.goal_text = goal_text
         self._turn = 0
 
-    def observe_user_message(self, text: str, *, sender: str | None = None) -> None:
+    def observe_user_message(
+        self, text: str, *, sender: str | None = None, followup: bool = False,
+    ) -> None:
         """Record user-visible session text for the context window."""
         clean = self._clean_text(text)
         if not clean:
             return
         clean_sender = self._clean_sender(sender)
+        # Only a direct follow-up on the current task. In-game chat has its
+        # own attribution and admission rules, including denied commands.
+        if followup and not clean_sender and self.goal_text.strip():
+            self._goal_followup = (time.time(), clean)
+            self._turns_after_followup = 0
         visible = f"{clean_sender}: {clean}" if clean_sender else clean
         self._append_session_message("user", visible)
         self._append_pending_turn_message("user", clean, clean_sender)
@@ -141,9 +156,14 @@ class AgentContext:
         return [text for role, text, _sender in self._pending_turn_messages if role == "item"]
 
     def observe_state(
-        self, state: BodyState, *, nearby_entities: Sequence[Mapping[str, object]] = (),
+        self, state: BodyState | None, *, nearby_entities: Sequence[Mapping[str, object]] = (),
     ) -> None:
-        """Record the latest authoritative Body state for per-turn injection."""
+        """Set the Body sample for per-request injection, or clear it when unavailable."""
+        # History of this session only. The first reliable sample may be late.
+        if (self._first_goal_location is None and self.goal_text.strip() and state is not None
+                and state.complete and not state.stale and not state.missing and state.dimension
+                and len(state.pos) == 3 and all(type(v) in (int, float) and math.isfinite(v) for v in state.pos)):
+            self._first_goal_location = (state.dimension, *map(math.floor, state.pos))
         self._last_state = state
         self._nearby_entities = tuple(deepcopy(entity) for entity in nearby_entities)
 
@@ -162,6 +182,24 @@ class AgentContext:
     def observe_resume(self, facts: dict[str, object]) -> None:
         """Inject one resume frame after a situational interruption."""
         self._resume_facts = dict(facts)
+
+    @property
+    def running_purpose(self) -> str:
+        """Public objective of the current running task, independent of event transport."""
+        task = (self._task_artifact or {}).get("task")
+        if not isinstance(task, dict) or task.get("status") != "running":
+            return ""
+        objective = str(task.get("goal") or "").strip()
+        return objective if objective == self.goal_text.strip() else ""
+
+    @property
+    def awaiting_completion_review(self) -> bool:
+        """The current goal has been submitted for verification, not yet accepted."""
+        artifact = self._task_artifact or {}
+        task, checkpoint = artifact.get("task"), artifact.get("checkpoint")
+        return (isinstance(task, dict) and task.get("status") == "waiting_event"
+                and str(task.get("goal") or "").strip() == self.goal_text.strip()
+                and isinstance(checkpoint, dict) and checkpoint.get("disposition") == "complete")
 
     def observe_task(self, artifact: dict[str, object] | None) -> None:
         """Inject the current persisted task artifact without owning its state."""
@@ -210,6 +248,8 @@ class AgentContext:
             json.dumps(descriptors, ensure_ascii=False, sort_keys=True)
         )
         self._available_skills_rendered = str(available_rendered).strip()
+        if self._skills_shown is None:
+            self._skills_shown = self._available_skills_rendered
         self._active_skills = json.loads(
             json.dumps(active, ensure_ascii=False, sort_keys=True)
         )
@@ -217,10 +257,31 @@ class AgentContext:
     def skill_preamble(self) -> str:
         """The Skill catalog for the instructions; never a Skill body.
 
-        A Skill in effect is mounted on a ladder item and enters the
-        conversation as its own message (agent-skills-v2-20261105.md §2.1).
+        It is the catalog as of the last fold, so a Skill written mid-session
+        leaves the cached instructions unchanged; skill_news says it until the
+        next fold. A Skill in effect is mounted on a ladder item and enters the
+        conversation as its own message.
         """
-        return self._available_skills_rendered
+        return self._skills_shown or ""
+
+    def fold_skills(self) -> None:
+        """Take the current catalog into the instructions; called where the cached prefix moves anyway."""
+        self._skills_shown = self._available_skills_rendered
+
+    def skill_news(self) -> str:
+        """The Skills written, changed or removed since the instructions' catalog was taken, for the live context."""
+        shown = (self._skills_shown or "").splitlines()[1:]
+        now = self._available_skills_rendered.splitlines()[1:]
+        changed = [line for line in now if line not in shown]
+        names = {_skill_line_name(line) for line in now}
+        gone = [name for name in map(_skill_line_name, shown) if name not in names]
+        if not changed and not gone:
+            return ""
+        lines = ["NEW SKILLS since this session's AVAILABLE_SKILLS list (a line here replaces the line of the "
+                 "same name there):", *changed]
+        if gone:
+            lines.append("No longer available: " + ", ".join(gone) + ".")
+        return "\n".join(lines)
 
     def session_messages(self) -> list[tuple[str, str]]:
         return list(self._session_messages)
@@ -342,7 +403,7 @@ class AgentContext:
             else self._user_input_line(text, sender=sender, prefixed=True)
             for role, text, sender in pending
         ]
-        return "\n".join(lines)
+        return "\n".join(_fit_lines(lines, TURN_INPUT_CHARS))
 
     def acknowledge_turn_input(self, count: int) -> None:
         """Consume the exact input snapshot accepted by a completed SDK run."""
@@ -358,11 +419,9 @@ class AgentContext:
 
     def begin_turn(self) -> int:
         self._turn += 1
+        if self._goal_followup is not None:
+            self._turns_after_followup += 1
         return self._turn
-
-    def should_reinject_goal(self) -> bool:
-        """True on the first turn and every Nth turn thereafter."""
-        return self._turn <= 1 or (self._turn - 1) % self.goal_reinject_every == 0
 
     def snapshot_facts(
         self,
@@ -371,10 +430,14 @@ class AgentContext:
         include_session_messages: bool = True,
         continuous_tools: bool = False,
     ) -> ContextFacts:
-        """Immutable snapshot of everything observed, for the F2 compiler."""
+        """Immutable snapshot of everything observed, for the context compiler."""
         return ContextFacts(
             continuous_tools=continuous_tools,
             goal_text=self.goal_text,
+            goal_given_at=self.goal_given_at,
+            first_goal_location=self._first_goal_location,
+            goal_followup=self._goal_followup,
+            turns_after_followup=self._turns_after_followup,
             goal_facts=self._goal_facts,
             turn=self._turn,
             language=self.language,
@@ -390,6 +453,7 @@ class AgentContext:
             nearby_entities=self._nearby_entities,
             profile=self._last_profile,
             resume_facts=self._resume_facts,
+            now=time.time(),
         )
 
     def compile(
@@ -401,7 +465,7 @@ class AgentContext:
         budget: ContextBudget | None = None,
         continuous_tools: bool = False,
     ) -> CompiledContext:
-        """Compile the turn preamble through the F2 section pipeline.
+        """Compile the turn preamble through the context section pipeline.
 
         The one-shot resume frame is consumed only when it was actually
         rendered, so a profile or budget that omits it cannot silently
@@ -428,10 +492,10 @@ class AgentContext:
     ) -> str:
         """The text prepended to a model turn: current goal + live session facts.
 
-        The goal line is always available in Phase 1. Cadence remains available
+        The goal line is always available. Cadence remains available
         as metadata for future compression policy, but SDK dynamic-instructions
         callback cadence must never hide the goal from the model. Delegates to
-        the F2 compiler's ``full`` profile (golden-locked byte compatibility).
+        the context compiler's ``full`` profile (golden-locked byte compatibility).
         """
         return self.compile(
             "full",
@@ -471,9 +535,29 @@ class AgentContext:
             return f"MINECRAFT_CHAT: {payload}"
         return f"USER_MESSAGE: {text}" if prefixed else text
 
+def _fit_lines(lines: list[str], limit: int) -> list[str]:
+    """Every line keeps its head; past the limit the longest lines give up their tails first, so none is lost."""
+    remaining, left = limit - (len(lines) - 1), len(lines)
+    if sum(map(len, lines)) <= remaining:
+        return lines
+    for size in sorted(map(len, lines)):
+        share = remaining // left
+        if size > share:
+            break
+        remaining, left = remaining - size, left - 1
+    keep = max(0, share - 80)
+    return [line if len(line) <= share
+            else f"{line[:keep]} ...[{len(line) - keep} characters of this fact cut to fit the turn]"
+            for line in lines]
+
+
+def _skill_line_name(line: str) -> str:
+    """The Skill name of a catalog line ('- name: description')."""
+    return line.removeprefix("- ").split(":", 1)[0].strip()
+
+
 __all__ = [
     "AgentContext",
-    "DEFAULT_GOAL_REINJECT_EVERY",
     "HARNESS_FACT_PREFIX",
     "SKILL_MOUNTED_PREFIX",
     "SKILL_UNMOUNTED_PREFIX",

@@ -13,9 +13,12 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
+from openai import APITimeoutError
 from httpx import TransportError
 
+from minebot.app.context_compaction import single_delivery
 from minebot.app.conversation import model_input_chars
+from minebot.app.prompt_cache import instructions_after_input
 from minebot.app.responses_observation import RequestObservation, context_sizes, current_observation, fingerprint
 
 
@@ -34,13 +37,29 @@ class ResponsesTransportError(TimeoutError):
     """The response stream was lost; session-owned tool work remains valid."""
 
 
+def _usage_fields(usage: Any) -> dict[str, int | None]:
+    """Flatten provider usage for the per-request llm trace.
+
+    Missing provider fields remain ``None``.  The evaluator can distinguish
+    an unavailable count from a real zero without estimating from context
+    length.
+    """
+    if not isinstance(usage, dict):
+        return {"input_tokens": None, "cached_input_tokens": None, "output_tokens": None}
+    details = usage.get("input_tokens_details") or {}
+    return {
+        "input_tokens": usage.get("input_tokens") if type(usage.get("input_tokens")) is int else None,
+        "cached_input_tokens": details.get("cached_tokens") if type(details.get("cached_tokens")) is int else None,
+        "output_tokens": usage.get("output_tokens") if type(usage.get("output_tokens")) is int else None,
+    }
+
+
 @dataclass
 class PendingCall:
     call_id: str
     name: str
     arguments: str
     task: asyncio.Task[dict[str, Any]]
-    mutating: bool
     asynchronous: bool
     delivered: bool = False
     namespace: str | None = None
@@ -50,15 +69,19 @@ class PendingCall:
 class ResponsesResult:
     final_output: str
     response_id: str | None
+    unanswered: bool = False
 
 
 class _HttpResponsesConnection:
     """Read native SSE events; retain full history for stateless continuation."""
 
     def __init__(self, client: Any, emit: Callable[..., None] = lambda *a, **kw: None,
-                 *, context_mode: str = "native", compact_threshold: int = 128_000) -> None:
+                 *, context_mode: str = "native", compact_threshold: int = 150_000,
+                 compacted: Callable[[], Awaitable[str]] | None = None, compare_cache: bool = False) -> None:
         self.client = client
         self.emit = emit
+        # Called once a summary replaced the history; returns the instructions to send from then on.
+        self.compacted = compacted
         self.history: list[dict[str, Any]] = []
         self.events: asyncio.Queue[dict[str, Any] | Exception] = asyncio.Queue()
         self.request: asyncio.Task | None = None
@@ -66,8 +89,12 @@ class _HttpResponsesConnection:
         self.context_mode, self.compact_threshold = context_mode, compact_threshold
         self._usage_offset = 0
         self._previous_prefix = None
+        self._compare_cache = compare_cache
+        self._comparison_id: str | None = None
         self._previous_input: list[str] = []
-        self._last_snapshot: str | None = None
+        # id(item) -> (item, hash, chars): history items never change once sent,
+        # so each is hashed and measured once (_item_facts).
+        self._item_cache: dict[int, tuple[Any, str, int]] = {}
 
     async def _settle_stream(self):
         if self.request is None:
@@ -97,7 +124,6 @@ class _HttpResponsesConnection:
             "Preserve player goals, additions and constraints, current short plan, exact useful coordinates and entity IDs, "
             "verified work, materials, unresolved blockers, failed approaches and why they failed. "
             "Keep historical observations distinct from current facts. Preserve any player cancellation. "
-            "The latest CURRENT_CONTEXT is authoritative for the current goal, plan and Body state. "
             "Omit repetitive polling, superseded state and internal bookkeeping. Return only a concise continuation summary."
         )
         obs = RequestObservation(self.emit)
@@ -126,13 +152,10 @@ class _HttpResponsesConnection:
                 obs.record("responses_compaction_failed", status=(response or {}).get("status"),
                            details=reason, usage=(response or {}).get("usage"))
                 raise ResponsesProtocolError(f"Context summarization did not complete: {reason or 'missing summary/terminal'}")
-            # Keep every original player message plus the latest live state.
-            # User constraints are not left to a lossy summary alone.
+            # Keep every original player message: user constraints are not left
+            # to a lossy summary alone. The live tail follows the summary.
             users = [i for i in inputs if i.get("role") == "user"]
-            snapshot = next((i for i in reversed(inputs) if _is_snapshot(i)), None)
             compacted = users + [{"role": "developer", "content": "CONVERSATION_SUMMARY (historical):\n" + summary}]
-            if snapshot:
-                compacted.append(snapshot)
             obs.record("responses_compaction_finished", mode="summary", before_items=len(inputs),
                        after_items=len(compacted), usage=response.get("usage"),
                        after_sizes=context_sizes({**payload, "input": compacted}))
@@ -155,7 +178,7 @@ class _HttpResponsesConnection:
         while not self.events.empty():
             self.events.get_nowait()
 
-    async def send_raw(self, raw: str) -> None:
+    async def send_raw(self, raw: str) -> list[dict[str, Any]]:
         payload = json.loads(raw)
         if payload.pop("type") != "response.create":
             raise ResponsesProtocolError("HTTP Responses does not support native mid-turn steering")
@@ -166,25 +189,52 @@ class _HttpResponsesConnection:
             inputs = [{"role": "user", "content": inputs}]
         returned = {i["call_id"] for i in self.history if i.get("type") == "function_call_output"}
         inputs = [i for i in inputs if i.get("type") != "function_call_output" or i["call_id"] not in returned]
+        # CURRENT_CONTEXT and the radar are one live tail: sent after the
+        # conversation on every request, replaced by the next, never kept in it.
         snapshot = payload.pop("_current_context", "")
-        if snapshot and snapshot != self._last_snapshot:
-            inputs.append({"role": "developer", "content": "CURRENT_CONTEXT:\n" + snapshot})
-        full_input = self.history + inputs
+        radar = payload.pop("_live_context_suffix", "")
+        history = self.history + inputs
         counted_at = time.monotonic()
-        sizes = await asyncio.to_thread(context_sizes, {**payload, "input": full_input})
+        sizes = await asyncio.to_thread(context_sizes, {**payload, "input": history})
         self.emit("responses_context_counted", elapsed_s=round(time.monotonic() - counted_at, 3),
                   estimates=sizes, usage_offset=self._usage_offset)
         rendered_estimate = max(0, sum(sizes[k] for k in ("instructions", "tools", "visible_input")) + self._usage_offset)
         if self.context_mode == "summary" and self.compact_threshold and rendered_estimate >= self.compact_threshold:
-            full_input = await self._summarize(payload, full_input)
-            sizes = context_sizes({**payload, "input": full_input})
+            summarized = await self._summarize(payload, history)
+            if summarized is not history and self.compacted is not None:
+                # The prefix moves with this request anyway; the instructions may change with it.
+                payload["instructions"] = await self.compacted()
+            history = summarized
+            sizes = context_sizes({**payload, "input": history})
             rendered_estimate = sum(sizes[k] for k in ("instructions", "tools", "visible_input"))
-        prefix = fingerprint([payload.get("instructions"), payload.get("tools"), payload.get("model")])
+        full_input = history
+        if radar and payload.get("context_management"):
+            # An opaque server compaction can summarize every input item. Run
+            # it once the normal threshold is in reach, without the radar.
+            if rendered_estimate + 250 >= self.compact_threshold:
+                radar = ""
+            else:
+                payload.pop("context_management")
+        live = "\n".join(part for part in (snapshot, radar) if part)
+        if live:
+            full_input = [*history, {"role": "developer", "content": "CURRENT_CONTEXT:\n" + live}]
+        full_input = await asyncio.to_thread(single_delivery, full_input)
+        # Inline after compaction has refreshed the rules. Never persist this
+        # head in history or pass it to the conversation summarizer.
+        rules = payload.get("instructions")
+        inline = bool(rules) and instructions_after_input(payload.get("model", ""))
+        if inline:
+            full_input = [{"role": "developer", "content": payload.pop("instructions")}, *full_input]
+        if live or inline:
+            wire_sizes = await asyncio.to_thread(context_sizes, {**payload, "input": full_input})
+            rendered_estimate += sum(wire_sizes[k] - sizes[k] for k in ("visible_input", "instructions"))
+            sizes = wire_sizes
+        # Hashing every input item serializes the whole request; off the loop, as context_sizes above.
+        prefix, signatures, input_chars = await asyncio.to_thread(self._item_facts, payload, full_input, rules)
         # This route actually needs a stable routing key: replay controls
         # without it reported zero cache hits; the same prefix with it reused
         # over 90% of input. An explicitly configured accounting key wins.
         payload.setdefault("prompt_cache_key", "minebot-" + prefix)
-        signatures = [fingerprint(i) for i in full_input]
         shared = 0
         if prefix == self._previous_prefix:
             for old, new in zip(self._previous_input, signatures):
@@ -192,19 +242,41 @@ class _HttpResponsesConnection:
                     break
                 shared += 1
         obs = RequestObservation(self.emit)
-        self.context_usage = {"history_chars": model_input_chars(full_input),
-                              "input_chars": model_input_chars(full_input), "context_estimates": sizes,
+        self.emit("live_tail", route="responses", chars=len(full_input[-1]["content"]) if live else 0)
+        self.context_usage = {"history_chars": input_chars,
+                              "input_chars": input_chars, "context_estimates": sizes,
                               "rendered_estimate": rendered_estimate, "context_mode": self.context_mode,
                               "compact_threshold": self.compact_threshold, "request_key": obs.request_key,
+                              "instructions_in_input": inline,
                               "static_prefix_hash": prefix, "static_prefix_reused": prefix == self._previous_prefix,
                               "shared_prefix_items": shared, "cache_key_hash": fingerprint(payload["prompt_cache_key"])}
         self._previous_prefix, self._previous_input = prefix, signatures
+        # Comparison requests diagnostics only. HTTP history stays stateless.
+        if self._compare_cache and self._comparison_id:
+            extra = payload.setdefault("extra_body", {})
+            options = extra.setdefault("prompt_cache_options", {})
+            options.setdefault("comparison_response_id", self._comparison_id)
         payload.update(input=full_input, store=False, stream=True)
         payload["include"] = list(dict.fromkeys(payload.get("include", []) + ["reasoning.encrypted_content"]))
-        self.history = list(full_input)
-        if snapshot:
-            self._last_snapshot = snapshot
+        self.history = list(history)
         self.request = asyncio.create_task(self._stream(payload, obs))
+        return full_input
+
+    def _item_facts(self, payload: dict[str, Any], items: list[Any], rules: str | None) -> tuple[str, list[str], int]:
+        """The static prefix hash, one hash per input item and the input's characters; only items not
+        seen in the last request are serialized."""
+        fresh: dict[int, tuple[Any, str, int]] = {}
+        signatures, chars = [], 0
+        for item in items:
+            hit = self._item_cache.get(id(item))
+            if hit is None or hit[0] is not item:
+                hit = (item, fingerprint(item), model_input_chars([item]))
+            fresh[id(item)] = hit
+            signatures.append(hit[1])
+            chars += hit[2]
+        self._item_cache = fresh
+        prefix = fingerprint([rules, payload.get("tools"), payload.get("model")])
+        return prefix, signatures, chars
 
     async def _stream(self, payload: dict[str, Any], observation: RequestObservation | None = None) -> None:
         output_start = len(self.history)
@@ -249,6 +321,10 @@ class _HttpResponsesConnection:
                                 output.append(item)
                         self.history[output_start:] = output
                         if event["type"] == "response.completed":
+                            diagnostics = event["response"].get("prompt_cache_diagnostics") or {}
+                            if diagnostics.get("type") == "unavailable":
+                                self._compare_cache = False
+                            self._comparison_id = event["response"].get("id")
                             self._prune_compacted_history()
                     self.events.put_nowait(event)
                     terminal = is_terminal
@@ -259,11 +335,13 @@ class _HttpResponsesConnection:
                 raise ResponsesTransportError("HTTP Responses stream ended without a terminal event")
         except asyncio.CancelledError:
             raise
-        except (OSError, TransportError) as exc:
+        except (OSError, TransportError, APITimeoutError) as exc:
             if terminal:
                 return  # A failed tail cleanup cannot revoke a received terminal.
+            # Streaming SDKs can wrap the socket error after the headers arrive.
+            cause = exc.__cause__ if isinstance(exc, APITimeoutError) and exc.__cause__ else exc
             error = ResponsesTransportError(
-                f"HTTP Responses stream interrupted ({type(exc).__name__}, last_event={last_event}): {exc}")
+                f"HTTP Responses stream interrupted ({type(cause).__name__}, last_event={last_event}): {exc}")
             error.__cause__ = exc
             self.events.put_nowait(error)
         except Exception as exc:
@@ -287,7 +365,6 @@ class _HttpResponsesConnection:
             before = len(self.history)
             del self.history[:latest]
             self._usage_offset = 0
-            self._last_snapshot = None
             self.emit("responses_history_compacted", mode="native", before_items=before,
                       after_items=len(self.history), removed_items=latest,
                       remaining_sizes=context_sizes({"input": self.history}))
@@ -300,8 +377,13 @@ class _HttpResponsesConnection:
         return json.dumps(event, ensure_ascii=False).encode()
 
 
-def _is_snapshot(item: dict) -> bool:
-    return item.get("role") == "developer" and str(item.get("content", "")).startswith("CURRENT_CONTEXT:\n")
+@dataclass(frozen=True)
+class RequestTail:
+    """One snapshot and its acknowledgement, outside serialized provider data."""
+    text: str
+    radar: str
+    confirm: Callable[[], None]
+    created: Callable[[list[Any]], None] | None = None
 
 
 class ResponsesKernel:
@@ -321,17 +403,27 @@ class ResponsesKernel:
         proxy: str | None = None,
         transport: str = "websocket",
         tool_namespace: str | None = None,
-        context: Callable[[], Awaitable[str]] | None = None,
-        is_mutating: Callable[[str], bool] | None = None,
+        context: Callable[[], Awaitable[str | tuple[str, str] | RequestTail]] | None = None,
+        effort: Callable[[], str] | None = None,
+        on_compacted: Callable[[], None] = lambda: None,
+        on_response: Callable[[list[Any]], None] = lambda items: None,
+        on_reply: Callable[[bool, int], None] = lambda silent, tokens: None,
     ) -> None:
         self.client, self.model = client, model
         self.tools, self.instructions, self.invoke = tools, instructions, invoke
         self.emit, self.speak = emit, speak
         self.settings = dict(settings or {})
+        self.compare_cache = self.settings.pop("_compare_cache", False)
         self.context_mode = self.settings.pop("_context_mode", "native")
-        self.compact_threshold = self.settings.pop("_compact_threshold", 128_000)
+        self.compact_threshold = self.settings.pop("_compact_threshold", 150_000)
         self.context = context
-        self.is_mutating = is_mutating
+        # Called where the conversation's start moves (a compaction, a reset), before the next instructions are read.
+        self.on_compacted = on_compacted
+        self.on_response = on_response
+        self.on_reply = on_reply
+        self._unanswered = False
+        # Each request's reasoning effort, picked as it is sent (effort_routing.EffortRouter.request).
+        self.effort = effort
         self.request_timeout_s = request_timeout_s
         self.needs_work = needs_work
         self.proxy = proxy
@@ -341,6 +433,8 @@ class ResponsesKernel:
         self.tool_namespace = tool_namespace
         self._request_started_at = 0.0
         self.calls: dict[str, PendingCall] = {}
+        # The calls of the latest response, in the order they came.
+        self.response_calls: list[str] = []
         self.previous_response_id: str | None = None
         self._connection: Any = None
         self._manager: Any = None
@@ -353,9 +447,9 @@ class ResponsesKernel:
         self._running = False
         self._halted = False
         self._submitted_calls: list[str] = []
+        self._submitted_inputs: list[dict[str, Any]] = []
+        self._request_tail: RequestTail | None = None
         self._queued_inputs: list[str] = []
-        self._facts: list[dict[str, Any]] = []
-        self._fact_wake = asyncio.Event()
 
     def halt(self) -> None:
         self._halted = True
@@ -372,66 +466,83 @@ class ResponsesKernel:
         """Whether a reader loop currently owns this kernel."""
         return self._running
 
-    @property
-    def has_facts(self) -> bool:
-        """Whether an execution fact is waiting for the next request."""
-        return bool(self._facts)
-
     def steer(self, text: str) -> None:
         self._messages.put_nowait(text)
-
-    def notify_fact(self, fact: dict[str, Any]) -> None:
-        """Execution evidence; distinct from a user command and a tool's final output."""
-        self._facts.append(dict(fact))
-        self._fact_wake.set()
 
     async def _connect(self) -> None:
         if self._connection is None:
             # Reconnecting would lose accepted steering held by the server.
             if self.transport == "http":
                 self._manager = _HttpResponsesConnection(self.client, self.emit,
-                    context_mode=self.context_mode, compact_threshold=self.compact_threshold)
+                    context_mode=self.context_mode, compact_threshold=self.compact_threshold,
+                    compacted=self._compacted_instructions, compare_cache=self.compare_cache)
             else:
                 options = {"proxy": self.proxy} if self.proxy else {}
                 self._manager = self.client.responses.connect(max_retries=0, websocket_connection_options=options)
             self._connection = await self._manager.__aenter__()
 
-    async def _send(self, event: dict[str, Any]) -> None:
-        await self._connection.send_raw(json.dumps(event, ensure_ascii=False))
+    async def _compacted_instructions(self) -> str:
+        self.on_compacted()
+        return await self.instructions()
+
+    async def _send(self, event: dict[str, Any]) -> Any:
+        return await self._connection.send_raw(json.dumps(event, ensure_ascii=False))
 
     async def _create(self, inputs: list[dict[str, Any]]) -> None:
         prepared_at = time.monotonic()
         instructions = await self.instructions()
-        snapshot = await self.context() if self.context else ""
+        context = await self.context() if self.context else ""
+        if isinstance(context, RequestTail):
+            snapshot, radar = context.text, context.radar
+        else:
+            snapshot, radar = context if isinstance(context, tuple) else (context, "")
         tools = self.tools()
         if self.tool_namespace and tools:
             tools = [{"type": "namespace", "name": self.tool_namespace,
                       "description": "Minecraft observations, actions and current task controls.", "tools": tools}]
-        pending = [{"call_id": c.call_id, "tool": c.name, "done": c.task.done()} for c in self.pending]
-        if pending:
-            if self.context:
-                snapshot += "\nRUNNING_TOOLS: " + json.dumps(pending, ensure_ascii=False)
-            else:
-                instructions += "\nRUNNING_TOOLS: " + json.dumps(pending, ensure_ascii=False)
         event = {
             "type": "response.create", "model": self.model,
             "instructions": instructions, "tools": tools,
             "input": inputs, "store": True, **self.settings,
         }
+        if self._unanswered and "max_output_tokens" in event:
+            # Routes without output caps deliberately omit this field.
+            from minebot.app.effort_routing import RECOVERY_OUTPUT_LIMIT
+            event["max_output_tokens"] = min(event["max_output_tokens"], RECOVERY_OUTPUT_LIMIT)
+        request_effort = self.effort() if self.effort is not None else None
+        self._request_effort = request_effort
+        if request_effort is not None:
+            event["reasoning"] = {**(event.get("reasoning") or {}), "effort": request_effort}
         if any(not call.task.done() for call in self.pending):
-            # Don't request compaction while a previous physical action still
-            # owes its native result. The next settled request can compact.
+            # Don't request compaction while an earlier call still owes its
+            # output. The next settled request can compact.
             event.pop("context_management", None)
         if self.previous_response_id:
             event["previous_response_id"] = self.previous_response_id
         if self.transport == "http":
+            # The connection joins both into the one live tail of the request.
             event["_current_context"] = snapshot
-        elif snapshot:
-            event["input"] = [*inputs, {"role": "developer", "content": "CURRENT_CONTEXT:\n" + snapshot}]
+            if radar:
+                event["_live_context_suffix"] = radar
+        else:
+            # Chained WebSocket responses inherit all input through the server's
+            # previous_response_id: a tail sent here stays in the chain, so the
+            # radar, which no later request needs, is not sent on this transport.
+            if snapshot:
+                event["input"] = await asyncio.to_thread(
+                    single_delivery, [*inputs, {"role": "developer", "content": "CURRENT_CONTEXT:\n" + snapshot}])
+            self.emit("live_tail", route="responses_websocket",
+                      chars=len("CURRENT_CONTEXT:\n" + snapshot) if snapshot else 0)
         self.emit("responses_prepare", elapsed_s=round(time.monotonic() - prepared_at, 3),
                   instruction_chars=len(instructions), snapshot_chars=len(snapshot), tool_count=len(tools))
         self._request_started_at = time.monotonic()
-        await self._send(event)
+        self.emit("llm_start", effort=request_effort, input_tokens=None,
+                  cached_input_tokens=None, output_tokens=None,
+                  input_count=len(inputs), has_system_prompt=bool(instructions))
+        sent = await self._send(event)
+        self._request_tail = context if isinstance(context, RequestTail) and snapshot else None
+        # HTTP may compact or remove duplicate items between preparation and send.
+        self._submitted_inputs = sent if self.transport == "http" and isinstance(sent, list) else event["input"]
         self._submitted_calls = [item["call_id"] for item in inputs if item.get("type") == "function_call_output"]
         self._active = True
         self._active_response_id = None
@@ -451,7 +562,7 @@ class ResponsesKernel:
                     "metrics": {"error_type": type(exc).__name__, "message": str(exc)[:400]}}
 
     def _dispatch(self, item: dict[str, Any]) -> None:
-        if item.get("type") != "function_call":
+        if item.get("type") != "function_call" or item.get("status") == "incomplete":
             return
         call_id, name = item["call_id"], item["name"]
         namespace = item.get("namespace")
@@ -462,19 +573,15 @@ class ResponsesKernel:
                 raise ResponsesProtocolError("Conflicting duplicate function call: " + call_id)
             return
         definitions = {tool["name"]: tool for tool in self.tools()}
-        mutating = self.is_mutating(name) if self.is_mutating else bool(definitions.get(name, {}).get("async"))
-        writer = next((c for c in self.pending if c.mutating and not c.task.done()), None)
         if self._halted:
             job = self._constant({"success": False, "reason": "cancelled", "canRetry": False})
         elif name not in definitions or namespace not in {None, self.tool_namespace}:
             job = self._constant({"success": False, "reason": "unknown_or_disabled_tool", "tool": name})
-        elif mutating and writer:
-            job = self._constant({"success": False, "reason": "owner_busy", "canRetry": True,
-                                  "metrics": {"call_id": writer.call_id, "tool": writer.name}})
         else:
             job = self._invoke(name, arguments, call_id)
         asynchronous = bool(item.get("async", False))
-        self.calls[call_id] = PendingCall(call_id, name, arguments, asyncio.create_task(job), mutating, asynchronous)
+        self.calls[call_id] = PendingCall(call_id, name, arguments, asyncio.create_task(job), asynchronous)
+        self.response_calls.append(call_id)
         self.calls[call_id].namespace = namespace
         self.emit("responses_tool_started", tool=name, tool_call_id=call_id, asynchronous=asynchronous)
 
@@ -501,9 +608,10 @@ class ResponsesKernel:
         if self._running:
             raise RuntimeError("Responses kernel already running")
         self._running = True
-        reader = message = fact_wait = None
+        reader = message = None
         final_text, response_count = "", 0
         compactions = 0
+        answered = False
         queued = self._queued_inputs
         if text:
             queued.append(text)
@@ -514,7 +622,6 @@ class ResponsesKernel:
                     self._dispatch(item)
             reader = asyncio.create_task(self._connection.recv_bytes())
             message = asyncio.create_task(self._messages.get())
-            fact_wait = asyncio.create_task(self._fact_wake.wait())
             while True:
                 # Reader is checked first below: a response.created queued on
                 # the wire must be seen before deciding where to steer input.
@@ -524,8 +631,6 @@ class ResponsesKernel:
                     inputs = [] if sync_waiting else [{"type": "function_call_output", "call_id": c.call_id,
                                "output": json.dumps(c.task.result(), ensure_ascii=False)} for c in ready]
                     if not sync_waiting:
-                        inputs.extend({"role": "developer", "content": "EXECUTION_FACT: " + json.dumps(value, ensure_ascii=False)}
-                                      for value in self._facts)
                         inputs.extend({"role": "user", "content": value} for value in queued)
                     if inputs:
                         if max_responses is not None and response_count >= max_responses:
@@ -533,13 +638,15 @@ class ResponsesKernel:
                         await self._create(inputs)
                         response_count += 1
                         queued.clear()
-                        self._facts.clear()
                     elif not self.pending and self._messages.empty() and not message.done():
                         if self.needs_work():
-                            queued.append("The current goal is still active. Continue executing it, or use finish_task with the actual result or concrete blocker.")
+                            if self._unanswered and response_count:
+                                # Give the session its normal bounded retry path, never a busy continue loop.
+                                return ResponsesResult(final_text, self.previous_response_id, unanswered=True)
+                            queued.append("The current goal is still active. Continue from the latest observations.")
                             continue
                         return ResponsesResult(final_text, self.previous_response_id)
-                futures = {reader, message, fact_wait, *(c.task for c in self.pending if not c.task.done())}
+                futures = {reader, message, *(c.task for c in self.pending if not c.task.done())}
                 # HTTPX measures actual read inactivity, including SSE comments
                 # filtered by the SDK. An event deadline would kill a healthy
                 # stream while the server is reasoning or compacting history.
@@ -548,15 +655,18 @@ class ResponsesKernel:
                                             and (self._active or self._auto_successor) else None)
                 if not done:
                     raise ResponsesTransportError(f"Timed out waiting for a Responses {self.transport} event")
-                if fact_wait in done:
-                    self._fact_wake.clear()
-                    fact_wait = asyncio.create_task(self._fact_wake.wait())
                 if reader in done:
                     event = json.loads(reader.result())
                     reader = asyncio.create_task(self._connection.recv_bytes())
                     kind = event.get("type")
                     if kind == "response.created":
+                        if self._request_tail and self._request_tail.created:
+                            self._request_tail.created(self._submitted_inputs)
+                        self.on_response(self._submitted_inputs)
+                        self._submitted_inputs = []
                         compactions = 0
+                        self.response_calls = []
+                        answered = False
                         self.emit("responses_created", response_model=event["response"].get("model"),
                                   request_key=getattr(self._connection, "context_usage", {}).get("request_key"),
                                   latency_s=round(time.monotonic() - self._request_started_at, 3))
@@ -574,34 +684,64 @@ class ResponsesKernel:
                                 self._steering.append(value)
                             queued.clear()
                     elif kind == "response.output_item.done":
-                        compactions += event["item"].get("type") == "compaction"
-                        final_text = self._observe_item(event["item"]) or final_text
+                        if event["item"].get("type") == "compaction":
+                            compactions += 1
+                            self.on_compacted()
+                        text_out = self._observe_item(event["item"])
+                        answered |= bool(text_out)
+                        final_text = text_out or final_text
                     elif kind == "response.steer.accepted":
                         self._auto_successor = True
                         if self._steering:
-                            self._steering.pop(0)
+                            self._submitted_inputs.append({'content': self._steering.pop(0)})
                         self.emit("responses_steer_accepted", response_id=self.previous_response_id)
                     elif kind == "response.steer.pending":
                         self._auto_successor = False
                         self.emit("responses_steer_pending", response_id=self.previous_response_id)
                     elif kind in {"response.completed", "response.incomplete", "response.failed"}:
                         response = event["response"]
+                        if self.transport == "websocket" and response["id"] != self._active_response_id:
+                            # A late terminal cannot close or acknowledge a newer request.
+                            continue
+                        tail, self._request_tail = self._request_tail, None
+                        if tail and response["id"] == self._active_response_id and kind != "response.failed":
+                            tail.confirm()
                         self.previous_response_id = response["id"]
                         self._active = False
                         self._active_response_id = None
                         for item in response.get("output", []):
-                            final_text = self._observe_item(item) or final_text
+                            text_out = self._observe_item(item)
+                            answered |= bool(text_out)
+                            final_text = text_out or final_text
                         reason = (response.get("incomplete_details") or {}).get("reason")
+                        usage = response.get("usage")
+                        fields = _usage_fields(usage)
+                        self.emit("llm_end", effort=getattr(self, "_request_effort", None), **fields,
+                                  response_type="responses")
+                        if isinstance(usage, dict):
+                            self.emit("model_usage", effort=getattr(self, "_request_effort", None),
+                                      usage=usage, cache_read_ratio=(
+                                          fields["cached_input_tokens"] / fields["input_tokens"]
+                                          if fields["cached_input_tokens"] is not None and fields["input_tokens"] else 0.0))
                         self.emit("responses_terminal", response_id=self.previous_response_id, reason=reason,
                                   error_code=(response.get("error") or {}).get("code"),
                                   status=response.get("status"), response_model=response.get("model"),
-                                  usage=response.get("usage"),
+                                  usage=usage, prompt_cache_diagnostics=response.get("prompt_cache_diagnostics"),
                                   compactions=max(compactions, sum(item.get("type") == "compaction" for item in response.get("output", []))),
                                   elapsed_s=round(time.monotonic() - self._request_started_at, 3),
                                   request_key=getattr(self._connection, "context_usage", {}).get("request_key"),
                                   cache_read_ratio=((response.get("usage") or {}).get("input_tokens_details", {}).get("cached_tokens", 0)
                                                     / max(1, (response.get("usage") or {}).get("input_tokens", 0))))
-                        if kind == "response.failed" or (kind == "response.incomplete" and reason != "steered"):
+                        silent = (not answered and not self.response_calls and not self.pending
+                                  and not self._auto_successor and self.needs_work())
+                        if kind == "response.completed" or (
+                                kind == "response.incomplete" and reason == "max_output_tokens" and silent):
+                            self._unanswered = silent
+                            self.on_reply(silent, fields["output_tokens"] or 0)
+                            if silent:
+                                self.emit("model_response_incomplete", reason=reason or "empty",
+                                          output_tokens=fields["output_tokens"])
+                        elif kind == "response.failed" or (kind == "response.incomplete" and reason != "steered"):
                             error = response.get("error") or {}
                             if error.get("code") in _RETRYABLE_RESPONSE_ERROR_CODES:
                                 raise ResponsesTransportError(f"{kind}: {error}")
@@ -627,12 +767,13 @@ class ResponsesKernel:
                     await self._manager.__aexit__(None, None, None)
                 self._active = False
                 self._active_response_id = None
+                self._request_tail = None
                 self._submitted_calls.clear()
             raise
         finally:
             self._running = False
             # Tool tasks intentionally survive model cancellation/failure.
-            for future in (reader, message, fact_wait):
+            for future in (reader, message):
                 if future is not None:
                     if future is message and future.done() and not future.cancelled():
                         queued.append(future.result())
@@ -644,6 +785,7 @@ class ResponsesKernel:
             await self._manager.__aexit__(None, None, None)
             self._connection = self._manager = None
         self._active = self._auto_successor = False
+        self._request_tail = None
         self._active_response_id = None
         if self._steering:
             self.emit("responses_steering_unconfirmed", count=len(self._steering))
@@ -657,7 +799,9 @@ class ResponsesKernel:
         self.calls.clear()
         self._submitted_calls.clear()
         self.previous_response_id = None
+        self.on_compacted()
         self._spoken_items.clear()
+        self._unanswered = False
         self._queued_inputs.clear()
         while not self._messages.empty():
             self._messages.get_nowait()

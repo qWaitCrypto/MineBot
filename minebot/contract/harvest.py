@@ -105,3 +105,9 @@ def _normalize_tier(tier: str) -> str | None:
 
 def _plain_name(item: str) -> str:
     return str(item).removeprefix("minecraft:").strip().lower()
+
+def blocks_held(counts, names) -> int:
+    """How many of the named blocks an inventory (item -> count) holds."""
+    wanted = {str(item).removeprefix("minecraft:") for item in names}
+    return sum(count for item, count in counts.items()
+               if str(item).removeprefix("minecraft:") in wanted and isinstance(count, (int, float)))

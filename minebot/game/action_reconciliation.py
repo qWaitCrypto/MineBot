@@ -13,6 +13,7 @@ from enum import StrEnum
 from typing import Any
 
 from minebot.contract import Action, Event, Position
+from minebot.contract.block_products import placed_block_matches
 
 
 class ActionReconciliationStatus(StrEnum):
@@ -140,7 +141,8 @@ def classify_authoritative_block(
     if action.name == "placeBlock":
         if not target or not expected or expected == "unknown":
             return ActionReconciliation(ActionReconciliationStatus.UNKNOWN, evidence)
-        if current == expected:
+        # Put on a wall, a torch stands as wall_torch, a sign as oak_wall_sign: still the item placed.
+        if placed_block_matches(current, expected):
             evidence["success_fact"] = "target_matches_placed_type"
             return ActionReconciliation(ActionReconciliationStatus.APPLIED, evidence)
         if current in _CLEAR_BLOCKS:

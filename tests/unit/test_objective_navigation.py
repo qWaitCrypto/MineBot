@@ -8,10 +8,9 @@ from minebot.body.navigation import (
     NavigationRunConfig,
     SERVER_GOAL_SET_LIMIT,
     aquatic_navigation_config,
-    governed_mobility_navigation_config,
 )
 from minebot.body.objective_navigation import ObjectiveNavigationTransactions
-from minebot.contract import Action, BodyState, BreakContext, Event, PerceptionResult, Result
+from minebot.contract import Action, BodyState, Event, PerceptionResult, Result
 from minebot.game.navigation import GoalComposite, GoalNear, GoalYLevel
 
 
@@ -175,6 +174,11 @@ class MovingObjectiveBody:
 
     def get_state(self) -> BodyState:
         return _state(pos=self.pos)
+
+    def perceive(self, scope: str, params: dict[str, object]) -> PerceptionResult:
+        # A Body whose blocks cannot be read: a run is chosen without them.
+        return PerceptionResult(bot=self.bot_name, scope=scope, type="perception", ok=False, complete=False,
+                                data={}, uncertainty=[], error="not_read")
 
     def execute(self, action: Action) -> Result:
         self.actions.append(action)
@@ -403,105 +407,36 @@ def test_dry_first_profile_is_preserved_at_the_java_objective_seam() -> None:
 
 
 @pytest.mark.parametrize("stop", [None, "resource_output_window_exhausted"])
-def test_governed_timeout_preserves_authority_across_slices(stop) -> None:
-    class ProgressBody(SegmentingObjectiveBody):
-        def execute(self, action):
-            result = super().execute(action)
-            result.data.update(mutations_completed=1, budget_remaining=action.params["break_budget"] - 1)
-            return result
-
-    body = ProgressBody(["timeout_ticks_exhausted", None])
+def test_timeout_slices_continue_the_same_objective(stop) -> None:
+    body = SegmentingObjectiveBody(["timeout_ticks_exhausted", None])
     checks = iter((None, stop))
     result = ObjectiveNavigationTransactions(body).navigate_to(
         (8, 64, 0),
-        config=governed_mobility_navigation_config(
-            NavigationRunConfig(max_break_steps=3, max_segments=2, segment_timeout_s=12)
+        config=aquatic_navigation_config(
+            NavigationRunConfig(max_segments=2, segment_timeout_s=12)
         ),
-        mutation_blacklist={(1, 64, 0)},
         continuation_check=lambda: next(checks),
     )
     assert result.reason == (stop or "arrived")
-    assert [a.params["break_budget"] for a in body.actions] == ([3] if stop else [3, 2])
-    assert result.metrics["mutations_completed"] == (1 if stop else 2)
-    assert result.metrics["budget_remaining"] == (2 if stop else 1)
-    assert all(a.params["denied_mutations"] == [[1, 64, 0]] for a in body.actions)
+    assert len(body.actions) == (1 if stop else 2)
     assert all(a.params["goal"] == body.actions[0].params["goal"] for a in body.actions)
+    assert all(a.params["allow_swim"] and a.params["aquatic_traversal"] for a in body.actions)
+    assert all("break_budget" not in a.params for a in body.actions)
 
 
-@pytest.mark.parametrize("facts", [
-    {}, {"mutations_completed": 0, "budget_remaining": 3},
-    {"mutations_completed": 1, "budget_remaining": 3},
-    {"mutations_completed": 3, "budget_remaining": 0},
-])
-def test_governed_timeout_without_remaining_proven_authority_stops(facts) -> None:
-    class ProgressBody(SegmentingObjectiveBody):
-        def execute(self, action):
-            result = super().execute(action)
-            result.data.update(facts)
-            return result
 
-    body = ProgressBody(["timeout_ticks_exhausted"])
-    result = ObjectiveNavigationTransactions(body).navigate_to(
-        (8, 64, 0),
-        config=governed_mobility_navigation_config(NavigationRunConfig(max_break_steps=3)),
-        continuation_check=lambda: None,
-    )
-    assert result.reason == "timeout_ticks_exhausted"
-    assert len(body.actions) == 1
-
-
-@pytest.mark.parametrize("reason", ["timeout_ticks_exhausted", "governance_denied", "body_missing"])
+@pytest.mark.parametrize("reason", ["timeout_ticks_exhausted", "no_path", "body_missing"])
 @pytest.mark.parametrize("max_segments", [2, 4])
-def test_governed_slices_never_refill_or_retry_a_non_timeout(reason, max_segments) -> None:
-    class ProgressBody(SegmentingObjectiveBody):
-        def execute(self, action):
-            result = super().execute(action)
-            result.data.update(mutations_completed=1, budget_remaining=action.params["break_budget"] - 1)
-            return result
-
-    body = ProgressBody([reason] * 3)
+def test_slices_stop_at_their_count_and_never_retry_a_non_timeout(reason, max_segments) -> None:
+    body = SegmentingObjectiveBody([reason] * 4)
     result = ObjectiveNavigationTransactions(body).navigate_to(
         (8, 64, 0),
-        config=governed_mobility_navigation_config(NavigationRunConfig(
-            max_break_steps=3, max_segments=max_segments,
-        )),
+        config=aquatic_navigation_config(NavigationRunConfig(max_segments=max_segments)),
         continuation_check=lambda: None,
     )
     assert result.reason == reason
-    assert [a.params["break_budget"] for a in body.actions] == (
-        [3, 2, 1][:max_segments] if reason == "timeout_ticks_exhausted" else [3]
-    )
+    assert len(body.actions) == (max_segments if reason == "timeout_ticks_exhausted" else 1)
 
-
-def test_governed_mobility_explicitly_carries_bounded_break_authority() -> None:
-    body = ObjectiveBody()
-
-    ObjectiveNavigationTransactions(body).navigate_to(
-        (2, 64, 0),
-        break_context=BreakContext.COLLECT_APPROACH,
-        config=governed_mobility_navigation_config(
-            NavigationRunConfig(max_break_steps=3)
-        ),
-        mutation_blacklist={(1, 64, 0)},
-    )
-
-    params = body.actions[0].params
-    assert params["allow_break"] is True
-    assert params["break_budget"] == 3
-    assert params["break_context"] == "collect_approach"
-    assert params["denied_mutations"] == [[1, 64, 0]]
-
-
-def test_pure_aquatic_navigation_never_inherits_break_authority() -> None:
-    body = ObjectiveBody()
-
-    ObjectiveNavigationTransactions(body).navigate_to(
-        (2, 64, 0),
-        config=aquatic_navigation_config(NavigationRunConfig(max_break_steps=3)),
-    )
-
-    assert "allow_break" not in body.actions[0].params
-    assert "break_budget" not in body.actions[0].params
 
 
 def test_survival_recovery_marker_reaches_the_provider_owned_objective() -> None:
@@ -601,43 +536,136 @@ class PortalObjectiveBody(ObjectiveBody):
 @pytest.mark.parametrize("native", ["entered_portal", "standing_in_portal"])
 def test_a_walk_into_a_portal_says_so_not_arrived(native) -> None:
     # A walk to a portal block's cell ends when the portal takes the Body
-    # (6bebd1c); "arrived" hid that the Body left the dimension.
+    # and "arrived" hid that the Body left the dimension.
     result = ObjectiveNavigationTransactions(PortalObjectiveBody(native_reason=native)).navigate_to((99, 64, 0))
 
     assert result.success is True
     assert result.reason == native
 
 
-def test_the_client_body_walks_through_the_walking_only_entry():
-    """A pure-movement walk on the client Body neither breaks nor places: the
-    public navigate_to is the base class's, which applies that, and the
-    client's own navigation is the inner step (run-23 12:14:48: an approach
-    walk broke the Agent's sealed cell)."""
-    from minebot.body.navigation import NavigationTransactions, pure_movement_navigation_config
-    from minebot.body.objective_navigation import ObjectiveNavigationTransactions
-    from minebot.contract import ToolResult
 
-    assert ObjectiveNavigationTransactions.navigate_to is NavigationTransactions.navigate_to
-    assert ObjectiveNavigationTransactions._navigate_to is not NavigationTransactions._navigate_to
 
-    class Body:
-        def __init__(self):
-            self.sent = []
+def test_a_dig_allowance_reaches_the_java_objective_only_when_set() -> None:
+    body = ObjectiveBody()
+    navigator = ObjectiveNavigationTransactions(body)
+
+    navigator.navigate_to((2, 64, 0), config=NavigationRunConfig(max_dig=2, protect_blocks=((2, 64, 1),), walk_only=True))
+    navigator.navigate_to((2, 64, 0))
+
+    assert body.actions[0].params["max_dig"] == 2
+    assert body.actions[0].params["protect_blocks"] == [[2, 64, 1]]
+    assert body.actions[0].params["walk_only"] is True
+    assert "max_dig" not in body.actions[1].params
+    assert "protect_blocks" not in body.actions[1].params
+    assert "walk_only" not in body.actions[1].params
+
+
+@dataclass
+class CirclingBody(ObjectiveBody):
+    def execute(self, action: Action) -> Result:
+        result = super().execute(action)
+        cells = [[-227, 57, -36], [-227, 56, -35]]
+        return Result(id=result.id, bot=result.bot, type=result.type, ok=False, accepted=True, complete=True,
+                      data={**result.data, "navigation": {"circled_cells": cells, "idle_ms": 15050}},
+                      error="no_net_progress")
+
+
+def test_a_walk_that_went_round_names_the_cells_it_went_round() -> None:
+    result = ObjectiveNavigationTransactions(CirclingBody()).navigate_to((-266, 70, -42))
+
+    assert result.success is False
+    assert result.reason == "no_net_progress"
+    assert result.metrics["circled_cells"] == [[-227, 57, -36], [-227, 56, -35]]
+
+
+@pytest.mark.parametrize("terminal,expected", [
+    ({"on_ground": False, "in_water": False, "fall": {"ground_below": 6.8},
+      "claim_check": {"claim": "arrived", "holds": False,
+                      "fact": {"firm_under": False, "in_goal": False, "in_water": False}}}, "falling"),
+    ({"on_ground": True, "sliding": True}, "landing_unconfirmed"),
+    ({"on_ground": False}, "landing_unconfirmed"),
+    ({"claim_check": {"claim": "arrived", "holds": False, "fact": {"firm_under": False}}}, "landing_unconfirmed"),
+    ({"on_ground": True, "claim_check": {"claim": "arrived", "holds": False,
+                                        "fact": {"in_goal": False}}}, "goal_no_longer_held"),
+    ({"on_ground": False, "in_water": True, "claim_check": {"claim": "arrived", "holds": False,
+                                                           "fact": {"in_goal": True, "firm_under": False}}}, "arrived"),
+    ({"on_ground": True, "claim_check": {"claim": "arrived", "holds": True}}, "arrived"),
+    ({"on_ground": False, "reason": "entered_portal"}, "entered_portal"),
+])
+def test_arrival_uses_terminal_facts_after_control_is_released(terminal, expected):
+    from dataclasses import replace
+
+    class TerminalBody(ObjectiveBody):
+        def execute(self, action):
+            done = super().execute(action)
+            return replace(done, data={**done.data, **terminal})
+
+    body = TerminalBody()
+    result = ObjectiveNavigationTransactions(body).navigate_to((19, 70, -18))
+    assert result.reason == expected
+    assert result.success == (expected in {"arrived", "entered_portal"})
+    if not result.success:
+        assert result.metrics["arrival_verified"] is False
+        assert len(body.actions) == 1
+
+
+@pytest.mark.parametrize("after,reason", [
+    ({}, "arrived"),
+    ({"position": [19.85, 70, -17.45]}, "arrived"),
+    ({"position": [20.01, 70, -17.45]}, "goal_no_longer_held"),
+    ({"on_ground": False, "fall": {"ground_below": 6}}, "falling"),
+    ({"snapshot_seq": 1}, "landing_unconfirmed"),
+    ({"sliding": True}, "landing_unconfirmed"),
+])
+def test_settle_horizontal_motion_without_replaying_the_walk(after, reason):
+    from dataclasses import replace
+
+    class Coasting(ObjectiveBody):
+        def execute(self, action):
+            r = super().execute(action)
+            return replace(r, data=dict(r.data, snapshot_seq=1, on_ground=True, sliding=True,
+                                         position=self.final_pos, standing_on=[19, 69, -18]))
 
         def get_reflex_facts(self):
-            return {"allow_break": True, "allow_place": True}
+            return {"snapshot_seq": 2, "position": [19.56, 70, -17.45], "on_ground": True,
+                    "standing_on": [19, 69, -18], "sliding": False, **after}
 
-        def execute(self, action):
-            self.sent.append((action.name, dict(action.params)))
-            return type("Accepted", (), {"ok": True, "complete": True})()
+    body = Coasting()
+    result = ObjectiveNavigationTransactions(body).navigate_to((19, 70, -18), arrival_radius=0.1)
+    assert result.reason == reason
+    assert result.metrics["provider_centered"] is (not after)
+    if reason == "arrived":
+        assert result.metrics["final_pos"] == [19, 70, -18]
+    if reason == "falling":
+        assert result.metrics["landing_sample"]["fall"] == after["fall"]
+    assert len(body.actions) == 1
 
-    body = Body()
-    nav = ObjectiveNavigationTransactions.__new__(ObjectiveNavigationTransactions)
-    nav.body = body
-    walked = []
-    nav._navigate_to = lambda goal, **kwargs: walked.append(list(body.sent)) or ToolResult(True, "arrived", False)
 
-    nav.navigate_to((4, 64, 0), config=pure_movement_navigation_config())
+def test_landing_confirmation_preserves_the_initial_refusal_and_rejects_old_frames(monkeypatch):
+    from types import SimpleNamespace
+    from minebot.body import navigation
 
-    assert walked == [[("setBaritoneSettings", {"allow_break": False, "allow_place": False})]]
-    assert body.sent[-1] == ("setBaritoneSettings", {"allow_break": True, "allow_place": True})
+    monkeypatch.setattr(navigation, "sleep", lambda _: None)
+    claim = dict(claim="arrived", holds=False, why="sliding",
+                 fact=dict(in_goal=True, firm_under=True, sliding=True))
+    initial = dict(snapshot_seq=10, on_ground=True, claim_check=claim, position=[1.1, 2, 3])
+    newer = dict(snapshot_seq=12, position=[1.3, 2, 3], standing_on=[1, 1, 3], on_ground=True, sliding=False)
+    samples = iter([dict(newer, sliding=True), dict(newer, snapshot_seq=11), None, newer])
+    body = SimpleNamespace(get_reflex_facts=lambda: next(samples))
+    assert navigation.confirm_arrival(body, initial) == "landing_unconfirmed"
+    assert navigation.confirm_arrival(body, initial) is None
+    assert initial["initial_claim_check"] == claim and initial["snapshot_seq"] == 12
+    assert navigation.arrival_issue(initial) is None
+
+
+def test_follow_carries_local_structures_but_allows_temporary_scaffolding():
+    from minebot.game.own_blocks import OwnBlocks
+
+    ledger = OwnBlocks(dimension=lambda: "minecraft:overworld")
+    ledger.record_bot_placement((2, 64, 0), "spruce_planks", "structure", "Bot")
+    ledger.record_bot_placement((1, 64, 0), "dirt", "scaffold", "Bot")
+    ledger.record_bot_placement((3, 64, 0), "stone", "build", "Bot", dimension="minecraft:the_nether")
+    body = FollowingObjectiveBody()
+    assert ObjectiveNavigationTransactions(body, own_blocks=ledger).follow_entity("Guide").success
+    assert body.actions[0].params["owned_blocks"] == [
+        {"pos": [2, 64, 0], "block_type": "spruce_planks", "structure": True}]

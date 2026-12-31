@@ -10,33 +10,25 @@ import json
 from collections.abc import Mapping
 from typing import Any
 
-PROCESS_FIELDS = {
-    "goal": "goal_active",
-    "builder": "builder_active",
-    "mine": "mine_active",
-    "get": "get_active",
-    "explore": "explore_active",
-    "follow": "follow_active",
-    "farm": "farm_active",
-    "elytra": "elytra_active",
-}
+from minebot.contract.messages import PROCESS_FIELDS, air_observation
 NAVIGATION_FIELDS = (
     "src", "dest", "movement", "path_position", "path_movements", "pending_break", "pending_place",
+    "no_progress_ms", "instinct_ms", "instinct_since_progress_ms", "last_instinct",
     "idle_ms", "repeated_failures", "calculating", "feet_block", "last_failure", "path_calculations",
 )
 SCALAR_FIELDS = (
     "on_ground", "health", "food", "oxygen", "selected_item", "selected_slot", "offhand_item", "fall_flying", "dimension",
-    "time", "weather", "pathing", "baritone_goal", "builder_paused", "any_process_active",
-    "allow_break", "allow_place", "allow_inventory", "sampled_at_ms", "last_path_event",
+    "time", "weather", "pathing", "baritone_goal", "builder_paused", "builder_held", "any_process_active",
+    "allow_break", "allow_place", "allow_inventory", "sampled_at_ms", "last_path_event", "screen_work",
 )
 # Native frame keys that exist for observers only and must never reach Body state caches.
-OBSERVER_ONLY_FIELDS = frozenset({"lite", "world_edits", "path_events", "last_path_event"})
+OBSERVER_ONLY_FIELDS = frozenset({"lite", "world_edits", "path_events", "last_path_event", "screen_work"})
 NEAR_ENTITY_LIMIT = 8
 
 
 def project_progress(sample: Mapping[str, Any]) -> dict[str, Any]:
     """Project one native sample to the fields the panel draws."""
-    frame: dict[str, Any] = {}
+    frame = air_observation(sample)
     position = sample.get("position")
     if isinstance(position, (list, tuple)) and len(position) == 3:
         frame["pos"] = [round(float(value), 2) for value in position]

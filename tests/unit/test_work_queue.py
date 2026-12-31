@@ -108,7 +108,7 @@ class PersistentWorkIntentQueueTests(unittest.TestCase):
             reopened_store.close()
 
     def test_a_quit_left_by_an_earlier_process_does_not_end_the_next_one(self):
-        # life-stage-20261015: the launcher's own /quit after the forwarded one
+        # The launcher's own /quit after the forwarded one
         # stayed queued and ended the next session 0.4 s after it was ready.
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "state.sqlite3"
@@ -163,6 +163,74 @@ class PersistentWorkIntentQueueTests(unittest.TestCase):
 
             store.close()
 
+    def test_memory_answers_at_once_and_a_reopen_reads_what_the_writer_committed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.sqlite3"
+            scope = RuntimeScope("server", "world", "Bot1")
+            store = RuntimeStateStore(path)
+            queue = PersistentWorkIntentQueue(store, scope, lease_owner="process-1")
+            for n in range(3):
+                queue.enqueue(WorkIntentKind.MESSAGE, source="user_message", payload={"n": n},
+                              dedupe_key=f"message:{n}")
+            done = queue.complete(queue.lease_next())
+            held = queue.lease_next()
+            (kept,) = queue.queued_intents()
+            # Answered from memory, before or after the writer commits.
+            self.assertEqual(queue.get_by_dedupe(done.dedupe_key).state, WorkIntentState.COMPLETED)
+            self.assertEqual(queue.enqueue(WorkIntentKind.MESSAGE, source="user_message", payload={},
+                                           dedupe_key=done.dedupe_key).intent_id, done.intent_id)
+            self.assertEqual([intent.intent_id for intent in queue.queued_intents()], [kept.intent_id])
+            queue.close()
+            store.close()
+
+            reopened = RuntimeStateStore(path)
+            second = PersistentWorkIntentQueue(reopened, scope, lease_owner="process-2")
+            self.assertEqual([intent.intent_id for intent in second.orphaned_intents], [held.intent_id])
+            self.assertEqual(reopened.get_work_intent(done.intent_id)["state"], WorkIntentState.COMPLETED.value)
+            self.assertEqual(second.get_by_dedupe(done.dedupe_key).state, WorkIntentState.COMPLETED)
+            self.assertEqual(second.lease_next().intent_id, kept.intent_id)
+            self.assertEqual(second.pending_count(), 0)
+            second.close()
+            reopened.close()
+
+    def test_an_expired_lease_is_queued_again_in_memory_and_in_the_database(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            scope = RuntimeScope("server", "world", "Bot1")
+            store = RuntimeStateStore(Path(tmp) / "state.sqlite3")
+            queue = PersistentWorkIntentQueue(store, scope)
+            queued = queue.enqueue(WorkIntentKind.MESSAGE, source="user_message", payload={})
+            first = queue.lease_next(lease_seconds=0)
+            again = queue.lease_next()
+            self.assertEqual((again.intent_id, again.attempt_count), (queued.intent_id, 2))
+            with self.assertRaises(RuntimeStateConflict):
+                queue.complete(first)
+            queue.complete(again)
+            store.flush()
+            row = store.get_work_intent(queued.intent_id)
+            self.assertEqual((row["state"], row["revision"], row["attempt_count"]),
+                             (WorkIntentState.COMPLETED.value, again.revision + 1, 2))
+            queue.close()
+            store.close()
+
+    def test_same_tick_messages_keep_submission_order_across_reopen(self):
+        from uuid import UUID
+
+        store = RuntimeStateStore(":memory:")
+        scope = RuntimeScope("server", "world", "Bot1")
+        queue = PersistentWorkIntentQueue(store, scope)
+        with patch("minebot.app.work_queue._utc_now", return_value="2020-01-01T00:00:00.000+00:00"), \
+                patch("minebot.app.work_queue.uuid4", side_effect=[UUID(int=2), UUID(int=1)]):
+            first, second = [queue.enqueue(WorkIntentKind.MESSAGE, source="player", payload={"text": text})
+                             for text in ("start", "stop")]
+        self.assertEqual(queue.queued_intents(), [first, second])
+        queue.close()
+        queue = PersistentWorkIntentQueue(store, scope)
+        self.assertEqual(queue.queued_intents(), [first, second])
+        queue.close()
+        leased = store.lease_next_work_intent(scope, lease_owner="reader")
+        self.assertEqual(leased["intent_id"], first.intent_id)
+        store.close()
+
     def test_priority_and_dedupe_are_enforced_in_sqlite(self):
         store = RuntimeStateStore(":memory:")
         scope = RuntimeScope("server", "world", "Bot1")
@@ -196,3 +264,21 @@ class PersistentWorkIntentQueueTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_goal_not_starved_by_startup_reflex_after_reconciliation():
+    store = RuntimeStateStore(":memory:")
+    durable = PersistentWorkIntentQueue(store, RuntimeScope("server", "world", "Bot"), lease_owner="test")
+    try:
+        for queue in (MemoryWorkIntentQueue(), durable):
+            for kind in (WorkIntentKind.RECOVERY_RECONCILE, WorkIntentKind.START,
+                         WorkIntentKind.REFLEX_FACT, WorkIntentKind.BODY_EVENT):
+                queue.enqueue(kind, source="startup", payload={"text": "explore west"})
+            for expected in (WorkIntentKind.RECOVERY_RECONCILE, WorkIntentKind.BODY_EVENT,
+                             WorkIntentKind.START, WorkIntentKind.REFLEX_FACT):
+                leased = queue.lease_next()
+                assert leased.kind == expected
+                queue.complete(leased)
+    finally:
+        durable.close()
+        store.close()

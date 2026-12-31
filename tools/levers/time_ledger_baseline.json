@@ -1,0 +1,11 @@
+{
+ "batch": {
+  "working_share": 0.368,
+  "between_per_h": 19.205,
+  "held_idle_per_h": 6.362,
+  "interrupted_per_h": 3.255,
+  "failed_per_h": 8.957
+ },
+ "runs": 4,
+ "source": "Four 3.4-hour survival sessions starting with an empty inventory"
+}

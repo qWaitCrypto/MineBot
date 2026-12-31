@@ -1,0 +1,411 @@
+{
+ "day_iron_sword": {
+  "position": [
+   12.5,
+   70,
+   -40.5
+  ],
+  "dimension": "minecraft:overworld",
+  "health": 20,
+  "food": 20,
+  "oxygen": 300,
+  "head_in_liquid": false,
+  "selected_item_known": true,
+  "armor": {
+   "head": "",
+   "chest": "",
+   "legs": "",
+   "feet": ""
+  },
+  "offhand_item": null,
+  "inventory_complete": true,
+  "inventory_includes_selected": true,
+  "time": 1000,
+  "selected_item": "iron_sword",
+  "inventory": {
+   "iron_sword": 1,
+   "stone_pickaxe": 1,
+   "cooked_beef": 4,
+   "torch": 8,
+   "cobblestone": 20
+  },
+  "nearby_entities": [
+   {
+    "id": "s1",
+    "name": "Sheep",
+    "type": "sheep",
+    "health": 8,
+    "dist": 20,
+    "pos": [
+     12.5,
+     70,
+     -20.5
+    ]
+   },
+   {
+    "id": "s2",
+    "name": "Sheep",
+    "type": "sheep",
+    "health": 8,
+    "dist": 26,
+    "pos": [
+     12.5,
+     70,
+     -14.5
+    ]
+   }
+  ]
+ },
+ "day_stone_sword_hungry": {
+  "position": [
+   12.5,
+   70,
+   -40.5
+  ],
+  "dimension": "minecraft:overworld",
+  "health": 20,
+  "food": 12,
+  "oxygen": 300,
+  "head_in_liquid": false,
+  "selected_item_known": true,
+  "armor": {
+   "head": "",
+   "chest": "",
+   "legs": "",
+   "feet": ""
+  },
+  "offhand_item": null,
+  "inventory_complete": true,
+  "inventory_includes_selected": true,
+  "time": 3000,
+  "selected_item": "stone_sword",
+  "inventory": {
+   "stone_sword": 1,
+   "stone_pickaxe": 1,
+   "oak_log": 5,
+   "birch_log": 3
+  },
+  "nearby_entities": []
+ },
+ "dusk_zombie": {
+  "position": [
+   12.5,
+   70,
+   -40.5
+  ],
+  "dimension": "minecraft:overworld",
+  "health": 20,
+  "food": 20,
+  "oxygen": 300,
+  "head_in_liquid": false,
+  "selected_item_known": true,
+  "armor": {
+   "head": "",
+   "chest": "",
+   "legs": "",
+   "feet": ""
+  },
+  "offhand_item": null,
+  "inventory_complete": true,
+  "inventory_includes_selected": true,
+  "time": 12500,
+  "selected_item": "iron_pickaxe",
+  "inventory": {
+   "iron_pickaxe": 1,
+   "torch": 12,
+   "cobblestone": 40
+  },
+  "nearby_entities": [
+   {
+    "id": "z1",
+    "name": "Zombie",
+    "type": "zombie",
+    "hostile": true,
+    "dist": 9,
+    "health": 20,
+    "pos": [
+     21.5,
+     70,
+     -40.5
+    ],
+    "blow_by_item": {
+     "netherite_sword": {
+      "hurt": 8.0,
+      "blows_to_kill": 3
+     },
+     "diamond_sword": {
+      "hurt": 7.0,
+      "blows_to_kill": 3
+     },
+     "iron_sword": {
+      "hurt": 6.0,
+      "blows_to_kill": 4
+     },
+     "copper_sword": {
+      "hurt": 5.0,
+      "blows_to_kill": 4
+     },
+     "stone_sword": {
+      "hurt": 5.0,
+      "blows_to_kill": 4
+     },
+     "golden_sword": {
+      "hurt": 4.0,
+      "blows_to_kill": 5
+     },
+     "wooden_sword": {
+      "hurt": 4.0,
+      "blows_to_kill": 5
+     },
+     "netherite_axe": {
+      "hurt": 10.0,
+      "blows_to_kill": 2
+     },
+     "diamond_axe": {
+      "hurt": 9.0,
+      "blows_to_kill": 3
+     },
+     "iron_axe": {
+      "hurt": 9.0,
+      "blows_to_kill": 3
+     },
+     "copper_axe": {
+      "hurt": 9.0,
+      "blows_to_kill": 3
+     },
+     "stone_axe": {
+      "hurt": 9.0,
+      "blows_to_kill": 3
+     },
+     "golden_axe": {
+      "hurt": 7.0,
+      "blows_to_kill": 3
+     },
+     "wooden_axe": {
+      "hurt": 7.0,
+      "blows_to_kill": 3
+     },
+     "bare_hand": {
+      "hurt": 1.0,
+      "blows_to_kill": 20
+     }
+    }
+   }
+  ]
+ },
+ "night_hurt": {
+  "position": [
+   12.5,
+   70,
+   -40.5
+  ],
+  "dimension": "minecraft:overworld",
+  "health": 8,
+  "food": 18,
+  "oxygen": 300,
+  "head_in_liquid": false,
+  "selected_item_known": true,
+  "armor": {
+   "head": "",
+   "chest": "",
+   "legs": "",
+   "feet": ""
+  },
+  "offhand_item": null,
+  "inventory_complete": true,
+  "inventory_includes_selected": true,
+  "time": 15000,
+  "selected_item": "stone_pickaxe",
+  "inventory": {
+   "stone_pickaxe": 1,
+   "cooked_beef": 3,
+   "iron_chestplate": 1
+  },
+  "nearby_entities": [
+   {
+    "id": "z1",
+    "name": "Zombie",
+    "type": "zombie",
+    "hostile": true,
+    "dist": 30,
+    "health": 20,
+    "pos": [
+     42.5,
+     70,
+     -40.5
+    ],
+    "blow_by_item": {
+     "netherite_sword": {
+      "hurt": 8.0,
+      "blows_to_kill": 3
+     },
+     "diamond_sword": {
+      "hurt": 7.0,
+      "blows_to_kill": 3
+     },
+     "iron_sword": {
+      "hurt": 6.0,
+      "blows_to_kill": 4
+     },
+     "copper_sword": {
+      "hurt": 5.0,
+      "blows_to_kill": 4
+     },
+     "stone_sword": {
+      "hurt": 5.0,
+      "blows_to_kill": 4
+     },
+     "golden_sword": {
+      "hurt": 4.0,
+      "blows_to_kill": 5
+     },
+     "wooden_sword": {
+      "hurt": 4.0,
+      "blows_to_kill": 5
+     },
+     "netherite_axe": {
+      "hurt": 10.0,
+      "blows_to_kill": 2
+     },
+     "diamond_axe": {
+      "hurt": 9.0,
+      "blows_to_kill": 3
+     },
+     "iron_axe": {
+      "hurt": 9.0,
+      "blows_to_kill": 3
+     },
+     "copper_axe": {
+      "hurt": 9.0,
+      "blows_to_kill": 3
+     },
+     "stone_axe": {
+      "hurt": 9.0,
+      "blows_to_kill": 3
+     },
+     "golden_axe": {
+      "hurt": 7.0,
+      "blows_to_kill": 3
+     },
+     "wooden_axe": {
+      "hurt": 7.0,
+      "blows_to_kill": 3
+     },
+     "bare_hand": {
+      "hurt": 1.0,
+      "blows_to_kill": 20
+     }
+    }
+   }
+  ]
+ },
+ "day_no_inventory": {
+  "position": [
+   12.5,
+   70,
+   -40.5
+  ],
+  "dimension": "minecraft:overworld",
+  "health": 20,
+  "food": 20,
+  "oxygen": 300,
+  "head_in_liquid": false,
+  "selected_item_known": false,
+  "armor": {
+   "head": "",
+   "chest": "",
+   "legs": "",
+   "feet": ""
+  },
+  "offhand_item": null,
+  "inventory_complete": true,
+  "inventory_includes_selected": true,
+  "time": 2000
+ },
+ "day_wearing_and_ore": {
+  "position": [
+   12.5,
+   70,
+   -40.5
+  ],
+  "dimension": "minecraft:overworld",
+  "health": 20,
+  "food": 20,
+  "oxygen": 300,
+  "head_in_liquid": false,
+  "selected_item_known": true,
+  "armor": {
+   "head": "",
+   "chest": "iron_chestplate",
+   "legs": "",
+   "feet": ""
+  },
+  "offhand_item": null,
+  "inventory_complete": true,
+  "inventory_includes_selected": true,
+  "time": 5000,
+  "selected_item": "iron_pickaxe",
+  "inventory": {
+   "iron_pickaxe": 1,
+   "iron_sword": 1,
+   "white_bed": 1,
+   "iron_chestplate": 1
+  },
+  "nearby_entities": [],
+  "exposed_ores": [
+   {
+    "block": "iron_ore",
+    "pos": [
+     14,
+     69,
+     -41
+    ],
+    "dist": 2.2
+   }
+  ]
+ },
+ "day_until_form": {
+  "position": [
+   12.5,
+   70,
+   -40.5
+  ],
+  "dimension": "minecraft:overworld",
+  "health": 20,
+  "food": 20,
+  "oxygen": 300,
+  "head_in_liquid": false,
+  "selected_item_known": true,
+  "armor": {
+   "head": "",
+   "chest": "",
+   "legs": "",
+   "feet": ""
+  },
+  "offhand_item": null,
+  "inventory_complete": true,
+  "inventory_includes_selected": true,
+  "time": 1000,
+  "ladder_option_form": "until",
+  "selected_item": "iron_sword",
+  "inventory": {
+   "iron_sword": 1,
+   "stone_pickaxe": 1,
+   "torch": 3
+  },
+  "nearby_entities": [
+   {
+    "id": "s1",
+    "name": "Sheep",
+    "type": "sheep",
+    "health": 8,
+    "dist": 12,
+    "pos": [
+     12.5,
+     70,
+     -28.5
+    ]
+   }
+  ]
+ }
+}

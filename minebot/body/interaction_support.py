@@ -7,13 +7,14 @@ from math import fabs
 from math import floor
 from math import dist
 import time
-from typing import Protocol
+from typing import Any, Callable, Protocol
 
 from minebot.contract import action_with_timeout, action_wait_timeout_s
+from minebot.contract.execution import remaining_s
+from minebot.contract.block_products import AIR_TYPES
 from minebot.body.navigation import (
     SERVER_GOAL_SET_LIMIT,
     NavigationRunConfig,
-    pure_movement_navigation_config,
 )
 from minebot.contract import (
     Action,
@@ -26,6 +27,7 @@ from minebot.contract import (
     perception_resume_params,
 )
 from minebot.contract import terminal_event_to_tool_result
+from minebot.body.use_receipt import cell_texts
 from minebot.body.world_read import read_block_facts, standing_height
 from minebot.body.reach import (
     ReachIntent,
@@ -34,7 +36,7 @@ from minebot.body.reach import (
     cell_is_clear,
     cell_is_solid_support,
 )
-from minebot.game.navigation import GoalComposite, GoalLike, GoalNear
+from minebot.game.navigation import NAVIGATION_INTERRUPTED, GoalComposite, GoalLike, GoalNear
 
 
 INTERACTION_RANGE = 4.5
@@ -46,7 +48,7 @@ class InteractionNavigator(Protocol):
     def navigate_to(self, goal: GoalLike, **kwargs) -> ToolResult: ...
 
 
-def _navigation_goal_for_stands(stands: list[Position]) -> GoalComposite:
+def navigation_goal_for_stands(stands: list[Position]) -> GoalComposite:
     unique = tuple(dict.fromkeys(stands))
     if not unique:
         raise ValueError("stand goal set requires at least one position")
@@ -71,6 +73,8 @@ class NearbyBlockTarget:
     pos: Position
     block_type: str
     distance: float
+    # Sampled metadata can change without changing the identity of a route candidate.
+    cell_facts: dict[str, object] = field(default_factory=dict, compare=False)
 
 
 @dataclass(frozen=True)
@@ -82,6 +86,10 @@ class NearbyEntityTarget:
     health: float | None
     distance: float
     properties: dict[str, object] = field(default_factory=dict)
+    eye_height: float | None = None
+    height: float | None = None
+    in_sight: bool | None = None
+    aggressive: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -93,6 +101,7 @@ class NearbyBlockSearch:
     pages_read: int
     total_matches: int
     budget_exhausted: bool = False
+    coverage: list[dict[str, object]] = field(default_factory=list)
     next_cursors: dict[str, object | None] = field(default_factory=dict)
 
 
@@ -116,6 +125,7 @@ def _read_find_blocks_pages(
     complete = False
     total_matches = 0
     next_cursor: object | None = None
+    coverage = None
     while cursor is not None:
         if deadline is not None and time.monotonic() >= deadline:
             uncertainty.append({"reason": "time_budget", "timeout_s": timeout_s})
@@ -143,6 +153,10 @@ def _read_find_blocks_pages(
             if failed is not None:
                 return failed
             return ToolResult(False, "perception_failed", True, metrics={"scope": "findBlocks", "error": found.error})
+        if pages_read == 1 and isinstance(found.data.get('coverage'), dict):
+            coverage = {**found.data['coverage'], 'block_type': wanted_type,
+                        'sampled_at_ms': found.data.get('sampled_at_ms'),
+                        'matches': found.data.get('totalMatches')}
         page_blocks = [dict(item) for item in found.data.get("blocks") or [] if isinstance(item, dict)]
         blocks.extend(page_blocks)
         uncertainty.extend(list(found.uncertainty or ()))
@@ -152,15 +166,9 @@ def _read_find_blocks_pages(
             complete = found.complete
             break
         if deadline is not None and time.monotonic() >= deadline:
-            uncertainty.append({"reason": "time_budget", "timeout_s": timeout_s})
-            return {
-                "blocks": blocks,
-                "complete": False,
-                "uncertainty": uncertainty,
-                "pages_read": pages_read,
-                "total_matches": total_matches,
-                "budget_exhausted": True,
-            }
+            detail = {"reason": "time_budget", "timeout_s": timeout_s}
+            return dict(blocks=blocks, complete=False, uncertainty=[*uncertainty, detail], coverage=coverage,
+                        pages_read=pages_read, total_matches=total_matches, budget_exhausted=True)
         if pages_read >= max_pages:
             uncertainty.append({"reason": "page_limit", "max_pages": max_pages})
             break
@@ -181,6 +189,7 @@ def _read_find_blocks_pages(
         "pages_read": pages_read,
         "total_matches": total_matches,
         "budget_exhausted": False,
+        "coverage": coverage,
         "next_cursor": next_cursor,
     }
 
@@ -199,8 +208,10 @@ def find_nearby_block_targets(
     return search.targets
 
 
-def _default_find_blocks_y_radius(radius: int) -> int:
-    return min(max(4, radius), 16)
+def block_search_radii(radius: int, y_radius: int | None) -> tuple[int, int]:
+    """Match the client's loaded-terrain window before recording negative evidence."""
+    radius = min(64, max(1, radius))
+    return radius, min(16, max(4, radius)) if y_radius is None else min(64, max(1, y_radius))
 
 
 def find_nearby_block_search(
@@ -212,6 +223,7 @@ def find_nearby_block_search(
     limit: int = 64,
     max_pages: int = 1,
     timeout_s: float | None = None,
+    y_radius: int | None = None,
     resume_cursors: dict[str, object | None] | None = None,
 ) -> NearbyBlockSearch | ToolResult:
     if timeout_s is not None and timeout_s <= 0:
@@ -233,7 +245,8 @@ def find_nearby_block_search(
     total_matches = 0
     budget_exhausted = False
     next_cursors: dict[str, object | None] = {}
-    y_radius = _default_find_blocks_y_radius(radius)
+    coverage = []
+    radius, y_radius = block_search_radii(radius, y_radius)
     for wanted_type in wanted:
         if resume_cursors is not None and wanted_type in resume_cursors:
             resume_cursor = resume_cursors[wanted_type]
@@ -259,6 +272,8 @@ def find_nearby_block_search(
         )
         if isinstance(pages, ToolResult):
             return pages
+        if pages.get('coverage'):
+            coverage.append(pages['coverage'])
         blocks = pages["blocks"]
         next_cursors[wanted_type] = pages.get("next_cursor")
         uncertainty.extend(pages["uncertainty"])
@@ -281,18 +296,31 @@ def find_nearby_block_search(
                     pos=pos,
                     block_type=block_type,
                     distance=dist(state.pos, (pos[0] + 0.5, pos[1] + 0.5, pos[2] + 0.5)),
+                    cell_facts={key: item[key] for key in ("fluid", "fluid_kind", "fluid_source", "fluid_height",
+                                                           "fluid_amount", "fluid_falling", "fluid_waterlogged",
+                                                           "fluid_host_solid", "solid_above") if key in item},
                 )
             )
         if budget_exhausted:
             break
 
     if not candidates:
+        # A search that read every cell of its box says so with the box: the
+        # block it looked for stands nowhere in it (an own block recorded
+        # there is gone).
+        whole = not (truncated or budget_exhausted or uncertainty or errors)
+        centers = [row['center'] for row in coverage if 'center' in row]
+        if coverage:
+            whole = whole and len(centers) == len(wanted) and all(c == centers[0] for c in centers)
+        origin = centers[0] if centers else [floor(value) for value in state.pos]
+        searched = {"searched_from": origin, "y_radius": y_radius} if whole else {}
         reason = "search_budget_exhausted" if budget_exhausted else not_found_reason
         next_suggestion = (
             "The bounded search budget ended before the scan completed; narrow block_types/search_radius "
             "or use explore_for for a new frontier."
             if budget_exhausted
-            else "move closer or expand the search radius before retrying"
+            else "Search around a new position." if radius == y_radius == 64
+            else "Change the search center or widen X/Z (search_radius) or Y (y_radius), up to 64 each."
         )
         return ToolResult(
             success=False,
@@ -307,9 +335,16 @@ def find_nearby_block_search(
                 "pages_read": pages_read,
                 "timeout_s": timeout_s,
                 "uncertainty": uncertainty,
+                **({'coverage': coverage} if coverage else {}),
+                "candidates": [],
+                "total_matches": total_matches if whole else None,
+                "budget_exhausted": budget_exhausted,
+                "truncated": truncated,
+                **searched,
             },
         )
     return NearbyBlockSearch(
+        coverage=coverage,
         targets=sorted(candidates, key=lambda candidate: (candidate.distance, candidate.pos)),
         truncated=truncated,
         uncertainty=uncertainty,
@@ -351,47 +386,8 @@ def find_named_entity_target(
     not_found_reason: str,
     wanted_types: tuple[str, ...] = ("player",),
 ) -> NearbyEntityTarget | ToolResult:
-    nearby = body.perceive(
-        "nearbyEntities",
-        {"radius": radius, "limit": 64, "types": list(wanted_types), "name": entity_name},
-    )
-    failed = perception_failure(nearby)
-    if failed is not None:
-        return failed
-
-    state = body.get_state()
-    wanted = {normalize_entity_type(entity_type) for entity_type in wanted_types}
-    candidates: list[NearbyEntityTarget] = []
-    for item in nearby.data.get("entities") or []:
-        found_name = item.get("name")
-        if found_name != entity_name:
-            continue
-        entity_type = normalize_entity_type(str(item.get("type") or ""))
-        if wanted and entity_type not in wanted:
-            continue
-        pos_raw = item.get("pos") or [0, 0, 0]
-        pos = (float(pos_raw[0]), float(pos_raw[1]), float(pos_raw[2]))
-        candidates.append(
-            NearbyEntityTarget(
-                entity_id=str(item["id"]) if item.get("id") is not None else None,
-                name=str(found_name) if found_name is not None else None,
-                entity_type=entity_type,
-                pos=pos,
-                health=float(item["health"]) if item.get("health") is not None else None,
-                distance=dist(state.pos, pos),
-                properties=dict(item.get("properties") or {}),
-            )
-        )
-
-    if not candidates:
-        return ToolResult(
-            success=False,
-            reason=not_found_reason,
-            can_retry=True,
-            next_suggestion="move closer to the receiver or expand the entity search radius before retrying",
-            metrics={"search_radius": radius, "entity_name": entity_name, "entity_types": list(wanted_types)},
-        )
-    return sorted(candidates, key=lambda candidate: (candidate.distance, candidate.pos))[0]
+    return find_entity_target(body, radius=radius, not_found_reason=not_found_reason,
+                              wanted_types=wanted_types, entity_name=entity_name)
 
 
 def find_entity_target(
@@ -401,12 +397,16 @@ def find_entity_target(
     not_found_reason: str,
     wanted_types: tuple[str, ...] = (),
     entity_name: str | None = None,
+    target_id: str | None = None,
+    preferred_id: str | None = None,
 ) -> NearbyEntityTarget | ToolResult:
     query: dict[str, object] = {"radius": radius, "limit": 64}
     if wanted_types:
         query["types"] = list(wanted_types)
     if entity_name is not None:
         query["name"] = entity_name
+    if match := target_id or preferred_id or entity_name:
+        query["match"] = match
     nearby = body.perceive("nearbyEntities", query)
     failed = perception_failure(nearby)
     if failed is not None:
@@ -416,13 +416,17 @@ def find_entity_target(
     wanted = {normalize_entity_type(entity_type) for entity_type in wanted_types}
     candidates: list[NearbyEntityTarget] = []
     for item in nearby.data.get("entities") or []:
+        if target_id is not None and str(item.get("id") or "") != target_id:
+            continue
         found_name = item.get("name")
         if entity_name is not None and found_name != entity_name:
             continue
         entity_type = normalize_entity_type(str(item.get("type") or ""))
         if wanted and entity_type not in wanted:
             continue
-        pos_raw = item.get("pos") or [0, 0, 0]
+        pos_raw = item.get("pos")
+        if not isinstance(pos_raw, (list, tuple)) or len(pos_raw) != 3:
+            continue
         pos = (float(pos_raw[0]), float(pos_raw[1]), float(pos_raw[2]))
         candidates.append(
             NearbyEntityTarget(
@@ -433,6 +437,8 @@ def find_entity_target(
                 health=float(item["health"]) if item.get("health") is not None else None,
                 distance=dist(state.pos, pos),
                 properties=dict(item.get("properties") or {}),
+                eye_height=item.get("eye_height"), height=item.get("height"),
+                in_sight=item.get("in_sight"), aggressive=item.get("aggressive"),
             )
         )
 
@@ -440,6 +446,8 @@ def find_entity_target(
         metrics = {"search_radius": radius, "entity_types": list(wanted_types)}
         if entity_name is not None:
             metrics["entity_name"] = entity_name
+        if target_id is not None:
+            metrics["target_id"] = target_id
         return ToolResult(
             success=False,
             reason=not_found_reason,
@@ -447,7 +455,8 @@ def find_entity_target(
             next_suggestion="move closer to the target area or expand the entity search radius before retrying",
             metrics=metrics,
         )
-    return sorted(candidates, key=lambda candidate: (candidate.distance, candidate.pos))[0]
+    # A closer animal of the same type must not displace a still-visible target.
+    return min(candidates, key=lambda c: (preferred_id is not None and c.entity_id != preferred_id, c.distance, c.pos))
 
 
 def refresh_entity_target(
@@ -465,6 +474,7 @@ def refresh_entity_target(
         not_found_reason=not_found_reason,
         wanted_types=wanted_types,
         entity_name=entity_name,
+        preferred_id=original.entity_id,
     )
     if isinstance(refreshed, ToolResult):
         return refreshed
@@ -480,10 +490,99 @@ def refresh_entity_target(
                 "entity_name": entity_name,
                 "original_entity_id": original.entity_id,
                 "refreshed_entity_id": refreshed.entity_id,
-                "refreshed_target": _entity_metrics(refreshed),
+                "refreshed_target": entity_metrics(refreshed),
             },
         )
     return refreshed
+
+
+def navigate_to_stands(
+    body: Body, navigator: InteractionNavigator, stands: list[Position], *,
+    start: tuple[float, float, float], timeout_s: float, arrival_radius: float | None = None,
+    max_dig: int | None = None,
+    protect_blocks: tuple[Position, ...] = (),
+) -> ToolResult:
+    """Reconsider the stand domain only between completed physical actions."""
+    deadline = time.monotonic() + remaining_s(timeout_s)
+    candidates = list(dict.fromkeys(stands))
+    progress = []
+    previous = start
+    runoff = False
+    config = NavigationRunConfig(yield_after_segment=True, max_dig=max_dig, protect_blocks=protect_blocks)
+    kwargs = {} if arrival_radius is None else {'arrival_radius': arrival_radius}
+    while True:
+        now = time.monotonic()
+        left = min(deadline - now, remaining_s())
+        if left <= 0:
+            return ToolResult(False, 'deadline_exceeded', True, metrics={'approach_progress': progress})
+        nav = navigator.navigate_to(navigation_goal_for_stands(candidates), config=config,
+                                    timeout_s=left, **kwargs)
+        if not nav.success and not runoff and _held_by_running_water(nav):
+            runoff = True
+            time.sleep(max(0.0, min(WATER_RUNOFF_S, deadline - time.monotonic())))
+            continue
+        if nav.success or nav.reason not in {'deadline_exceeded', 'timeout_ticks_exhausted', 'segment_budget_exhausted'}:
+            break
+        state = body.get_state()
+        # A timed-out composite often has no selected_goal. Compare against
+        # the closest remaining stand, not the provider's arbitrary list order.
+        nearest = min(candidates, key=lambda p: dist(state.pos, (p[0] + 0.5, p[1], p[2] + 0.5)))
+        selected = _selected_navigation_stand(nav, [nearest, *candidates])
+        center = (selected[0] + 0.5, selected[1], selected[2] + 0.5)
+        before, after = dist(previous, center), dist(state.pos, center)
+        facts = nav.metrics or {}
+        edited = bool(facts.get('world_edit_count') or facts.get('world_edits'))
+        path = facts.get('navigation')
+        index = path.get('path_position') if isinstance(path, dict) else None
+        moved = dist(previous, state.pos)
+        # A detour can advance on the path while increasing straight-line distance.
+        advanced = moved >= 0.25 and isinstance(index, int) and index > 0
+        elapsed = time.monotonic() - now
+        progress.append({'stand': list(selected), 'distance_before': before, 'distance_after': after,
+                         'world_edited': edited, 'path_position': index, 'displacement': moved,
+                         'elapsed_s': round(elapsed, 3)})
+        # A missing observation or a provider returning immediately cannot
+        # justify another dispatch. Pathing alone does not show movement.
+        if state.missing or elapsed < 0.05 or time.monotonic() >= deadline:
+            break
+        if before - after < 0.25 and not edited and not advanced and len(candidates) > 1:
+            candidates.remove(selected)
+        previous = state.pos
+    if progress:
+        return merge_context(nav, {'approach_progress': progress})
+    return nav
+
+
+# The client opens a block only within reach of the eyes: Player.isWithinBlockInteractionRange measures from
+# the eye position to the nearest point of the block's box. Measured from the feet to the block's centre, a
+# furnace 3.5 blocks below the Body read as in reach, no walk was made, and the client refused the menu.
+EYE_HEIGHT = 1.62
+
+
+def block_reach(feet: Position | tuple[float, float, float], block: Position) -> float:
+    """The distance the client checks before a block interaction: eyes to the nearest point of the block."""
+    eye = (float(feet[0]), float(feet[1]) + EYE_HEIGHT, float(feet[2]))
+    nearest = tuple(min(max(eye[axis], float(block[axis])), float(block[axis]) + 1.0) for axis in range(3))
+    return dist(eye, nearest)
+
+
+def block_centre_distance(feet: Position | tuple[float, float, float], block: Position) -> float:
+    return dist(feet, (block[0] + 0.5, block[1] + 0.5, block[2] + 0.5))
+
+
+# The walk to a block to use clears at most a step's worth of blocks, never digs straight down:
+# an approach to water it could not walk to dug a shaft fourteen deep and fell in.
+APPROACH_DIG_MOST = 2
+
+
+def _dig_needed(result: ToolResult) -> dict[str, object] | None:
+    navigation = (result.metrics or {}).get("navigation")
+    dig = navigation.get("dig_needed") if isinstance(navigation, dict) else None
+    if not isinstance(dig, dict):
+        return None
+    cells = [tuple(cell) for cell in dig.get("cells") or () if isinstance(cell, (list, tuple)) and len(cell) == 3]
+    return {"count": int(dig.get("count") or len(cells)), "straight_down": dig.get("straight_down") is True,
+            "cells": cell_texts(cells)}
 
 
 def ensure_interaction_range(
@@ -499,9 +598,15 @@ def ensure_interaction_range(
     navigation_arrival_radius: float | None = None,
     center_after_navigation: bool = True,
     stand_points: list[Position] | None = None,
+    measure: Callable[[Any, Position], float] | None = None,
+    protect_blocks: tuple[Position, ...] = (),
 ) -> dict[str, object] | ToolResult:
+    """Walk to within reach of the block at target unless it is in reach already. Reach is measured as the
+    client checks it (block_reach) unless the caller brings its own measure: use_on_block judges sight
+    itself first and keeps its feet-to-centre distance for the walk."""
+    measure = measure or block_reach
     state = body.get_state()
-    initial_distance = dist(state.pos, (target[0] + 0.5, target[1] + 0.5, target[2] + 0.5))
+    initial_distance = measure(state.pos, target)
     if initial_distance <= interaction_radius and navigation_arrival_radius is None:
         return {"navigated": False, "initial_distance": initial_distance, "final_distance": initial_distance}
 
@@ -521,8 +626,8 @@ def ensure_interaction_range(
         stand_candidates = interaction_stand_points(body, target)
         # Water and lava lie below their banks. With stands searched only
         # within one level of the target, an empty bucket at a river under a
-        # bank two blocks high found none: use_no_stand_point 10 times
-        # (eval-20261020-m1 run-2). The other levels in reach come only now.
+        # bank two blocks high found none: use_no_stand_point again
+        # and again. The other levels in reach come only now.
         if stand_candidates == []:
             stand_candidates = interaction_stand_points(
                 body, target, expand_vertical=True, interaction_radius=interaction_radius)
@@ -547,10 +652,10 @@ def ensure_interaction_range(
             "already_on_stand": True,
         }
 
-    nav_kwargs: dict[str, object] = {"timeout_s": timeout_s}
-    if navigation_arrival_radius is not None:
-        nav_kwargs["arrival_radius"] = navigation_arrival_radius
-    nav_result = navigator.navigate_to(_navigation_goal_for_stands(stand_candidates), **nav_kwargs)
+    nav_result = navigate_to_stands(body, navigator, stand_candidates, start=state.pos,
+                                    timeout_s=timeout_s, arrival_radius=navigation_arrival_radius,
+                                    max_dig=APPROACH_DIG_MOST,
+                                    protect_blocks=tuple(dict.fromkeys((target, *protect_blocks))))
     selected_stand = _selected_navigation_stand(nav_result, stand_candidates)
     attempt: dict[str, object] = {
         "goals": [list(stand) for stand in stand_candidates],
@@ -571,14 +676,14 @@ def ensure_interaction_range(
                 body,
                 selected_stand,
                 arrival_radius=navigation_arrival_radius,
-                timeout_s=timeout_s,
+                timeout_s=remaining_s(timeout_s),
             )
             attempt["center_result"] = center_result.to_payload()
             if not center_result.success:
                 last_failure = center_result
         if last_failure is None:
             final_state = body.get_state()
-            final_distance = dist(final_state.pos, (target[0] + 0.5, target[1] + 0.5, target[2] + 0.5))
+            final_distance = measure(final_state.pos, target)
             if final_distance <= interaction_radius:
                 return {
                     "navigated": True,
@@ -599,6 +704,24 @@ def ensure_interaction_range(
                 },
             )
 
+    # Interrupted movement does not establish that the interaction is impossible.
+    if last_failure.reason in NAVIGATION_INTERRUPTED:
+        return merge_context(last_failure, {"target": list(target), "attempts": attempts})
+    dig = _dig_needed(last_failure)
+    if dig is not None:
+        return ToolResult(
+            success=False,
+            reason=f"{failure_prefix}:{last_failure.reason}",
+            can_retry=False,
+            next_suggestion=(f"The proposed route requires digging {dig['count']} blocks"
+                             f"{', one straight down' if dig['straight_down'] else ''}; the walk to a use digs at"
+                             f" most {APPROACH_DIG_MOST} and never straight down. Target cell {','.join(map(str, target))};"
+                             f" planned stand: {','.join(map(str, selected_stand))}. No interaction was sent."
+                             " Reach the stand through an opening or explicitly clear a safe passage first."
+                             " move_to has no such approach limit."),
+            metrics={**dict(last_failure.metrics or {}), "target": list(target), "attempts": attempts,
+                     "dig_needed": dig, "stand_target": list(selected_stand)},
+        )
     return ToolResult(
         success=False,
         reason=f"{failure_prefix}:{last_failure.reason}",
@@ -606,6 +729,16 @@ def ensure_interaction_range(
         next_suggestion=last_failure.next_suggestion,
         metrics={**dict(last_failure.metrics or {}), "target": list(target), "attempts": attempts},
     )
+
+
+# Water whose source is gone thins a level every five ticks: seven levels and a margin.
+WATER_RUNOFF_S = 2.5
+
+
+def _held_by_running_water(result: ToolResult) -> bool:
+    route = (result.metrics or {}).get("route")
+    return (str(result.reason).endswith("no_route_found") and isinstance(route, dict)
+            and bool(route.get("flowing_water_near")))
 
 
 def move_to_block_center(
@@ -630,6 +763,7 @@ def move_to_block_center(
             "target": list(center),
             "waypoints": [list(center)],
             "arrival_radius": precise_radius,
+            "center_in_cell": True,
             "timeout_ticks": min(80, max(20, int(timeout_s * 20))),
             "no_progress_ticks": 25,
             "max_deviation": 1.5,
@@ -755,9 +889,9 @@ def ensure_entity_range(
     navigation_kwargs: dict[str, object] = {
         "timeout_s": timeout_s,
         "arrival_radius": ENTITY_STAND_ARRIVAL_RADIUS,
-        "config": pure_movement_navigation_config(navigation_config),
+        "config": navigation_config or NavigationRunConfig(),
     }
-    nav_result = navigator.navigate_to(_navigation_goal_for_stands(stand_points), **navigation_kwargs)
+    nav_result = navigator.navigate_to(navigation_goal_for_stands(stand_points), **navigation_kwargs)
     selected_stand = _selected_navigation_stand(nav_result, stand_points)
     attempts = [
         {
@@ -812,50 +946,39 @@ def interaction_stand_points(
     include_target: bool = False,
     expand_vertical: bool = False,
     interaction_radius: float = INTERACTION_RANGE,
+    reserved: tuple[Position, ...] = (),
 ) -> list[Position] | ToolResult:
-    # Preserve the interaction contract's staged search: a valid same-level
-    # stand is authoritative, and lower/expanded levels are only read when
-    # the preceding band has no valid candidate.  The candidate predicate is
-    # still owned by ReachIntent for every band.
-    same_level = _interaction_reach_band(
-        body,
-        target,
-        vertical_offset=0,
-        include_target=include_target,
-        interaction_radius=interaction_radius,
-    )
-    if isinstance(same_level, ToolResult) or same_level:
-        return same_level
+    # Filter before accepting a band. A second half of a bed can otherwise
+    # be its only stand, hiding reachable cells on the floor one level down.
+    def band(offset: int, **kwargs) -> list[Position] | ToolResult:
+        options = _interaction_reach_band(body, target, vertical_offset=offset, include_target=include_target,
+                                          interaction_radius=interaction_radius, **kwargs)
+        if not reserved or isinstance(options, ToolResult):
+            return options
+        return [(x, y, z) for x, y, z in options
+                if (x, y, z) not in reserved and (x, y + 1, z) not in reserved]
 
-    one_below = _interaction_reach_band(
-        body,
-        target,
-        vertical_offset=-1,
-        include_target=include_target,
-        interaction_radius=interaction_radius,
-    )
-    if isinstance(one_below, ToolResult) or one_below:
-        return one_below
-    one_above = _interaction_reach_band(body, target, vertical_offset=1,
-        include_target=include_target, interaction_radius=interaction_radius)
-    if isinstance(one_above, ToolResult) or one_above or not expand_vertical:
-        return one_above
-
-    current_y = body.get_state().pos[1]
+    for offset in (0, -1, 1):
+        stands = band(offset)
+        if isinstance(stands, ToolResult) or stands:
+            return stands
+    if not expand_vertical:
+        return []
     extra_levels = _interaction_vertical_reach_levels(
-        target,
-        interaction_radius=interaction_radius,
-        current_y=current_y,
+        target, interaction_radius=interaction_radius, current_y=body.get_state().pos[1],
         include_target=include_target,
     )
     for stand_y in extra_levels:
-        stands = _interaction_reach_band(
-            body,
-            target,
-            vertical_offset=stand_y - target[1],
-            include_target=include_target,
-            interaction_radius=interaction_radius,
-        )
+        stands = band(stand_y - target[1])
+        if isinstance(stands, ToolResult) or stands:
+            return stands
+    # A stand on the next ring can reach over the intervening cell.
+    for offset in (1, 0, 2):
+        stands = band(offset, ring=2)
+        if isinstance(stands, ToolResult) or stands:
+            return stands
+    for offset in (0, -1):
+        stands = band(offset, clearance_profile="dig_through")
         if isinstance(stands, ToolResult) or stands:
             return stands
     return []
@@ -868,6 +991,8 @@ def _interaction_reach_band(
     vertical_offset: int,
     include_target: bool,
     interaction_radius: float,
+    ring: int = 1,
+    clearance_profile: str = "none",
 ) -> list[Position] | ToolResult:
     domain = block_reach_domain(
         body,
@@ -876,9 +1001,10 @@ def _interaction_reach_band(
             interaction_radius=interaction_radius,
             vertical_offsets=(vertical_offset,),
             include_target=include_target,
-            movement_profile="pure_movement",
-            mutation_profile="none",
             terminal_predicate="interaction_range",
+            ring=ring,
+            require_line_of_sight=ring > 1,
+            clearance_profile=clearance_profile,
         ),
     )
     if isinstance(domain, ToolResult):
@@ -1082,6 +1208,55 @@ def perception_failure(perception: PerceptionResult) -> ToolResult | None:
     )
 
 
+# Each side of a cell, and the face a block placed there against the cell is clicked on.
+SIDE_FACES = {(1, 0): "east", (-1, 0): "west", (0, 1): "south", (0, -1): "north"}
+FACE_NORMALS = {name: (dx, 0, dz) for (dx, dz), name in SIDE_FACES.items()}
+FACE_NORMALS.update(up=(0, 1, 0), down=(0, -1, 0))
+
+
+def offset_pos(pos: Position, offset: Position) -> Position:
+    return (pos[0] + offset[0], pos[1] + offset[1], pos[2] + offset[2])
+
+
+def support_hint(body: Body, pos: Position, *, reserved=(), face=None) -> str | None:
+    """One local geometry example, only after a failed placement. No promised sightline."""
+    if not getattr(body, "max_block_cells_per_snapshot", 0):
+        return None
+    offsets = tuple(FACE_NORMALS.values())
+    adjacent = [offset_pos(pos, d) for d in offsets]
+    if face in FACE_NORMALS:
+        adjacent = [tuple(v - d for v, d in zip(pos, FACE_NORMALS[face]))]
+    adjacent.sort(key=lambda cell: cell[1])
+    # Up to two temporary blocks plus their anchor fit in a single
+    # Manhattan-radius-three read (63 cells). Prefer a shorter chain.
+    edges = [(cell, offset_pos(cell, d)) for cell in adjacent if cell not in reserved for d in offsets]
+    if not edges:
+        return None
+    cells = dict.fromkeys(p for edge in edges for p in edge)
+    cells.update((offset_pos(p, d), None) for _, p in edges for d in offsets)
+    try:
+        facts = read_block_facts(body, tuple(cells))
+    except ValueError:
+        return None
+    air = {p for p, fact in facts.items() if normalize_block_type(str(fact.data.get("type"))) in AIR_TYPES}
+    if pos not in air:
+        return None
+    air.discard(pos)
+    air.difference_update(reserved)
+    caution = "Check sightline and whether that space must stay open."
+    for cell, anchor in edges:
+        if cell in air and facts[anchor].data.get("state") == "SOLID":
+            return f"For {list(pos)}, possible temporary support at {list(cell)} beside solid {list(anchor)}. {caution}"
+    for cell, base in edges:
+        if cell in air and base in air:
+            for d in offsets:
+                anchor = offset_pos(base, d)
+                if facts[anchor].data.get("state") == "SOLID":
+                    return (f"For {list(pos)}, possible temporary supports in order: {list(base)} "
+                            f"beside solid {list(anchor)}, then {list(cell)}. {caution}")
+    return None
+
+
 def normalize_block_type(block_type: str) -> str:
     return block_type.removeprefix("minecraft:")
 
@@ -1119,7 +1294,22 @@ def _interaction_support_standable(perception: PerceptionResult) -> bool:
     return cell_is_solid_support(perception)
 
 
-def _entity_metrics(target: NearbyEntityTarget) -> dict[str, object]:
+def measured_entity_range(body: Body, target: NearbyEntityTarget, *, band: dict, context: dict,
+                          failure: str) -> dict | ToolResult:
+    """Check the refreshed entity, not the coordinates used to plan the approach."""
+    pos = body.get_state().pos
+    distance = dist(pos, target.pos)
+    vertical = fabs(pos[1] - target.pos[1])
+    metrics = {**context, "target": entity_metrics(target), "body_pos": list(pos),
+               "final_distance": distance, "final_vertical_delta": vertical}
+    if band["min_distance"] <= distance <= band["max_distance"] and vertical <= band["vertical_tolerance"]:
+        return metrics
+    return ToolResult(False, failure, True, metrics=metrics, next_suggestion=(
+        f"Target now {distance:.2f} blocks away (requested {band['min_distance']}..{band['max_distance']}), "
+        f"vertical gap {vertical:.2f} (limit {band['vertical_tolerance']}). Recheck its position."))
+
+
+def entity_metrics(target: NearbyEntityTarget) -> dict[str, object]:
     return {
         "id": target.entity_id,
         "name": target.name,

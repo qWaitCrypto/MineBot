@@ -1,4 +1,5 @@
-"""Plan ladder S4: notices instead of wakes, low water, the LADDER section (plan-ladder-20261028.md §7.4-§7.5)."""
+import pytest
+"""Ladder notices, low work thresholds and the LADDER context section."""
 import asyncio
 import time
 
@@ -6,28 +7,37 @@ from minebot.app.ladder_view import LADDER_SECTION_CHARS, LadderNotices, ladder_
 from minebot.app.session import AgentSession, SessionCommand
 from tests.unit.test_agent_session import build_parts
 
-WALK = {"kind": "call", "tool": "fake", "arguments": {}, "intent": "x"}
+
+@pytest.fixture(autouse=True)
+def _no_skill_floor(monkeypatch):
+    # These tests read the low-water wake itself; the skill floor that answers
+    # a dry ladder first is tested in test_ladder_floor.py.
+    import minebot.app.body_loop as body_loop
+    monkeypatch.setattr(body_loop, "FLOOR_DEFAULT", ())
+
+
+PROGRAM = {"code": "collect_resource(item='logs', count=8)", "timeout_s": 60}
 
 
 def _state(states):
     def state_of(item):
-        return states.get(item["id"], {"state": "waiting"})
+        return states.get(item["id"], {"state": "offerable"})
     return state_of
 
 
 def test_the_ladder_section_shows_states_in_the_agents_order():
     now = time.time()
     record = {"profile": {"projects": [
-        {"id": "mine-iron", "intent": "Collect 24 raw_iron.", "status": "active", "work": WALK,
+        {"id": "mine-iron", "intent": "Collect 24 raw_iron.", "status": "active", "program": PROGRAM,
          "when": "it is daytime and a stone_pickaxe is held"},
-        {"id": "smelt", "intent": "Smelt iron.", "status": "active", "work": WALK},
-        {"id": "hunt", "intent": "Hunt cows.", "status": "active", "work": WALK},
+        {"id": "smelt", "intent": "Smelt iron.", "status": "active", "program": PROGRAM},
+        {"id": "hunt", "intent": "Hunt cows.", "status": "active", "program": PROGRAM},
         {"id": "portal", "intent": "Build a nether portal.", "status": "active", "when": "it is day"},
         {"id": "stronghold", "intent": "Find the stronghold.", "status": "active"},
-        {"id": "fence", "intent": "Fence.", "status": "paused", "work": WALK},
+        {"id": "fence", "intent": "Fence.", "status": "paused", "program": PROGRAM},
     ], "rules": [{"when": "a", "then": "b"}]}}
     states = {"mine-iron": {"state": "running", "since": now - 134},
-              "hunt": {"state": "set_aside", "since": now - 300,
+              "hunt": {"state": "failed", "since": now - 300,
                        "last_result": {"outcome": "blocked", "reason": "target_not_found"}}}
     notices = [{"at": now - 5, "item": "farm", "result": "completed"}]
     text = ladder_section(record, _state(states), timeline={"busy_since": now - 840, "runs": 3},
@@ -36,9 +46,8 @@ def test_the_ladder_section_shows_states_in_the_agents_order():
     assert lines[0] == "LADDER (your plan, in order; states are the Body's own record):"
     assert lines[1] == ("- running 2m14s: mine-iron [walk] Collect 24 raw_iron. "
                         "Fits when it is daytime and a stone_pickaxe is held.")
-    assert lines[2] == "- waiting: smelt [walk] Smelt iron."
-    assert lines[3] == ("- set aside 5m00s ago: hunt [walk] Hunt cows. "
-                        "Last: blocked (target_not_found); not changed since.")
+    assert lines[2] == "- offerable: smelt [walk] Smelt iron."
+    assert lines[3] == "- failed 5m00s ago: hunt [walk] Hunt cows. Last: blocked (target_not_found)."
     assert lines[4] == "- portal [look] Build a nether portal. Fits when it is day."
     assert lines[5] == "- stronghold [think] Find the stronghold."
     assert lines[6] == "- paused by you: fence [walk] Fence."
@@ -49,73 +58,59 @@ def test_the_ladder_section_shows_states_in_the_agents_order():
 
 def test_the_ladder_section_keeps_its_limit_by_dropping_the_oldest_notices():
     now = time.time()
-    record = {"profile": {"projects": [{"id": f"item-{n}", "intent": "x" * 250, "work": WALK} for n in range(12)]}}
+    record = {"profile": {"projects": [{"id": f"item-{n}", "intent": "x" * 250, "program": PROGRAM} for n in range(12)]}}
     notices = [{"at": now - n, "item": f"n{n}", "result": "completed", "reason": "r" * 250} for n in range(20)]
     text = ladder_section(record, _state({}), notices=notices, now=now)
     assert len(text) <= LADDER_SECTION_CHARS
     assert "- 0s ago: n0 completed" in text and "earlier notices not shown." in text
-    huge = {"profile": {"projects": [{"id": f"item-{n}", "intent": "x" * 900, "work": WALK,
+    huge = {"profile": {"projects": [{"id": f"item-{n}", "intent": "x" * 900, "program": PROGRAM,
                                       "when": "y" * 300} for n in range(32)]}}
     text = ladder_section(huge, _state({}), notices=notices, now=now)
-    # Every item keeps a line, shorter (S7: the ladder was cut after its first items).
+    # Every item keeps a line, shorter (otherwise the ladder is cut after its first items).
     assert len(text) <= LADDER_SECTION_CHARS
-    assert all(f"- waiting: item-{n} [walk]" in text for n in range(32))
+    assert all(f"- offerable: item-{n} [walk]" in text for n in range(32))
 
 
 def test_finished_items_are_named_once_off_the_ladder():
-    # S7: camp-kit had completed hours before the Agent said it would still
-    # set the respawn point (s7-later-20261029.md §8 D4-D5).
+    # camp-kit had completed hours before the Agent said it would still
+    # set the respawn point.
     now = time.time()
-    reported = {"outcome": "completed", "reported_steps": [
-        {"node": "work.steps[2]", "tool": "craft_item", "result": "missing_ingredients"}],
-        "inventory_change": {"feather": 2, "flint": -1}}
     record = {"profile": {"projects": [
-        {"id": "camp-kit", "intent": "Sleep in the bed.", "status": "active", "work": WALK},
-        {"id": "arrows", "intent": "Make arrows.", "status": "active", "work": WALK},
-        {"id": "farm", "intent": "Harvest.", "status": "active", "work": WALK, "standing": True},
+        {"id": "camp-kit", "intent": "Sleep in the bed.", "status": "active", "program": PROGRAM},
+        {"id": "farm", "intent": "Harvest.", "status": "active", "program": PROGRAM, "standing": True},
         {"id": "stronghold", "intent": "Find the stronghold.", "status": "done"},
-        {"id": "hunt", "intent": "Hunt cows.", "status": "active", "work": WALK},
+        {"id": "hunt", "intent": "Hunt cows.", "status": "active", "program": PROGRAM},
     ]}}
-    states = {"camp-kit": {"state": "done", "last_result": {"outcome": "completed"}},
-              "arrows": {"state": "done", "last_result": reported},
-              "farm": {"state": "waiting", "last_result": {"outcome": "completed", "inventory_change": {}}},
-              "hunt": {"state": "set_aside", "since": now - 60, "last_result": {
-                  "outcome": "needs_agent", "inventory_change": {},
-                  "stopped_at": {"node": "work.steps[1]", "tool": "search_for_entity",
-                                 "result": "target_not_found", "why": "decision_call_agent"}}}}
+    states = {"camp-kit": {"state": "completed", "last_result": {"outcome": "completed"}},
+              "farm": {"state": "offerable", "last_result": {"outcome": "completed", "inventory_change": {}}},
+              "hunt": {"state": "failed", "since": now - 60, "last_result": {
+                  "outcome": "needs_agent", "reason": "target_not_found", "inventory_change": {}}}}
     lines = ladder_section(record, _state(states), now=now).splitlines()
     assert lines[1:] == [
-        "- done: arrows [walk] Make arrows. Last: completed with 1 reported step (work.steps[2] craft_item: "
-        "missing_ingredients); inventory +2 feather, -1 flint; it stays until you mark it done, change it or "
-        "remove it.",
-        "- waiting: farm [walk] Harvest. Last: completed; inventory unchanged. (standing)",
-        "- set aside 1m00s ago: hunt [walk] Hunt cows. Last: needs_agent at work.steps[1] search_for_entity: "
-        "target_not_found; inventory unchanged; not changed since.",
+        "- offerable: farm [walk] Harvest. Last: completed; inventory unchanged. (standing)",
+        "- failed 1m00s ago: hunt [walk] Hunt cows. Last: needs_agent (target_not_found); inventory unchanged.",
         "- off the ladder now: camp-kit (completed), stronghold (done by you). read_life lists finished items; "
         "writing one's id again (standing, if it should repeat) brings it back.",
     ]
 
 
 def test_an_item_line_carries_its_account_once_it_has_run_twice():
-    # S7: arrow-kit ran 11 times, 9 handed back (s7-later-20261029.md §8 D6).
+    # arrow-kit ran many times, most handed back.
     now = time.time()
-    stop = {"node": "work.steps[3]", "tool": "search_for_entity", "result": "target_not_found",
-            "why": "decision_call_agent"}
     record = {"profile": {"projects": [
-        {"id": "arrow-kit", "intent": "Make arrows.", "status": "active", "work": WALK},
-        {"id": "farm", "intent": "Harvest.", "status": "active", "work": WALK}]}}
-    states = {"arrow-kit": {"state": "set_aside", "since": now - 300, "last_result": {
-        "outcome": "needs_agent", "inventory_change": {}, "stopped_at": stop}}}
+        {"id": "arrow-kit", "intent": "Make arrows.", "status": "active", "program": PROGRAM},
+        {"id": "farm", "intent": "Harvest.", "status": "active", "program": PROGRAM}]}}
+    states = {"arrow-kit": {"state": "failed", "since": now - 300, "last_result": {
+        "outcome": "needs_agent", "reason": "target_not_found", "inventory_change": {}}}}
     accounts = {"arrow-kit": {"runs": 11, "seconds": 3480, "outcomes": {"needs_agent": 9, "completed": 2},
-                              "rewrites": 6, "same_end_twice": stop},
+                              "rewrites": 6, "same_end_twice": {"reason": "target_not_found"}},
                 "farm": {"runs": 1, "seconds": 40, "outcomes": {"completed": 1}, "rewrites": 0}}
     lines = ladder_section(record, _state(states), now=now, account_of=accounts.get).splitlines()
     assert lines[1] == (
-        "- set aside 5m00s ago: arrow-kit [walk] Make arrows. Last: needs_agent at work.steps[3] "
-        "search_for_entity: target_not_found; inventory unchanged; not changed since. 11 runs, 58m00s: "
-        "9 handed back, 2 completed; the last two ended at the same step for the same reason "
-        "(work.steps[3] search_for_entity: target_not_found); rewritten 6 times.")
-    assert lines[2] == "- waiting: farm [walk] Harvest."
+        "- failed 5m00s ago: arrow-kit [walk] Make arrows. Last: needs_agent (target_not_found); "
+        "inventory unchanged. 11 runs, 58m00s: 9 handed back, 2 completed; the last two ended at the same step "
+        "for the same reason (target_not_found); rewritten 6 times.")
+    assert lines[2] == "- offerable: farm [walk] Harvest."
 
 
 def test_a_notice_says_what_changed_and_that_the_item_left():
@@ -174,41 +169,46 @@ def test_a_notice_does_not_wake_the_agent_and_arrives_with_its_next_turn():
     session.close()
 
 
-def test_low_water_wakes_the_agent_once_and_not_while_it_thinks(tmp_path):
+def test_a_ledger_that_runs_dry_is_said_once_as_a_deviation_and_not_as_low_water(tmp_path):
     from minebot.app.body_loop import BodyLoop
     from minebot.app.life_profile import LifeStore
     from minebot.app.runtime_state import RuntimeScope
     from tests.unit.test_body_loop import _runtime
 
     store = LifeStore(tmp_path, RuntimeScope("s", "w", "LadderBot"))
-    store.update_project("upsert", {"id": "a", "intent": "a", "work": WALK}, expected_revision=0, reason="r")
+    store.update_project("upsert", {"id": "a", "intent": "a", "program": PROGRAM}, expected_revision=0, reason="r")
     runtime, trace, _decision = _runtime()
-    woken = []
+    woken, posted = [], []
     runtime.notify_reflex_fact = woken.append
-    runtime.agent_thinking = True
+    runtime.post_wake = posted.append
+    runtime.agent_thinking = False
     loop = BodyLoop(runtime)
     loop.attach_life_store(store)
     frame = lambda: loop._frame({"facts": {"position": [0, 64, 0]}})  # noqa: E731
     frame()
-    assert woken == []
-    store.record_project_event("a", "started", who="decision")
+    assert posted == []
+    store.record_project_event("a", "started", who="decision", activity_id="ra")
     frame()
-    assert woken == []  # the Agent is thinking already
-    runtime.agent_thinking = False
+    # The need runs, so the Body has work; it is the last that can be started: the work left runs low.
+    assert [row["kind"] for row in posted] == ["running_low"]
+    store.record_project_result("a", {"outcome": "completed", "activity_id": "ra"})
     frame()
     frame()
-    assert [(fact["kind"], fact["running"], fact["wake"]) for fact in woken] == [("ladder_low", "a", True)]
-    # A new walk item ends this low water; the next one wakes again.
-    store.update_project("upsert", {"id": "b", "intent": "b", "work": WALK}, expected_revision=1, reason="r")
+    assert [row["kind"] for row in posted] == ["running_low", "nothing_workable"] and woken == []
+    # A new need ends the dry stretch; the next one is said again.
+    store.update_project("upsert", {"id": "b", "intent": "b", "program": PROGRAM}, expected_revision=1, reason="r")
     frame()
-    store.record_project_event("b", "started", who="decision")
+    store.record_project_event("b", "started", who="decision", activity_id="rb")
     frame()
-    assert len(woken) == 2
+    assert len(posted) == 3
+    store.record_project_result("b", {"outcome": "completed", "activity_id": "rb"})
+    frame()
+    assert [row["kind"] for row in posted] == ["running_low", "nothing_workable"] * 2 and woken == []
 
 
-def test_an_item_that_would_run_as_it_did_last_time_is_low_water_and_says_so(tmp_path):
-    # T7 2026-10-29: standing items completing with nothing changed kept the
-    # Body "busy" and the Agent asleep (s7-later-20261029.md §8.14).
+def test_an_item_with_a_prior_run_is_offered_with_its_account(tmp_path):
+    # Standing items completing with nothing changed kept the
+    # Body "busy" and the Agent asleep.
     from minebot.app import reflex_question as rq
     from minebot.app.body_loop import BodyLoop
     from minebot.app.life_profile import LifeStore
@@ -216,86 +216,25 @@ def test_an_item_that_would_run_as_it_did_last_time_is_low_water_and_says_so(tmp
     from tests.unit.test_body_loop import _runtime
 
     store = LifeStore(tmp_path, RuntimeScope("s", "w", "LadderBot"))
-    store.update_project("upsert", {"id": "wood", "intent": "logs", "work": WALK, "standing": True},
+    store.update_project("upsert", {"id": "wood", "intent": "logs", "program": PROGRAM, "standing": True},
                          expected_revision=0, reason="r")
     runtime, trace, _decision = _runtime()
-    woken = []
+    woken, posted = [], []
     runtime.notify_reflex_fact = woken.append
+    runtime.post_wake = posted.append
     loop = BodyLoop(runtime)
     loop.attach_life_store(store)
     here = {"position": [24.5, 48.0, 1.5], "inventory": {"jungle_log": 6, "oak_log": 3}}
     frame = lambda facts: loop._frame({"facts": facts})["facts"]  # noqa: E731
-    assert "ladder_same_run" not in frame(here) and woken == []
+    assert not frame(here).get("ladder_accounts") and woken == []
     store.record_project_event("wood", "started", who="decision", activity_id="r1")
     store.record_project_result("wood", {"outcome": "completed", "activity_id": "r1",
                                          "start_position": [24.3, 48.0, 1.4], "position": [24.3, 48.0, 1.4],
                                          "inventory_counts": {"jungle_log": 6, "oak_log": 3},
                                          "inventory_change": {}})
     facts = frame(here)
-    assert facts["ladder_same_run"] == ["wood"] and rq.idle_options(facts).get("project_wood") is None
-    frame(here)
-    assert [(fact["kind"], fact["same_as_last_run"]) for fact in woken] == [("ladder_low", ["wood"])]
-    assert "wood completed last time with nothing changed" in woken[0]["note"]
-    assert [event["project"] for event in trace.events if event["event"] == "ladder_item_withheld"] == ["wood"]
-    # The Body changes: the item is offered again and the low water ends.
-    assert "ladder_same_run" not in frame({**here, "position": [30.0, 64.0, 2.0]})
-
-
-def test_items_offered_for_a_minute_and_none_started_wake_the_agent_once(tmp_path):
-    # S7 2026-10-29: after the yield food-stock-2 was offered in every idle
-    # frame and Decision chose stay 18,172 times; nobody heard of it for 6.5
-    # hours (s7-later-20261029.md §8 D3).
-    from minebot.app.body_loop import BodyLoop
-    from minebot.app.life_profile import LifeStore
-    from minebot.app.runtime_state import RuntimeScope
-    from tests.unit.test_body_loop import _runtime
-
-    store = LifeStore(tmp_path, RuntimeScope("s", "w", "LadderBot"))
-    food = {"id": "food", "intent": "Cook 8 beef.", "when": "fewer than 8 cooked food are carried", "work": WALK}
-    store.update_project("upsert", food, expected_revision=0, reason="r")
-    runtime, _trace, _decision = _runtime()
-    woken = []
-    runtime.notify_reflex_fact = woken.append
-    loop = BodyLoop(runtime)
-    loop.attach_life_store(store)
-    facts, options = {"position": [0, 64, 0]}, {"project_food": "work on food", "stay": "stay"}
-    check = loop._check_none_started
-    check(facts, options, "stay", now=0.0)
-    check(facts, options, "unknown", now=20.0)  # a timeout is no choice
-    check(facts, options, "seek_player", now=59.0)
-    assert woken == []
-    check({**facts, "agent_thinking": True}, options, "stay", now=61.0)
-    assert woken == []  # not while the Agent thinks
-    check(facts, options, "stay", now=62.0)
-    assert [(fact["kind"], fact["reason"], fact["wake"], fact["offered"], fact["chosen_instead"], fact["idle_s"])
-            for fact in woken] == [("ladder_low", "none_started", True, ["food"], {"stay": 3, "seek_player": 1}, 62)]
-    check(facts, options, "stay", now=300.0)
-    assert len(woken) == 1  # once per stretch
-
-    # The Agent changes its ladder: a new stretch.
-    store.update_project("upsert", {**food, "when": "it is day"}, expected_revision=1, reason="r")
-    loop.current_life_profile()
-    check(facts, options, "stay", now=310.0)
-    check(facts, options, "stay", now=369.0)
-    assert len(woken) == 1
-    check(facts, options, "stay", now=371.0)
-    assert len(woken) == 2 and woken[-1]["idle_s"] == 61
-
-    # An item starts, or none is offered: the stretch ends.
-    check(facts, options, "project_food", now=380.0)
-    check(facts, options, "stay", now=400.0)
-    check(facts, {"stay": "stay"}, "stay", now=430.0)
-    check(facts, options, "stay", now=440.0)
-    check(facts, options, "stay", now=499.0)
-    assert len(woken) == 2
-    check(facts, options, "stay", now=500.0)
-    assert len(woken) == 3 and woken[-1]["idle_s"] == 60
-
-    # Decision calling the Agent itself is that stretch's one wake.
-    check(facts, options, "project_food", now=510.0)
-    check(facts, options, "call_agent", now=520.0)
-    check(facts, options, "stay", now=600.0)
-    assert len(woken) == 3
+    assert "it completed" in rq.idle_options(facts)["need_wood"]
+    assert woken == [] and posted == []
 
 
 def test_shots_say_who_loosed_the_arrows_and_at_what():

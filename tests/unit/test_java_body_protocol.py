@@ -286,6 +286,7 @@ def test_navigation_carries_finite_body_profile_without_strategy_fields() -> Non
         allow_ascend=True,
         allow_descend=False,
         allow_swim=False,
+        aquatic_traversal=False,
         max_fall_depth=2,
         max_water_drop_depth=8,
     )
@@ -294,12 +295,13 @@ def test_navigation_carries_finite_body_profile_without_strategy_fields() -> Non
     assert navigation["max_expand"] == 1200
     assert navigation["allow_diagonal"] is False
     assert navigation["allow_swim"] is False
+    assert navigation["aquatic_traversal"] is False
     assert navigation["max_water_drop_depth"] == 8
     assert "blocks" not in navigation
     assert "target_count" not in navigation
 
 
-def test_navigation_governed_break_contract_is_explicit_and_bounded() -> None:
+def test_navigation_lets_the_walk_break_what_is_in_the_way() -> None:
     protocol = JavaBodyProtocol()
     hello = protocol.hello()
     protocol.feed({
@@ -313,46 +315,11 @@ def test_navigation_governed_break_contract_is_explicit_and_bounded() -> None:
         "request_types": ["HELLO", "NAVIGATE"],
     })
 
-    navigation = protocol.navigate(
-        "MineBot_1",
-        "nav-governed-1",
-        {"kind": "xz", "x": 8, "z": 0},
-        allow_break=True,
-        break_budget=3,
-        break_context="travel",
-        denied_mutations=[[1, 64, 0]],
-    )
+    navigation = protocol.navigate("MineBot_1", "nav-1", {"kind": "xz", "x": 8, "z": 0})
 
     assert navigation["allow_break"] is True
-    assert navigation["break_budget"] == 3
-    assert navigation["break_context"] == "travel"
-    assert navigation["denied_mutations"] == [[1, 64, 0]]
-    assert "blocks" not in navigation
-    assert "radius" not in navigation
-
-
-def test_navigation_rejects_implicit_or_unbounded_break_authority() -> None:
-    protocol = JavaBodyProtocol()
-    hello = protocol.hello()
-    protocol.feed({
-        "channel": "fakeplayer-body",
-        "type": "HELLO_ACK",
-        "request_id": hello["request_id"],
-        "protocol": "fakeplayer-body/1",
-        "minecraft_version": "26.1.2",
-        "max_request_bytes": 16384,
-        "max_requests_per_second": 40,
-        "request_types": ["HELLO", "NAVIGATE"],
-    })
-
-    with pytest.raises(ValueError, match="positive break_budget"):
-        protocol.navigate(
-            "MineBot_1",
-            "nav-governed-2",
-            {"kind": "xz", "x": 8, "z": 0},
-            allow_break=True,
-            break_context="travel",
-        )
+    for budget in ("break_budget", "break_context", "denied_mutations", "blocks", "radius"):
+        assert budget not in navigation
 
 
 def test_protocol_version_mismatch_fails_closed() -> None:

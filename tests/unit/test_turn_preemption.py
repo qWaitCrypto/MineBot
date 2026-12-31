@@ -1,7 +1,7 @@
 """A running Agent turn is cancelled only for what the queue leases next.
 
-Villa run 2026-10-16: a task continuation (priority 50) was queued at 02:20 and
-stayed queued for 3 hours, because reflex facts (75) were always leased ahead of
+A task continuation (priority 50) was queued and stayed queued for hours,
+because reflex facts (75) were always leased ahead of
 it. The check for "is something waiting that may cancel the turn" ignored the
 reflex facts and saw only the continuation, so every turn was cancelled as soon
 as the next fact arrived: 292 of 345 turns, 63% of the wall time.
@@ -58,8 +58,8 @@ def test_a_person_speaking_cancels_the_turn_even_behind_reflex_facts(kind):
     _fact(queue, "a1")
     _fact(queue, "a2")
     queue.enqueue(WorkIntentKind.MESSAGE, source="player", payload={"text": "stop that"})
-    reason, interrupt_body = _queued_preemption(queue, "agent_turn")
-    assert reason == "player" and interrupt_body is False
+    reason, interrupt_body, message = _queued_preemption(queue, "agent_turn")
+    assert reason == "player" and interrupt_body is False and message is True
     # and the message really is what is leased next
     assert queue.lease_next().kind is WorkIntentKind.MESSAGE
 
@@ -78,7 +78,7 @@ def test_a_control_command_cancels_the_turn_and_the_body(kind):
     queue = _queue(kind)
     _fact(queue)
     queue.enqueue(WorkIntentKind.PAUSE, source="user", payload={"reason": "pause"})
-    assert _queued_preemption(queue, "agent_turn") == ("pause", True)
+    assert _queued_preemption(queue, "agent_turn") == ("pause", True, False)
 
 
 def _supervise(kind: str, arrive):
@@ -145,7 +145,7 @@ def test_every_waiting_reflex_fact_is_told_in_one_turn():
 
 @QUEUES
 def test_a_resumed_plan_that_hands_back_again_wakes_the_agent_again(kind):
-    # run-2 of eval-20261020-m1: a resumed plan ended needs_agent a second
+    # A resumed plan ended needs_agent a second
     # time; keyed by activity and status alone it was absorbed by the first.
     from minebot.app.session import reflex_fact_dedupe_key
     queue = _queue(kind)
@@ -159,3 +159,98 @@ def test_a_resumed_plan_that_hands_back_again_wakes_the_agent_again(kind):
                         payload={"fact": second}, dedupe_key=reflex_fact_dedupe_key(second))
     assert again.intent_id == one.intent_id
     assert two.intent_id != one.intent_id
+
+
+@QUEUES
+@pytest.mark.parametrize("status", ["protecting", "fleeing", "fighting", "handoff_requested"])
+def test_danger_handled_by_the_reflex_layer_does_not_cancel_a_running_turn(kind, status):
+    """Decision and the reflex layer handle danger; a long Agent turn is not cut short for it."""
+    queue = _queue(kind)
+    _fact(queue, "a1", status)
+    assert _queued_preemption(queue, "agent_turn") is None
+
+
+def _body_event(queue, name):
+    return queue.enqueue(WorkIntentKind.BODY_EVENT, source="body_event", payload={"event": {"name": name}})
+
+
+@QUEUES
+def test_a_death_behind_an_older_body_event_still_cancels_the_turn(kind):
+    """An older respawn is queued first; a death after it revokes what the turn stands on."""
+    queue = _queue(kind)
+    _body_event(queue, "respawned")
+    _body_event(queue, "death")
+    assert _queued_preemption(queue, "agent_turn") is not None
+
+
+@QUEUES
+def test_a_death_cancels_a_responses_turn_and_is_not_taken_for_a_message(kind):
+    """On the Responses route a person's message is steered into the running turn; a death is no message: it
+    cancels the turn at once and is what the queue serves next."""
+    from types import SimpleNamespace
+
+    queue = _queue(kind)
+    _fact(queue, "running")
+    queue.lease_next()
+    session = object.__new__(AgentSession)
+
+    async def idle():
+        return True
+
+    session.work_queue, session._trace = queue, lambda *_a, **_k: None
+    session.parts = SimpleNamespace(runtime=SimpleNamespace(native_responses=True, wait_for_turn_execution_idle=idle))
+
+    async def scenario():
+        async def turn():
+            await asyncio.sleep(0.6)
+            return "finished"
+
+        task = asyncio.create_task(session._run_supervised(
+            turn(), work_kind="agent_turn", admission_version=queue.notification_version))
+        await asyncio.sleep(0.1)
+        _body_event(queue, "death")
+        return await task
+
+    assert asyncio.run(scenario()) is _WORK_PREEMPTED
+    leased = queue.lease_next()
+    assert leased.kind is WorkIntentKind.BODY_EVENT and leased.payload["event"]["name"] == "death"
+
+@QUEUES
+@pytest.mark.parametrize("name", ["respawned", "underAttack"])
+def test_player_message_waiting_at_a_body_wake_reaches_the_same_request(kind, name):
+    from tests.unit.test_agent_session import build_parts
+
+    calls = []
+    queue = _queue(kind)
+    session = AgentSession(lambda goal: build_parts(goal, calls, []), work_queue=queue)
+    session.submit(SessionCommand.message("working"))
+    asyncio.run(session.step())
+    _body_event(queue, name)
+    session.submit(SessionCommand.message("this round ended"))
+    session.submit(SessionCommand.message("separate next question", sender="Steve"))
+    asyncio.run(session.step())
+
+    assert len(calls) == 2
+    assert "BODY_EVENT:" in calls[-1] and name in calls[-1]
+    assert "this round ended" in calls[-1]
+    assert "separate next question" not in calls[-1]
+    assert queue.pending_count() == 1
+    asyncio.run(session.step())
+    assert len(calls) == 3 and "separate next question" in calls[-1]
+    assert queue.pending_count() == 0
+    session.close()
+
+
+@QUEUES
+def test_death_still_gets_recovery_before_a_waiting_message(kind):
+    from tests.unit.test_agent_session import build_parts
+
+    calls = []
+    queue = _queue(kind)
+    session = AgentSession(lambda goal: build_parts(goal, calls, []), work_queue=queue)
+    _body_event(queue, "death")
+    session.submit(SessionCommand.message("this round ended"))
+    asyncio.run(session.step())
+    assert queue.queued_intents(WorkIntentKind.MESSAGE)
+    assert all("this round ended" not in call for call in calls)
+    session.close()

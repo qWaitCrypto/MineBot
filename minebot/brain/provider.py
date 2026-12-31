@@ -1,7 +1,6 @@
 """Provider-blind model configuration (framework-agnostic, no SDK import).
 
-This is the *data* half of the Model Provider seam
-(`docs/design-docs/agent-layer-architecture.md` §6.1). It carries zero coupling
+This is the *data* half of the Model Provider seam. It carries zero coupling
 to any agent framework or LLM vendor, so the agent core (`brain/`) can read a
 provider's capabilities to gate behaviour without importing the SDK.
 

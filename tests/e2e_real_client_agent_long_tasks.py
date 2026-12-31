@@ -245,8 +245,8 @@ def run_case(args, case):
     try:
         with RealClientIpc(timeout_s=10) as ipc:
             initial = ipc.state()
-            if not initial.get("ready") or not initial.get("disposable_world") or initial.get("any_process_active"):
-                raise RuntimeError("client must be ready, idle and explicitly disposable before setup")
+            if not initial.get("ready") or initial.get("any_process_active"):
+                raise RuntimeError("client must be ready and idle before setup")
         goal = prepare(case, rcon, report)
         with RealClientIpc(timeout_s=10) as ipc:
             report["initial_body_state"] = ipc.state()

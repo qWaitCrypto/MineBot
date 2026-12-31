@@ -1,6 +1,7 @@
 {
   "schema_version": 1,
-  "goal_id": "fakeplayer-generalization-ag-closure-20260722",
+  "goal_id": "fakeplayer-survival-generalization",
+  "scope": "Historical observations for offline checks. Available replays have recorded results. The original worlds, logs and replay executors are not bundled.",
   "world_fixture": {
     "id": "world-golden",
     "reset_command": "tools/reset-world.sh",
@@ -115,10 +116,8 @@
   ],
   "scenarios": [
     {
-      "id": "r24-oak-domain-governance-ambiguity",
-      "source_runs": ["r15", "r24"],
+      "id": "oak-domain-governance-ambiguity",
       "world_fixture": "world-golden",
-      "historical_world_ids": ["39865df"],
       "start": {"kind": "point", "value": [38, 75, -70], "status": "recorded"},
       "target": {"kind": "block_domain", "value": "oak_log domain around [38,75,-70]"},
       "terminal": {
@@ -127,18 +126,15 @@
         "mutation_result": "no_player_block_changed"
       },
       "mechanisms": ["target_discovery", "candidate_stand_domain", "mutation_governance", "terminal_verification"],
-      "replay": {"status": "pending", "mode": "direct_body_replay", "debt": "non-blocking historical-parity debt: exact terrain and the full candidate/deny sequence are not restored; current provider reach/governance coverage is supplied by the available compound replays"},
+      "replay": {"status": "pending", "mode": "direct_body_replay", "debt": "The original terrain and candidate rejection order have not been reconstructed. The water crossing and tree approach fixtures exercise related movement and block permissions."},
       "evidence": [
-        "docs/project.md:78-94",
-        "docs/worklog/active/a6-diverse-natural-long-run-20260715.md:183-192",
-        "logs/agentic-runtime/ag-20260721-r30/gate-report.json"
+        "The search exhausted the candidate oak log area around [38,75,-70]. Some approaches exceeded the budget and others had unknown structure risk.",
+        "No player block changed during the failed approach."
       ]
     },
     {
-      "id": "r37-water-pocket-vertical-egress",
-      "source_runs": ["r37", "r40", "r41"],
+      "id": "water-pocket-vertical-egress",
       "world_fixture": "world-golden",
-      "historical_world_ids": ["39865df"],
       "start": {"kind": "point", "value": [61.7, 60.0, -54.5], "status": "recorded"},
       "target": {"kind": "dry_stand", "value": [61.5, 63.0, -54.5]},
       "terminal": {
@@ -150,7 +146,6 @@
       "replay": {
         "status": "available",
         "mode": "direct_body_replay",
-        "script": "tests/e2e_body_go_to_surface.py",
         "case": "mobility_egress",
         "repeat_runs": 2,
         "observed": {
@@ -170,19 +165,17 @@
           "mutation_events": [],
           "terminal_surface_verified": true
         },
-        "debt": "This is a deterministic provider-local egress fixture; it does not claim byte-for-byte historical world parity with r37."
+        "debt": "The controlled egress test used a different water pocket from the original failure."
       },
       "evidence": [
-        "docs/worklog/active/a6-diverse-natural-long-run-20260715.md:908-964",
-        "docs/worklog/active/a6-diverse-natural-long-run-20260715.md:966-994"
+        "The original route ended underwater without reaching a dry foothold.",
+        "A controlled replay reached a verified surface with 16 swim steps and one ascent, without changing terrain."
       ]
     },
     {
-      "id": "r45-water-adjacent-tree-approach",
-      "source_runs": ["r45", "r62", "r68", "r69"],
+      "id": "water-adjacent-tree-approach",
       "world_fixture": "world-golden",
-      "historical_world_ids": ["world-dda16a49e20c45228898dbf71de202f4", "world-7c5c0b4f11104405829918345860a512"],
-      "start": {"kind": "historical_anchor", "value": "r68 start position", "status": "recorded_in_worklog"},
+      "start": {"kind": "historical_anchor", "value": "Across the water from the tree stand. Exact start coordinates unavailable.", "status": "historical_description"},
       "target": {"kind": "block_domain", "value": "oak logs on higher ground behind a continuous water band"},
       "terminal": {
         "reason": "candidate_targets_exhausted",
@@ -191,34 +184,27 @@
       },
       "mechanisms": ["candidate_stand_domain", "water_vertical_reachability", "mutation_governance", "terminal_verification"],
       "compound": true,
-      "replay": {"status": "available", "mode": "direct_body_replay", "script": "tests/e2e_fakeplayer_generalization_replay.py", "repeat_runs": 2, "observed": {"water_cells": 30, "tree_cells": 3, "governance_reason": "break_denied:player_structure_risk", "governance_target_after": "stone", "resource_reason": "collected", "dry_terminal_reasons": ["no_path", "budget_exceeded"], "dry_zero_progress": true, "navigation_fallback_attempts": 1, "fallback_profile": "governed_mobility", "fallback_movement_minimums": {"swim": 1, "ascend": 1}, "inventory_oak_log": 1, "owner": null}, "debt": "This is a deterministic co-occurrence replay; it does not claim byte-for-byte historical world parity with r68."},
+      "replay": {"status": "available", "mode": "direct_body_replay", "repeat_runs": 2, "observed": {"water_cells": 30, "tree_cells": 3, "governance_reason": "break_denied:player_structure_risk", "governance_target_after": "stone", "resource_reason": "collected", "dry_terminal_reasons": ["no_path", "budget_exceeded"], "dry_zero_progress": true, "navigation_fallback_attempts": 1, "fallback_profile": "swim", "fallback_movement_minimums": {"swim": 1, "ascend": 1}, "inventory_oak_log": 1, "owner": null}, "debt": "The replay recreates the crossing and the protected block together. The original terrain is unavailable."},
       "evidence": [
-        "docs/worklog/active/ag-r64-tree-domain-anchor-20260722.md:142-181",
-        "docs/worklog/active/ag-r64-tree-domain-anchor-20260722.md:183-204",
-        "logs/agentic-runtime/ag-r68-resource-stand-range-20260722/gate-report.json",
-        "logs/agentic-runtime/ag-r69-lower-tree-candidate-20260722/gate-report.json"
+        "A dry route could not reach the higher tree across the water. The protected stone remained intact.",
+        "A single swimming fallback reached the tree and acquired one oak log. The Body released control after collection."
       ]
     },
     {
-      "id": "r48-unarmed-stone-capability",
-      "source_runs": ["r48"],
+      "id": "unarmed-stone-capability",
       "world_fixture": "world-golden",
-      "historical_world_ids": ["world-3a02e46173b3484990d02ac3d5c3dbd1"],
       "start": {"kind": "point", "value": [0, 58, 0], "status": "recorded"},
       "target": {"kind": "natural_block", "value": "stone edge in a surface route"},
       "terminal": {"reason": "break_timeout", "contrast": "wooden_pickaxe_allows_break"},
       "mechanisms": ["candidate_stand_domain", "mutation_governance", "terminal_verification"],
       "replay": {"status": "available", "mode": "direct_body_replay", "debt": null},
       "evidence": [
-        "docs/worklog/active/ag-r48-pickaxe-capability-planner-closure-20260721.md:8-21",
-        "docs/worklog/active/ag-r48-pickaxe-capability-planner-closure-20260721.md:23-50"
+        "Breaking the stone edge unarmed timed out. The same kind of edge could be broken with a wooden pickaxe."
       ]
     },
     {
       "id": "golden-spawn-autonomous-frontier-egress",
-      "source_runs": ["ag-20260723-032420", "ag-20260723-060009"],
       "world_fixture": "world-golden",
-      "historical_world_ids": ["world-437771f509bd4fa6891943a2d43b9276", "world-1c212fbcba9b4749b2509df6a301d871"],
       "start": {"kind": "runtime_spawn", "value": [0, 70, 0], "status": "recorded"},
       "target": {
         "kind": "autonomous_frontier_egress",
@@ -241,8 +227,6 @@
         "status": "available",
         "mode": "production_trace_plus_direct_body_probe",
         "scripts": [
-          "tests/e2e_golden_spawn_frontier_replay.py",
-          "tests/e2e_basin_cross_probe.py",
           "tests/e2e_i14_predicate_ab_probe.py",
           "tests/e2e_i14_safe_lane_probe.py",
           "tests/e2e_i14_reachability_ab_probe.py"
@@ -251,7 +235,6 @@
           "autonomous_frontier_anchor": [-44.002, 67.0, -25.543],
           "post_anchor_distance_consumed": [1.19, 0.947],
           "spawn_frontier_replay": {
-            "report": "logs/agentic-runtime/q1-spawn-frontier-replay-current.json",
             "verdict": "pass",
             "calls": 2,
             "target_descriptor": {
@@ -267,10 +250,9 @@
             "mutation_events": 0
           },
           "downstream_governed_probe": {
-            "report": "logs/agentic-runtime/q1-basin-cross-current.json",
             "verdict": "pass",
             "trigger_reason": "recovery_exhausted:no_path",
-            "fallback_profile": "governed_mobility",
+            "fallback_profile": "swim",
             "horizontal_displacement": 18.445,
             "tool_reason": "mobility_blocked",
             "blocks_found": 0
@@ -279,75 +261,57 @@
         "debt": null
       },
       "evidence": [
-        "logs/agentic-runtime/ag-20260723-032420/gate-report.json",
-        "logs/agentic-runtime/ag-20260723-060009/gate-report.json",
-        "logs/agentic-runtime/q1-spawn-frontier-replay-current.json",
-        "logs/agentic-runtime/q1-basin-cross-current.json",
-        "tests/e2e_golden_spawn_frontier_replay.py",
-        "tests/e2e_basin_cross_probe.py",
-        "tests/e2e_i14_predicate_ab_probe.py",
-        "tests/e2e_i14_safe_lane_probe.py",
-        "tests/e2e_i14_reachability_ab_probe.py"
+        "The recorded exploration stopped near the same frontier on both attempts. The reconstructed anchor was 0.196 blocks from the observed position.",
+        "Two exploration calls left no pending action, controller or terrain mutation. A separate swimming probe moved 18.445 blocks horizontally without finding a target.",
+        "The linked read-only probes compare fluid hazards, safe swimming lanes and route reachability."
       ]
     },
     {
-      "id": "r22-material-chain-partial",
-      "source_runs": ["r22", "r35", "r36"],
+      "id": "material-chain-partial",
       "world_fixture": "world-golden",
-      "historical_world_ids": ["39865df"],
       "start": {"kind": "runtime_start", "value": "empty-handed golden-world start", "status": "recorded"},
       "target": {"kind": "material_chain", "value": "wood -> stone -> coal/torches -> raw iron -> craft/equip"},
       "terminal": {"reason": "typed_yield", "progress": ["wood", "crafting_table", "wooden_pickaxe", "stone_pickaxe", "coal", "16_torches", "3_raw_iron"], "satisfied": false},
       "mechanisms": ["craft_smelt_equip", "terminal_verification"],
       "replay": {"status": "available", "mode": "direct_body_subchain_replay", "debt": "full cross-objective composition still requires an Agent-owned replay"},
       "evidence": [
-        "docs/project.md:68-76",
-        "docs/worklog/active/a6-diverse-natural-long-run-20260715.md:792-852"
+        "The inventory reached a stone pickaxe, 16 torches and three raw iron. The run yielded before smelting and equipping the final kit."
       ]
     },
     {
-      "id": "r22-passive-entity-and-pickup-gap",
-      "source_runs": ["r22", "r24", "r43"],
+      "id": "passive-entity-and-pickup-gap",
       "world_fixture": "world-golden",
-      "historical_world_ids": ["39865df"],
       "start": {"kind": "runtime_start", "value": "empty-handed golden-world start", "status": "recorded"},
       "target": {"kind": "entity_domain", "value": "pig, cow, sheep plus accepted drops"},
       "terminal": {"reason": "entity_combat_not_covered", "secondary_reasons": ["passive_entities_absent_from_fixture", "search_entity_not_found"]},
       "mechanisms": ["entity_combat_pickup", "terminal_verification"],
-      "replay": {"status": "debt", "mode": "direct_body_replay", "debt": "Q3 entity-combat debt: freeze deterministic passive entities without a second writer, then verify kill and pickup attribution"},
+      "replay": {"status": "debt", "mode": "direct_body_replay", "debt": "Stage passive entities under a single controller and verify who killed each animal and collected its drops."},
       "evidence": [
-        "docs/worklog/active/a6-diverse-natural-long-run-20260715.md:348-395",
-        "docs/worklog/active/ag-r43-autonomy-gate-20260720.md:43-57"
+        "The fixture lacked the requested passive animals. The failed entity search provides no evidence of kills or collected drops."
       ]
     },
     {
-      "id": "r25b-r27-owner-cancellation-recovery",
-      "source_runs": ["r25b", "r27", "r32"],
+      "id": "owner-cancellation-recovery",
       "world_fixture": "world-golden",
-      "historical_world_ids": ["39865df"],
-      "start": {"kind": "runtime_start", "value": "water-adjacent active movement", "status": "recorded_in_worklog"},
+      "start": {"kind": "runtime_start", "value": "water-adjacent active movement", "status": "historical_description"},
       "target": {"kind": "body_lifecycle", "value": "cancel, death/respawn, and owner reconciliation"},
       "terminal": {"reason": "body_action_timeout", "secondary_reasons": ["move_start_failed", "owner_moveTo_stale", "execution_not_idle_after_preempt"]},
       "mechanisms": ["cancellation_recovery", "terminal_verification"],
       "replay": {"status": "available", "mode": "direct_body_replay", "debt": null},
       "evidence": [
-        "docs/worklog/active/a6-diverse-natural-long-run-20260715.md:395-498",
-        "docs/worklog/active/a6-diverse-natural-long-run-20260715.md:698-790"
+        "A movement timeout near water left the previous movement owner active. The checks cover cancellation, respawn and a return to idle before the next movement starts."
       ]
     },
     {
-      "id": "r30-scan-page-terminal",
-      "source_runs": ["r30", "r31", "r62"],
+      "id": "scan-page-terminal",
       "world_fixture": "world-golden",
-      "historical_world_ids": ["39865df", "world-1f50452636294a49a542d070d67ee68f"],
-      "start": {"kind": "runtime_start", "value": "exploration state with paged findBlocks result", "status": "recorded_in_worklog"},
+      "start": {"kind": "runtime_start", "value": "exploration state with paged findBlocks result", "status": "historical_description"},
       "target": {"kind": "perception_contract", "value": "positive candidates survive partial scans and complete scans distinguish unloaded boundary"},
       "terminal": {"reason": "scan_page_limit", "secondary_reasons": ["candidate_targets_exhausted", "budget_exhausted", "unloaded_boundary_misclassification"]},
       "mechanisms": ["target_discovery", "terminal_verification"],
       "replay": {"status": "available", "mode": "direct_body_replay", "debt": null},
       "evidence": [
-        "docs/project.md:42-67",
-        "docs/worklog/active/ag-r62-aquatic-exploration-gate-20260721.md:41-63"
+        "An incomplete scan can still return useful targets. Exhausting the page budget is distinct from reaching an unloaded boundary or exhausting all candidates."
       ]
     }
   ]

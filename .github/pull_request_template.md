@@ -1,48 +1,14 @@
-## Problem Boundary
+## What changes for the player or developer?
 
-<!-- What exact problem does this PR solve? -->
+<!-- Describe the problem and the result. Link the issue if there is one. -->
 
-## Non-Goals
+## How did you check it?
 
-<!-- What does this PR deliberately not change? -->
+<!-- Give commands and results. For gameplay, include what changed in the world
+or inventory and distinguish simulated tests from a live game. For docs,
+mention which steps you tried. -->
 
-## Architecture And Safety
+## Limitations
 
-<!--
-Which layer owns this behavior? Does it affect Brain/Body boundaries, the
-single-writer rule, transport, player-build protection, shared worlds, secrets,
-or player data?
--->
-
-## Authoritative Evidence
-
-<!--
-Show the positive result using world, inventory, server-event, or other terminal
-facts. Model text and command acceptance are not completion evidence.
--->
-
-## Negative / Regression Case
-
-<!-- For a known failure or a necessary boundary, show the relevant regression.
-     Scale verification to this change; a trivial edit needs no invented case. -->
-
-## Verification
-
-```text
-# Exact commands and results
-```
-
-<!-- Use TESTING.md: focused behavioral regression and the relevant real task.
-     Label mock, directed Body and real-model Agent evidence separately. -->
-
-## Still Unproved
-
-<!-- List environment, runtime, platform, or behavior that this PR did not prove. -->
-
-## Checklist
-
-- [ ] The change is bounded and contains no unrelated cleanup.
-- [ ] I preserved Brain/Body ownership and terminal-truth semantics.
-- [ ] I did not broaden mutation permission to make a scenario pass.
-- [ ] I added or identified positive and negative evidence proportional to risk.
-- [ ] I removed secrets, private world content, generated caches, and player data.
+<!-- Remove this section if none. Mention untested platforms, changes to
+control or world access, and any migration needed. Keep private data out. -->

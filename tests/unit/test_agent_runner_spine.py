@@ -6,13 +6,13 @@ import unittest
 
 from agents.exceptions import MaxTurnsExceeded, UserError
 from agents.items import MessageOutputItem, ToolCallItem, ToolCallOutputItem
-from agents.run_config import CallModelData, ModelInputData
 
 from minebot.app.config import agent_language_from_env
 from minebot.app.console import parse_collect_goal
 from minebot.app.runner import (
     AgentRuntime,
     BodyRecoveryRequired,
+    ModelTurnTransportError,
     RecoveryOutcome,
     RuntimeRunContext,
     RuntimeTrace,
@@ -31,7 +31,6 @@ from minebot.app.conversation_tools import (
     conversation_archive_query_projector,
     conversation_archive_turn_projector,
 )
-from minebot.app.phase1_runtime import exploration_observation_projector
 from minebot.app.tasks import task_artifact_projector
 from minebot.app.wiring import build_agent_runtime
 from minebot.brain.composition import (
@@ -44,16 +43,9 @@ from minebot.brain.modes import AgentSignal, ModeRuntime
 from minebot.brain.progress import ProgressAuthority
 from minebot.brain.registry import RegisteredTool, ToolRegistry, ToolSidecar, WeldContext
 from minebot.brain.persona import prompt_with_language
-from minebot.contract import (
-    BodyState,
-    LegalityDecision,
-    PerceptionResult,
-    Result,
-    ToolResult,
-    execution_checkpoint,
-)
+from minebot.contract import BodyState, PerceptionResult, Result, ToolResult, execution_checkpoint
 from minebot.game.body import ScarpetBody
-from minebot.game.errors import ActionReconciliationUnknownError, BodyActionTimeoutError, RconError
+from minebot.game.errors import RconError
 
 
 def body_state(x=0.0):
@@ -341,6 +333,48 @@ class AgentRunnerSpineTests(unittest.TestCase):
             )
         )
 
+    def test_silent_sdk_turn_does_not_replay_previous_speech_tools_or_task_note(self):
+        class SilentRun:
+            final_output = ""
+            new_items = []
+
+            def to_input_list(self):
+                return [
+                    {"role": "assistant", "content": "The previous route is clear."},
+                    {"type": "function_call", "name": "move_to", "arguments": "{}"},
+                    {"type": "function_call_output", "output": "Arrived."},
+                ]
+
+        spoken = []
+        context = AgentContext(system_prompt="sys", goal_text="explore")
+        runtime = AgentRuntime(
+            body=FakeBody(), registry=ToolRegistry(), agent_context=context,
+            lifecycle=LifecycleController(), mode_runtime=ModeRuntime(),
+            authority=ProgressAuthority(), speech_sink=spoken.append,
+        )
+        runtime.last_turn_final_text = "The previous route is clear."
+        runtime._record_run_result(SilentRun())
+        self.assertEqual(spoken, [])
+        self.assertEqual(context.session_messages(), [])
+        self.assertEqual(runtime.last_turn_final_text, "")
+        self.assertEqual(extract_run_observations(SilentRun()), [])
+
+        # A provider can deliver non-visible items and still have final text.
+        turn = SilentRun()
+        turn.new_items = [object()]
+        turn.final_output = "I am back."
+        self.assertEqual(extract_run_observations(turn), [
+            {"event": "assistant_final_output", "content": "I am back."},
+        ])
+
+        class Message:
+            content = [type("Text", (), {"text": "I am back."})()]
+
+        turn.new_items = [MessageOutputItem(agent=WeakAgent(), raw_item=Message())]  # type: ignore[arg-type]
+        runtime._record_run_result(turn)
+        self.assertEqual(spoken, ["I am back."])
+        self.assertEqual(context.session_messages(), [("assistant", "I am back.")])
+
     def test_visible_assistant_output_is_recorded_into_agent_context(self):
         class SpeechRunResult:
             final_output = "I found the first tree."
@@ -418,97 +452,6 @@ class AgentRunnerSpineTests(unittest.TestCase):
         asyncio.run(runtime.run_turn())
 
         self.assertEqual(spoken, [])
-
-    def test_sdk_tool_invokes_registered_tool_through_weld(self):
-        body = FakeBody()
-        tool = make_tool(body)
-        sdk_tool = sdk_tool_for(tool)
-        agent_context = AgentContext(system_prompt="sys", goal_text="collect")
-        authority = ProgressAuthority()
-        trace = RuntimeTrace()
-        runtime_context = RuntimeRunContext(
-            agent_context=agent_context,
-            weld_context=WeldContext(body=body, authority=authority, goal_text="collect"),
-            profile=ModeRuntime().profile_for(LifecycleState.ACTIVE),
-            trace=trace,
-        )
-
-        class Wrapper:
-            context = runtime_context
-
-        out = asyncio.run(sdk_tool.on_invoke_tool(Wrapper(), json.dumps({"dx": 2})))
-
-        self.assertTrue(out["success"])
-        self.assertEqual(out["reason"], "completed")
-        self.assertTrue(out["complete"])
-        self.assertEqual(body.x, 2.0)
-        self.assertIsNotNone(authority.last_action)
-        self.assertIsNone(runtime_context.weld_context.writer.holder)
-        self.assertIsNone(sdk_tool._failure_error_function)
-        self.assertFalse(sdk_tool._use_default_failure_error_function)
-        invoke_event = next(event for event in trace.snapshot() if event["event"] == "tool_invoke")
-        result_event = next(event for event in trace.snapshot() if event["event"] == "tool_result")
-        self.assertEqual(invoke_event["args_hash"], _canonical_args_hash_from_json(json.dumps({"dx": 2})))
-        self.assertEqual(result_event["args_hash"], invoke_event["args_hash"])
-        self.assertEqual(result_event["tactic_signature"], invoke_event["tactic_signature"])
-
-    def test_sdk_tool_body_work_does_not_block_event_loop(self):
-        body = FakeBody()
-        started = threading.Event()
-        release = threading.Event()
-
-        def callable_(_params):
-            started.set()
-            release.wait(timeout=2)
-            body.x += 1
-            return ToolResult(True, "completed", False, metrics={"x": body.x})
-
-        tool = RegisteredTool(
-            name="blocking_step",
-            description="Blocking body step",
-            input_schema={"type": "object", "properties": {}, "additionalProperties": False},
-            callable=callable_,
-            sidecar=ToolSidecar(progress_key="blocking_step", mutating=True),
-        )
-        runtime = AgentRuntime(
-            body=body,
-            registry=ToolRegistry(),
-            agent_context=AgentContext(system_prompt="sys", goal_text="test"),
-            lifecycle=LifecycleController(),
-            mode_runtime=ModeRuntime(),
-            authority=ProgressAuthority(),
-            runner_run=lambda *_args, **_kwargs: None,
-        )
-        runtime_context = RuntimeRunContext(
-            agent_context=runtime.agent_context,
-            weld_context=runtime.weld_context,
-            profile=ModeRuntime().profile_for(LifecycleState.ACTIVE),
-            runtime=runtime,
-        )
-        sdk_tool = sdk_tool_for(tool)
-
-        class Wrapper:
-            context = runtime_context
-
-        async def scenario():
-            fallback = threading.Timer(1.0, release.set)
-            fallback.start()
-            task = asyncio.create_task(sdk_tool.on_invoke_tool(Wrapper(), '{"intent":"finish the requested body work"}'))
-            while not started.is_set():
-                await asyncio.sleep(0.01)
-            await asyncio.sleep(0.05)
-            responsive = not task.done()
-            release.set()
-            result = await task
-            fallback.cancel()
-            return responsive, result
-
-        responsive, result = asyncio.run(scenario())
-        runtime.close()
-
-        self.assertTrue(responsive)
-        self.assertTrue(result["success"])
-        self.assertEqual(body.x, 1.0)
 
     def test_turn_preflight_body_read_does_not_block_event_loop(self):
         started = threading.Event()
@@ -600,65 +543,6 @@ class AgentRunnerSpineTests(unittest.TestCase):
         self.assertEqual(stream.cancel_modes, ["immediate"])
         self.assertTrue(stream.drained)
         self.assertTrue(any(event["event"] == "stream_cancelled" for event in runtime.trace.snapshot()))
-
-    def test_cancelled_sdk_tool_interrupts_body_and_leaves_no_lane_orphan(self):
-        release = threading.Event()
-
-        class InterruptibleBody(FakeBody):
-            def interrupt(self, reason=None):
-                release.set()
-                return super().interrupt(reason)
-
-        body = InterruptibleBody()
-        started = threading.Event()
-
-        def callable_(_params):
-            started.set()
-            release.wait(timeout=2)
-            return ToolResult(False, "preempted", True)
-
-        tool = RegisteredTool(
-            name="long_action",
-            description="Long action",
-            input_schema={"type": "object", "properties": {}, "additionalProperties": False},
-            callable=callable_,
-            sidecar=ToolSidecar(progress_key="long_action", mutating=True),
-        )
-        runtime = AgentRuntime(
-            body=body,
-            registry=ToolRegistry(),
-            agent_context=AgentContext(system_prompt="sys", goal_text="test"),
-            lifecycle=LifecycleController(),
-            mode_runtime=ModeRuntime(),
-            authority=ProgressAuthority(),
-            runner_run=lambda *_args, **_kwargs: None,
-        )
-        runtime_context = RuntimeRunContext(
-            agent_context=runtime.agent_context,
-            weld_context=runtime.weld_context,
-            profile=ModeRuntime().profile_for(LifecycleState.ACTIVE),
-            runtime=runtime,
-        )
-        sdk_tool = sdk_tool_for(tool)
-
-        class Wrapper:
-            context = runtime_context
-
-        async def scenario():
-            task = asyncio.create_task(sdk_tool.on_invoke_tool(Wrapper(), '{"intent":"finish the requested body work"}'))
-            while not started.is_set():
-                await asyncio.sleep(0.01)
-            task.cancel()
-            with self.assertRaises(asyncio.CancelledError):
-                await task
-            return await runtime.wait_for_execution_idle(timeout_s=1.0)
-
-        idle = asyncio.run(scenario())
-        runtime.close()
-
-        self.assertTrue(idle)
-        self.assertEqual(runtime.execution_lane.active_count, 0)
-        self.assertEqual(body.interrupt_reasons, ["tool_cancelled:long_action"])
 
     def test_execution_lane_timeout_starts_after_queued_call_begins(self):
         lane = SerialExecutionLane(thread_name="timeout-origin-test")
@@ -788,168 +672,95 @@ class AgentRunnerSpineTests(unittest.TestCase):
 
         self.assertEqual(lane.active_count, 0)
 
-    def test_tool_execution_timeout_interrupts_body_and_is_not_transport_error(self):
-        release = threading.Event()
+    def test_turn_stuck_before_its_model_request_ends_and_its_held_wakes_go_out(self):
+        from minebot.app.wake_channel import event
 
-        class InterruptibleBody(FakeBody):
-            def interrupt(self, reason=None):
-                release.set()
-                return super().interrupt(reason)
+        class StuckStream:
+            """Input preparation never returns: no model request, no tool, no end."""
 
-        body = InterruptibleBody()
+            final_output = None
+            new_items = []
 
-        def callable_(_params):
-            release.wait(timeout=2)
-            return ToolResult(False, "preempted", True)
-
-        tool = RegisteredTool(
-            name="timed_action",
-            description="Timed action",
-            input_schema={"type": "object", "properties": {}, "additionalProperties": False},
-            callable=callable_,
-            sidecar=ToolSidecar(
-                progress_key="timed_action",
-                mutating=True,
-                timeout_s=0.05,
-            ),
-        )
-        runtime = AgentRuntime(
-            body=body,
-            registry=ToolRegistry(),
-            agent_context=AgentContext(system_prompt="sys", goal_text="test"),
-            lifecycle=LifecycleController(),
-            mode_runtime=ModeRuntime(),
-            authority=ProgressAuthority(),
-            runner_run=lambda *_args, **_kwargs: None,
-        )
-        runtime_context = RuntimeRunContext(
-            agent_context=runtime.agent_context,
-            weld_context=runtime.weld_context,
-            profile=ModeRuntime().profile_for(LifecycleState.ACTIVE),
-            runtime=runtime,
-        )
-        sdk_tool = sdk_tool_for(tool)
-
-        class Wrapper:
-            context = runtime_context
-
-        try:
-            result = asyncio.run(sdk_tool.on_invoke_tool(Wrapper(), '{"intent":"finish the requested body work"}'))
-        finally:
-            runtime.close()
-
-        self.assertIsNone(sdk_tool.timeout_seconds)
-        self.assertEqual(result["reason"], "tool_timeout")
-        self.assertEqual(body.interrupt_reasons, ["tool_timeout:timed_action"])
-        self.assertEqual(runtime.execution_lane.active_count, 0)
-        self.assertFalse(
-            any(event["event"] == "tool_transport_recovery_candidate" for event in runtime.trace.snapshot())
-        )
-
-    def test_body_action_timeout_requests_owner_cleanup_without_transport_recovery(self):
-        action_id = "action-timeout-1"
-
-        class OwnerBody(FakeBody):
             def __init__(self):
-                super().__init__()
-                self.owner = "moveTo"
-                self.owner_checks = 0
+                self.cancelled = threading.Event()
+                self.drained = False
 
-            def event_head(self, _proposed_epoch):
-                self.owner_checks += 1
-                if self.owner_checks >= 2:
-                    self.owner = None
-                return {"owner": self.owner}
+            def cancel(self, mode="immediate"):
+                self.cancelled.set()
 
-            def interrupt(self, reason=None):
-                return super().interrupt(reason)
+            async def stream_events(self):
+                while not self.cancelled.is_set():
+                    await asyncio.sleep(0.01)
+                self.drained = True
+                if False:
+                    yield None
 
-        body = OwnerBody()
-        calls = 0
-
-        def callable_(_params):
-            nonlocal calls
-            calls += 1
-            if calls == 1:
-                raise BodyActionTimeoutError(
-                    f"timed out waiting for terminal event for action {action_id}",
-                    diagnostics={
-                        "action_id": action_id,
-                        "terminal_events": ["moveDone", "navigateDone"],
-                        "poll_count": 168,
-                        "wait_ms": 17099.98,
-                        "observed_events": 3,
-                        "observed": [
-                            {
-                                "seq": 1667,
-                                "name": "moveCancelDelayed",
-                                "action_id": action_id,
-                            }
-                        ],
-                    },
-                )
-            body.x += 1.0
-            return ToolResult(True, "arrived", False, metrics={"x": body.x})
-
-        tool = RegisteredTool(
-            name="move_to",
-            description="Move",
-            input_schema={"type": "object", "properties": {}, "additionalProperties": False},
-            callable=callable_,
-            sidecar=ToolSidecar(
-                progress_key="move_to",
-                mutating=True,
-                permission="move",
-                body_scope=("navigation",),
-                terminal_truth=("position",),
-            ),
-        )
+        stream = StuckStream()
         runtime = AgentRuntime(
-            body=body,
+            body=FakeBody(),
             registry=ToolRegistry(),
-            agent_context=AgentContext(system_prompt="sys", goal_text="test"),
+            agent_context=AgentContext(system_prompt="sys", goal_text="collect"),
             lifecycle=LifecycleController(),
             mode_runtime=ModeRuntime(),
             authority=ProgressAuthority(),
-            runner_run=lambda *_args, **_kwargs: None,
+            runner_run_streamed=lambda *_args, **_kwargs: stream,
         )
-        runtime_context = RuntimeRunContext(
-            agent_context=runtime.agent_context,
-            weld_context=runtime.weld_context,
-            profile=ModeRuntime().profile_for(LifecycleState.ACTIVE),
-            runtime=runtime,
-        )
-        sdk_tool = sdk_tool_for(tool)
+        runtime.turn_quiet_limit_s = 0.3
+        told = []
+        runtime._sdk_reflex_fact_listener = told.append
 
-        class Wrapper:
-            context = runtime_context
+        async def scenario():
+            turn = asyncio.create_task(runtime.run_turn())
+            await asyncio.sleep(0.1)
+            runtime.post_wake(event("iron", "nothing_workable", {"why": "all caged"}))
+            held = list(told)
+            with self.assertRaises(ModelTurnTransportError) as raised:
+                await asyncio.wait_for(turn, 5)
+            return held, raised.exception
 
-        try:
-            timeout_result = asyncio.run(sdk_tool.on_invoke_tool(Wrapper(), '{"intent":"finish the requested body work"}'))
-            next_result = asyncio.run(sdk_tool.on_invoke_tool(Wrapper(), '{"intent":"finish the requested body work"}'))
-            trace = runtime.trace.snapshot()
-        finally:
-            runtime.close()
+        held, error = asyncio.run(scenario())
+        runtime.close()
 
-        self.assertEqual(timeout_result["reason"], "body_action_timeout")
-        self.assertEqual(
-            body.interrupt_reasons,
-            [f"body_action_timeout:move_to:action_id={action_id}"],
+        self.assertEqual(error.error_type, "AgentTurnStalled")
+        self.assertTrue(stream.drained)
+        self.assertFalse(runtime.agent_thinking)
+        stalled = [event for event in runtime.trace.snapshot() if event["event"] == "agent_turn_stalled"]
+        self.assertEqual(len(stalled), 1)
+        self.assertGreaterEqual(stalled[0]["quiet_s"], 0.3)
+        self.assertEqual(held, [])  # held while the turn was open
+        self.assertEqual([fact["kinds"] for fact in told], [["nothing_workable"]])  # delivered when it ended
+
+    def test_a_turn_in_a_long_tool_call_is_not_stalled(self):
+        class ToolStream:
+            final_output = None
+            new_items = []
+
+            def __init__(self, runtime):
+                self.runtime = runtime
+
+            def cancel(self, mode="immediate"):
+                pass
+
+            async def stream_events(self):
+                self.runtime.turn_quiet.began()  # a tool runs longer than the limit
+                await asyncio.sleep(0.5)
+                self.runtime.turn_quiet.ended()
+                if False:
+                    yield None
+
+        runtime = AgentRuntime(
+            body=FakeBody(),
+            registry=ToolRegistry(),
+            agent_context=AgentContext(system_prompt="sys", goal_text="collect"),
+            lifecycle=LifecycleController(),
+            mode_runtime=ModeRuntime(),
+            authority=ProgressAuthority(),
+            runner_run_streamed=lambda *_args, **_kwargs: ToolStream(runtime),
         )
-        self.assertEqual(runtime.consecutive_transport_errors, 0)
-        self.assertFalse(
-            any(event["event"] == "tool_transport_recovery_candidate" for event in trace)
-        )
-        self.assertFalse(any(event["event"] == "body_transport_error" for event in trace))
-        cancelled = next(event for event in trace if event["event"] == "execution_cancelled")
-        self.assertTrue(cancelled["owner_observed"])
-        self.assertIsNone(cancelled["owner"])
-        self.assertEqual(cancelled["owner_checks"], 2)
-        self.assertTrue(cancelled["settled"])
-        self.assertTrue(next_result["success"])
-        self.assertEqual(next_result["reason"], "arrived")
-        self.assertEqual(calls, 2)
-        self.assertEqual(runtime.execution_lane.active_count, 0)
+        runtime.turn_quiet_limit_s = 0.2
+        asyncio.run(runtime.run_turn())
+        runtime.close()
+        self.assertFalse(any(event["event"] == "agent_turn_stalled" for event in runtime.trace.snapshot()))
 
     def test_streamed_turn_body_death_preempts_into_recovery(self):
         class FakeStream:
@@ -995,7 +806,9 @@ class AgentRunnerSpineTests(unittest.TestCase):
         self.assertEqual(outcome.status, "stopped")
         self.assertEqual(outcome.lifecycle, LifecycleState.RECOVERING)
         self.assertTrue(stream.drained)
-        self.assertIn("missing_body", body.interrupt_reasons)
+        # The Body loop asks its first frame on entering the world and may read the death before the turn's own
+        # state watch does; either way the Body is interrupted for it.
+        self.assertTrue({"missing_body", "death"} & set(body.interrupt_reasons), body.interrupt_reasons)
 
     def test_sdk_tool_returns_compact_model_payload_and_traces_full_result(self):
         def callable_(_params):
@@ -1078,16 +891,6 @@ class AgentRunnerSpineTests(unittest.TestCase):
                                                 "scaffold_item": None,
                                                 "scaffold_count": 0,
                                             },
-                                            "mutation_events": [
-                                                {
-                                                    "event": "navigateMutationDone",
-                                                    "data": {
-                                                        "success": False,
-                                                        "reason": "mutation_denied",
-                                                        "decision_reason": "structure_risk_unknown",
-                                                    },
-                                                }
-                                            ],
                                         }
                                     }
                                 ],
@@ -1137,7 +940,6 @@ class AgentRunnerSpineTests(unittest.TestCase):
 
         summary = payload["summary"]
         self.assertEqual(summary["process_blockers"], ["stuck:1", "water_egress_failed:1"])
-        self.assertEqual(summary["governance_blockers"], ["structure_risk_unknown:1"])
         self.assertEqual(summary["movement_counts"], {"ascend": 2, "swim": 6})
         self.assertEqual(summary["final_pos"], [-74.7, 63.0, 14.5])
         self.assertEqual(summary["selected_goal"], [-81, 73, 16])
@@ -1156,59 +958,6 @@ class AgentRunnerSpineTests(unittest.TestCase):
         self.assertFalse(payload["projection"]["complete"])
         self.assertIn("metrics.attempts", payload["projection"]["omittedFields"])
         self.assertIn("metrics.searches", payload["projection"]["omittedFields"])
-
-    def test_navigation_projection_keeps_typed_governance_exhaustion_facts(self):
-        result = ToolResult(
-            False,
-            "protected_or_denied",
-            True,
-            metrics={
-                "goal": [19, 75, -72],
-                "navigation_goal": {"kind": "near", "pos": [19, 75, -72], "radius": 2},
-                "segment_count": 32,
-                "segments": [{"status": "mutation_denied"} for _ in range(32)],
-                "denied_mutation_count": 32,
-                "governance_blockers": {"structure_risk_unknown": 32},
-                "mutation_blockers": {
-                    "break:stone:structure_risk_unknown": 25,
-                    "downward:stone:structure_risk_unknown": 7,
-                },
-                "movement_counts": {"ascend": 17, "break": 37, "downward": 7, "walk": 41},
-                "final_pos": [20.501, 66.0, -75.034],
-                "selected_goal": [19, 75, -72],
-                "capability_snapshot": {
-                    "allow_break": True,
-                    "allow_place": False,
-                    "allow_pillar": False,
-                    "allow_downward": True,
-                    "scaffold_item": None,
-                    "scaffold_count": 0,
-                },
-            },
-        ).to_payload()
-
-        payload = _model_tool_payload(
-            "move_to",
-            result,
-            trace_ref="navigation-denial-trace",
-            observation_handle="observation:navigation-denial",
-        )
-
-        summary = payload["summary"]
-        self.assertEqual(summary["final_pos"], [20.501, 66.0, -75.034])
-        self.assertEqual(summary["denied_mutation_count"], 32)
-        self.assertEqual(summary["governance_blockers"], {"structure_risk_unknown": 32})
-        self.assertEqual(
-            summary["mutation_blockers"],
-            {
-                "break:stone:structure_risk_unknown": 25,
-                "downward:stone:structure_risk_unknown": 7,
-            },
-        )
-        self.assertFalse(summary["capability_snapshot"]["allow_pillar"])
-        self.assertEqual(summary["capability_snapshot"]["scaffold_count"], 0)
-        self.assertNotIn("segments", summary)
-        self.assertIn("metrics.segments", payload["projection"]["omittedFields"])
 
     def test_model_tool_payload_preserves_authoritative_inventory_counts(self):
         result = ToolResult(
@@ -1248,6 +997,14 @@ class AgentRunnerSpineTests(unittest.TestCase):
         self.assertEqual(payload["supervision"]["facts"]["decision"]["choice"], "call_agent")
         self.assertTrue(payload["supervision"]["settlement"]["settled"])
 
+    def test_recovery_ignores_historical_nested_reason_but_accepts_current_reason(self):
+        from minebot.app.runner import _requires_body_recovery
+
+        assert not _requires_body_recovery({"success": True, "metrics": {
+            "earlier_like_this": [{"last_end": {"reason": "death"}}],
+        }})
+        assert _requires_body_recovery({"success": False, "metrics": {"reason": "death"}})
+
     def test_model_tool_payload_leaves_the_stop_bookkeeping_out_of_what_the_agent_reads(self):
         result = ToolResult(
             False, "preempted", True,
@@ -1256,8 +1013,8 @@ class AgentRunnerSpineTests(unittest.TestCase):
                     "facts": {
                         "reason": "decision_default_tool", "confirmed": False,
                         "body": {"position": [1, 2, 3], "inventory": {"cobblestone": 64}},
-                        "decision": {"choice": "mine_ore", "evidence": {"navigation": {"calculating": False}}},
-                        "default_action": {"choice": "mine_ore", "tool": "mine_block_collect", "then": "call_agent",
+                        "decision": {"choice": "move_away", "evidence": {"navigation": {"calculating": False}}},
+                        "default_action": {"choice": "move_away", "tool": "move_away", "then": "call_agent",
                                            "result": {"success": False, "reason": "deadline_exceeded"}},
                         "plan": {"goal": "a very long goal text", "node_description": "at least 4 torch in the inventory"},
                         "history": [{"body": {}, "result": {}}],
@@ -1272,7 +1029,7 @@ class AgentRunnerSpineTests(unittest.TestCase):
         shown = _model_tool_payload("craft_item", result, trace_ref="stop-trace")["supervision"]
 
         self.assertEqual(set(shown["facts"]), {"reason", "confirmed", "decision", "default_action", "plan"})
-        self.assertEqual(shown["facts"]["decision"], {"choice": "mine_ore"})
+        self.assertEqual(shown["facts"]["decision"], {"choice": "move_away"})
         self.assertEqual(shown["facts"]["plan"], {"node_description": "at least 4 torch in the inventory"})
         self.assertEqual(shown["facts"]["default_action"]["result"]["reason"], "deadline_exceeded")
         self.assertEqual(shown["settlement"], {"settled": True})
@@ -1294,99 +1051,6 @@ class AgentRunnerSpineTests(unittest.TestCase):
         self.assertEqual(payload["summary"]["omitted_item_count"], 2)
         self.assertIn("item_00", payload["summary"]["counts"])
         self.assertNotIn("item_49", payload["summary"]["counts"])
-
-    def test_model_tool_payload_projects_actionable_exploration_truth(self):
-        blocks = [
-            {"kind": "block", "type": "oak_log", "pos": [index, 64, 0]}
-            for index in range(10)
-        ]
-        result = ToolResult(
-            True,
-            "found",
-            False,
-            metrics={
-                "targets": {
-                    "requested": {"blocks": ["#logs"], "entities": []},
-                    "expanded": {"blocks": ["oak_log", "spruce_log"], "entities": []},
-                    "query_signature": "signature",
-                },
-                "dimension": "minecraft:overworld",
-                "origin": [0, 64, 0],
-                "final_pos": [8, 64, 8],
-                "budget": {"max_regions": 4, "regions_consumed": 2},
-                "covered_regions": [[0, 0], [0, 1]],
-                "coverage_revision": 7,
-                "blocks": blocks,
-                "entities": [],
-                "candidate_failures": [{"reason": "stuck"}, {"reason": "stuck"}],
-                "evidence_keys": ["coverage:one", "block:one"],
-                "resume_cursor": None,
-                "continuation": None,
-                "complete": True,
-            },
-        ).to_payload()
-
-        payload = _model_tool_payload(
-            "explore_for", result, trace_ref="explore-trace", projector=exploration_observation_projector
-        )
-
-        self.assertEqual(payload["summary"]["targets"], {"blocks": ["#logs"], "entities": []})
-        self.assertEqual(payload["summary"]["block_count"], 10)
-        self.assertEqual(payload["summary"]["entity_count"], 0)
-        self.assertEqual(payload["summary"]["candidate_count"], 10)
-        self.assertEqual(payload["summary"]["budget"]["regions_consumed"], 2)
-        self.assertFalse(payload["summary"]["unloaded_boundary"])
-        self.assertEqual(len(payload["summary"]["blocks"]), 8)
-        self.assertFalse(payload["summary"]["blocks_complete"])
-        self.assertEqual(payload["summary"]["candidate_failure_count"], 2)
-        self.assertEqual(payload["summary"]["candidate_failure_reasons"], ["stuck:2"])
-        self.assertEqual(payload["summary"]["evidence_key_count"], 2)
-        self.assertIsNone(payload["summary"]["continuation"])
-        self.assertFalse(payload["projection"]["complete"])
-
-    def test_model_tool_payload_preserves_typed_exploration_continuation(self):
-        block_targets = [f"flower_{index}" for index in range(16)]
-        cursor = {
-            "query_signature": "signature",
-            "dimension": "minecraft:overworld",
-            "coverage_revision": 7,
-        }
-        continuation = {
-            "kind": "resume_operation",
-            "tool": "explore_for",
-            "target_descriptor": {
-                "block_targets": block_targets,
-                "entity_targets": ["#farm_animals"],
-            },
-            "resume_cursor": cursor,
-            "target_descriptor_must_match": True,
-        }
-        result = ToolResult(
-            False,
-            "mobility_blocked",
-            True,
-            metrics={
-                "targets": {
-                    "requested": {
-                        "blocks": block_targets,
-                        "entities": ["#farm_animals"],
-                    },
-                },
-                "resume_cursor": cursor,
-                "continuation": continuation,
-                "candidate_failures": [{"reason": "stuck"}],
-                "complete": False,
-            },
-        ).to_payload()
-
-        payload = _model_tool_payload(
-            "explore_for", result, trace_ref="explore-trace", projector=exploration_observation_projector
-        )
-
-        self.assertEqual(payload["summary"]["continuation"], continuation)
-        self.assertEqual(payload["summary"]["resume_cursor"], cursor)
-        self.assertFalse(payload["summary"]["unloaded_boundary"])
-        self.assertNotIn("metrics.continuation", payload["projection"]["omittedFields"])
 
     def test_collect_resource_projection_keeps_epoch_decision_core_without_nested_ledgers(self):
         result = ToolResult(
@@ -1540,41 +1204,6 @@ class AgentRunnerSpineTests(unittest.TestCase):
         self.assertNotIn("stopped_reason", payload["summary"])
         self.assertTrue(payload["projection"]["complete"])
 
-    def test_model_tool_payload_exposes_governance_confirmation_scope(self):
-        confirmation = {
-            "challenge_id": "gc-review-1",
-            "operation": "break",
-            "context": "collect",
-            "block_types": ["stone"],
-            "region": {"min": [0, 60, 0], "max": [16, 68, 16]},
-            "max_unique_blocks": 12,
-            "ttl_remaining_s": 240.0,
-            "evidence": {
-                "level": "ambiguous",
-                "score": 0.4,
-                "complete": True,
-                "signals": ["local_axis_symmetry"],
-            },
-        }
-        result = ToolResult(
-            False,
-            "governance_confirmation_required",
-            True,
-            metrics={"governance_confirmation": confirmation},
-        ).to_payload()
-
-        payload = _model_tool_payload("collect_resource", result, trace_ref="governance-trace")
-
-        self.assertEqual(payload["outcome"], "decision_required")
-        self.assertEqual(
-            payload["summary"]["governance_confirmation"]["challenge_id"],
-            "gc-review-1",
-        )
-        self.assertEqual(
-            payload["summary"]["governance_confirmation"]["region"]["max"],
-            [16, 68, 16],
-        )
-
     def test_model_tool_payload_exposes_partial_progress_as_an_outcome(self):
         result = ToolResult(
             False,
@@ -1591,7 +1220,7 @@ class AgentRunnerSpineTests(unittest.TestCase):
 
     def test_model_tool_payload_preserves_task_revisions_without_plan_steps(self):
         # The plan is the ladder in the life profile; TASK_ARTIFACT keeps the
-        # goal and checkpoint only (plan-ladder-20261028.md §7.1).
+        # goal and checkpoint only.
         result = ToolResult(
             True,
             "task_checkpoint_recorded",
@@ -1750,76 +1379,6 @@ class AgentRunnerSpineTests(unittest.TestCase):
         self.assertEqual(decision["recent_tool_results"][0]["reason"], "partial_budget_exhausted")
         self.assertEqual(decision["recent_session_messages"][0]["role"], "assistant")
         self.assertTrue(runtime.last_tool_results[-1]["success"])
-
-    def test_mobility_terminal_refreshes_live_run_context(self):
-        tool = RegisteredTool(
-            name="explore_for",
-            description="Explore",
-            input_schema={"type": "object", "properties": {}, "additionalProperties": False},
-            callable=lambda _params: ToolResult(
-                False,
-                "mobility_blocked",
-                True,
-                metrics={"candidate_failure_count": 1},
-            ),
-            sidecar=ToolSidecar(
-                progress_key="explore_for",
-                mutating=True,
-                source="body.exploration",
-                tool_type="exploration",
-                permission="explore_world",
-                body_scope=("navigation",),
-            ),
-        )
-        runtime = AgentRuntime(
-            body=FakeBody(),
-            registry=ToolRegistry(),
-            agent_context=AgentContext(system_prompt="sys", goal_text="collect logs"),
-            lifecycle=LifecycleController(),
-            mode_runtime=ModeRuntime(),
-            authority=ProgressAuthority(),
-        )
-        self.addCleanup(runtime.close)
-        profile = ModeRuntime().profile_for(LifecycleState.ACTIVE)
-        runtime.agent_context.observe_profile(profile)
-        runtime_context = RuntimeRunContext(
-            agent_context=runtime.agent_context,
-            weld_context=runtime.weld_context,
-            profile=profile,
-            trace=runtime.trace,
-            runtime=runtime,
-            instruction_preamble=runtime.agent_context.turn_preamble(
-                include_session_messages=False
-            ),
-        )
-
-        class Wrapper:
-            context = runtime_context
-
-        output = asyncio.run(sdk_tool_for(tool).on_invoke_tool(Wrapper(), '{"intent":"finish the requested body work"}'))
-
-        self.assertFalse(output["success"])
-        self.assertEqual(runtime_context.profile.situational, "mobility")
-        self.assertIn("situational=mobility", runtime_context.instruction_preamble)
-        instructions = runtime._instructions(Wrapper(), runtime.agent)
-        self.assertNotIn("Mobility/reachability issue", instructions)
-        filtered = asyncio.run(runtime._bounded_model_input(
-            CallModelData(
-                model_data=ModelInputData(
-                    input=[{"role": "user", "content": "go"}], instructions=instructions
-                ),
-                agent=None,
-                context=runtime_context,
-            )
-        ))
-        self.assertEqual(filtered.instructions, instructions)
-        self.assertEqual(filtered.input[0], {"role": "user", "content": "go"})
-        self.assertTrue(filtered.input[-1]["content"].startswith("CURRENT_CONTEXT:\n"))
-        self.assertIn("Mobility/reachability issue", filtered.input[-1]["content"])
-        self.assertEqual(runtime._pending_mobility_terminal["reason"], "mobility_blocked")
-        self.assertTrue(
-            any(event["event"] == "mobility_terminal_live_handoff" for event in runtime.trace.snapshot())
-        )
 
     def test_resource_navigation_terminal_alone_refreshes_live_run_context(self):
         runtime = AgentRuntime(
@@ -2465,31 +2024,24 @@ class AgentRunnerSpineTests(unittest.TestCase):
         self.assertEqual(out["summary"]["error_type"], "RconError")
         self.assertTrue(any(event["event"] == "tool_exception" and event["tool"] == "read_state" for event in trace.snapshot()))
 
-    def test_sdk_tool_preserves_action_reconciliation_unknown_reason(self):
+    def test_a_read_tool_that_times_out_says_the_observation_is_old_and_invalidates_nothing(self):
         def callable_(_params):
-            raise ActionReconciliationUnknownError(
-                "mutation outcome unknown",
-                diagnostics={"action_id": "ambiguous-1", "status": "unknown"},
-            )
+            raise TimeoutError("IPC response deadline exceeded")
 
         tool = RegisteredTool(
-            name="mine_block",
-            description="Mine one block",
+            name="read_state",
+            description="Read state",
             input_schema={"type": "object", "properties": {}, "additionalProperties": False},
             callable=callable_,
-            sidecar=ToolSidecar(
-                progress_key="mine_block",
-                mutating=True,
-                permission="mine_block",
-                body_scope=("world",),
-                terminal_truth=("mineDone",),
-            ),
+            sidecar=ToolSidecar(progress_key="read_state", mutating=False, permission="read_state",
+                                body_scope=("state",), terminal_truth=()),
         )
-        sdk_tool = sdk_tool_for(tool)
         trace = RuntimeTrace()
+        authority = ProgressAuthority()
+        generation = authority.current_generation()
         runtime_context = RuntimeRunContext(
             agent_context=AgentContext(system_prompt="sys", goal_text="collect"),
-            weld_context=WeldContext(body=FakeBody(), authority=ProgressAuthority(), goal_text="collect"),
+            weld_context=WeldContext(body=FakeBody(), authority=authority, goal_text="collect"),
             profile=ModeRuntime().profile_for(LifecycleState.ACTIVE),
             trace=trace,
         )
@@ -2497,13 +2049,13 @@ class AgentRunnerSpineTests(unittest.TestCase):
         class Wrapper:
             context = runtime_context
 
-        out = asyncio.run(sdk_tool.on_invoke_tool(Wrapper(), '{"intent":"finish the requested body work"}'))
+        out = asyncio.run(sdk_tool_for(tool).on_invoke_tool(Wrapper(), '{"intent":"read the Body"}'))
 
         self.assertFalse(out["success"])
-        self.assertEqual(out["reason"], "action_reconciliation_unknown")
+        self.assertEqual(out["reason"], "read_timed_out")
         self.assertTrue(out["canRetry"])
-        self.assertEqual(out["summary"]["error_type"], "ActionReconciliationUnknownError")
-        self.assertTrue(any(event["event"] == "tool_transport_recovery_candidate" for event in trace.snapshot()))
+        self.assertEqual(authority.current_generation(), generation)
+        self.assertFalse(any(event["event"] == "tool_transport_recovery_candidate" for event in trace.snapshot()))
 
     def test_sdk_tool_invalid_json_uses_same_model_projection_and_full_trace(self):
         def callable_(_params):
@@ -2570,6 +2122,61 @@ class AgentRunnerSpineTests(unittest.TestCase):
         result_event = next(event for event in trace.snapshot() if event["event"] == "tool_result")
         self.assertEqual(result_event["full_result"]["reason"], "invalid_tool_input")
         self.assertEqual(result_event["model_result"], out)
+
+    def _invoke_with_schema(self, schema, raw):
+        received = []
+
+        def callable_(params):
+            received.append(dict(params))
+            return {"success": True, "reason": "ok", "canRetry": False, "metrics": {}}
+
+        tool = RegisteredTool(
+            name="update_life_project",
+            description="Write a ladder item",
+            input_schema=schema,
+            callable=callable_,
+            sidecar=ToolSidecar(progress_key="update_life_project", mutating=False),
+        )
+        runtime_context = RuntimeRunContext(
+            agent_context=AgentContext(system_prompt="sys", goal_text="collect"),
+            weld_context=WeldContext(body=FakeBody(), authority=ProgressAuthority(), goal_text="collect"),
+            profile=ModeRuntime().profile_for(LifecycleState.ACTIVE),
+            trace=RuntimeTrace(),
+        )
+
+        class Wrapper:
+            context = runtime_context
+
+        out = asyncio.run(sdk_tool_for(tool).on_invoke_tool(Wrapper(), raw))
+        return out, received
+
+    _PROJECT_SCHEMA = {
+        "type": "object",
+        "properties": {"operation": {"type": "string"}, "project": {"type": "object"}},
+        "required": ["operation"],
+        "additionalProperties": False,
+    }
+
+    def test_sdk_tool_takes_arguments_wrapped_in_an_arguments_field(self):
+        wanted = {"operation": "upsert", "project": {"id": "dragon"}}
+        for wrapped in ({"arguments": json.dumps(wanted)}, {"arguments": wanted}):
+            out, received = self._invoke_with_schema(self._PROJECT_SCHEMA, json.dumps(wrapped))
+            self.assertTrue(out["success"], out)
+            self.assertEqual(received, [wanted])
+
+    def test_sdk_tool_keeps_a_real_arguments_parameter(self):
+        schema = {"type": "object", "properties": {"arguments": {"type": "string"}}, "required": ["arguments"]}
+        out, received = self._invoke_with_schema(schema, json.dumps({"arguments": "{\"a\": 1}"}))
+        self.assertTrue(out["success"], out)
+        self.assertEqual(received, [{"arguments": "{\"a\": 1}"}])
+
+    def test_sdk_tool_invalid_json_says_which_brackets_the_input_left_open(self):
+        raw = json.dumps({"operation": "upsert", "project": {"id": "dragon", "work": {"kind": "call"}}})[:-1]
+        out, received = self._invoke_with_schema(self._PROJECT_SCHEMA, raw)
+        self.assertEqual(out["reason"], "invalid_tool_json")
+        self.assertEqual(received, [])
+        self.assertEqual(out["summary"]["unclosed_at_end"], "{")
+        self.assertEqual(out["summary"]["input_chars"], len(raw))
 
     def test_sdk_tool_invalid_input_says_why_a_long_text_was_refused(self):
         tool = RegisteredTool(
@@ -2673,7 +2280,7 @@ class AgentRunnerSpineTests(unittest.TestCase):
         self.assertEqual(raised.exception.facts["tool_result_reason"], "perception_failed")
         self.assertTrue(any(event["event"] == "tool_body_recovery_preempt" for event in trace.snapshot()))
 
-    def test_sdk_tool_success_state_metrics_refresh_last_known_body_state(self):
+    def test_sdk_tool_state_metrics_do_not_replace_a_body_sample(self):
         def callable_(_params):
             return ToolResult(
                 True,
@@ -2714,6 +2321,8 @@ class AgentRunnerSpineTests(unittest.TestCase):
             mode_runtime=ModeRuntime(),
             authority=ProgressAuthority(),
         )
+        snapshot = runtime.body.get_state()
+        runtime._remember_body_state(snapshot)
         runtime_context = RuntimeRunContext(
             agent_context=runtime.agent_context,
             weld_context=runtime.weld_context,
@@ -2727,83 +2336,12 @@ class AgentRunnerSpineTests(unittest.TestCase):
 
         asyncio.run(sdk_tool.on_invoke_tool(Wrapper(), '{"intent":"finish the requested body work"}'))
 
-        self.assertEqual(runtime.last_known_body_state["pos"], [4.5, 70.0, -2.25])
-        self.assertEqual(runtime.last_known_body_state["health"], 13.0)
-        self.assertEqual(runtime.last_known_body_state["oxygen"], 300)
-        self.assertEqual(runtime.last_known_body_state["inventory_hash"], "inv2")
-        body_state_event = next(event for event in runtime_context.trace.snapshot() if event["event"] == "body_state")
-        self.assertEqual(body_state_event["source"], "tool_result_metrics")
-        self.assertEqual(body_state_event["pos"], [4.5, 70.0, -2.25])
-        self.assertEqual(body_state_event["inventory_counts"], {"oak_log": 2})
-        self.assertEqual(body_state_event["selected_item"], "stone_pickaxe")
-        self.assertEqual(body_state_event["offhand_item"], "shield")
-        self.assertEqual(body_state_event["body_owner"], "read_state")
-        self.assertEqual(body_state_event["pending_action_count"], 0)
+        self.assertEqual(runtime.last_known_body_state["pos"], list(snapshot.pos))
+        self.assertEqual(runtime.last_known_body_state["health"], snapshot.health)
+        self.assertEqual(runtime.last_known_body_state["inventory_hash"], snapshot.inventory_hash)
+        self.assertFalse(any(event["event"] == "body_state" for event in runtime_context.trace.snapshot()))
 
-    def test_sdk_mutation_traces_immediate_authoritative_body_state(self):
-        class MutationBody(FakeBody):
-            def __init__(self):
-                super().__init__()
-                self.counts = {}
-
-            def get_state(self):
-                current = body_state(self.x)
-                return BodyState(
-                    **{
-                        **current.__dict__,
-                        "inventory_hash": json.dumps(self.counts, sort_keys=True),
-                        "inventory_counts": dict(self.counts),
-                    }
-                )
-
-        body = MutationBody()
-
-        def callable_(_params):
-            body.counts["oak_log"] = 1
-            return ToolResult(True, "collected", False)
-
-        tool = RegisteredTool(
-            name="collect_block_domain",
-            description="Collect",
-            input_schema={"type": "object", "properties": {}, "additionalProperties": False},
-            callable=callable_,
-            sidecar=ToolSidecar(
-                progress_key="collect_block_domain",
-                mutating=True,
-                source="body.resource",
-                body_scope=("collect",),
-            ),
-        )
-        trace = RuntimeTrace()
-        runtime = AgentRuntime(
-            body=body,
-            registry=ToolRegistry(),
-            agent_context=AgentContext(system_prompt="sys", goal_text="collect"),
-            lifecycle=LifecycleController(),
-            mode_runtime=ModeRuntime(),
-            authority=ProgressAuthority(),
-            trace=trace,
-        )
-        runtime_context = RuntimeRunContext(
-            agent_context=runtime.agent_context,
-            weld_context=runtime.weld_context,
-            profile=ModeRuntime().profile_for(LifecycleState.ACTIVE),
-            trace=trace,
-            runtime=runtime,
-        )
-
-        class Wrapper:
-            context = runtime_context
-
-        asyncio.run(sdk_tool_for(tool).on_invoke_tool(Wrapper(), '{"intent":"finish the requested body work"}'))
-
-        snapshots = [event for event in trace.snapshot() if event["event"] == "body_state"]
-        self.assertEqual(len(snapshots), 1)
-        self.assertEqual(snapshots[0]["source"], "mutation:collect_block_domain")
-        self.assertEqual(snapshots[0]["inventory_counts"], {"oak_log": 1})
-        self.assertEqual(runtime.last_known_body_state["inventory_counts"], {"oak_log": 1})
-
-    def test_sdk_tool_inventory_metrics_emit_body_state_with_cached_position(self):
+    def test_sdk_tool_inventory_metrics_do_not_splice_into_a_body_sample(self):
         def callable_(_params):
             return ToolResult(
                 True,
@@ -2853,12 +2391,9 @@ class AgentRunnerSpineTests(unittest.TestCase):
 
         asyncio.run(sdk_tool.on_invoke_tool(Wrapper(), '{"intent":"finish the requested body work"}'))
 
-        self.assertEqual(runtime.last_known_body_state["inventory_counts"], {"oak_log": 1, "torch": 16})
-        body_state_events = [event for event in trace.snapshot() if event["event"] == "body_state"]
-        self.assertEqual(len(body_state_events), 1)
-        self.assertEqual(body_state_events[0]["source"], "tool_result_metrics")
-        self.assertEqual(body_state_events[0]["pos"], [0.5, 70.0, 0.5])
-        self.assertEqual(body_state_events[0]["inventory_counts"], {"oak_log": 1, "torch": 16})
+        self.assertEqual(runtime.last_known_body_state["inventory_counts"], {})
+        self.assertEqual(runtime.last_known_body_state["pos"], [0.5, 70.0, 0.5])
+        self.assertFalse(any(event["event"] == "body_state" for event in trace.snapshot()))
 
     def test_sdk_tool_preempts_body_missing_camel_case_event(self):
         def callable_(_params):
@@ -2933,20 +2468,6 @@ class AgentRunnerSpineTests(unittest.TestCase):
         self.assertTrue(tool_is_enabled(sidecar, normal, {}))
         self.assertTrue(tool_is_enabled(sidecar, survival, {}))
         self.assertFalse(tool_is_enabled(sidecar, normal, {"precondition_missing": True}))
-        self.assertFalse(
-            tool_is_enabled(
-                sidecar,
-                normal,
-                {"governance": LegalityDecision(False, "protected_region", protected=True)},
-            )
-        )
-        self.assertTrue(
-            tool_is_enabled(
-                sidecar,
-                normal,
-                {"governance": LegalityDecision(True, "allowed_natural")},
-            )
-        )
 
     def test_tool_projection_keeps_shared_pool_visible_across_modes(self):
         normal = ModeRuntime().profile_for(LifecycleState.ACTIVE)
@@ -3040,60 +2561,6 @@ class AgentRunnerSpineTests(unittest.TestCase):
         self.assertTrue(any(event["event"] == "runaway_ceiling_hit" for event in events))
         self.assertTrue(any(event["event"] == "runaway_ceiling_yielded" for event in events))
 
-    def test_tool_facts_and_trace_are_projected_into_sdk_tool(self):
-        body = FakeBody()
-        registry = ToolRegistry()
-        registry.register(make_tool(body))
-        trace = RuntimeTrace()
-        runtime = AgentRuntime(
-            body=body,
-            registry=registry,
-            agent_context=AgentContext(system_prompt="sys", goal_text="collect"),
-            lifecycle=LifecycleController(),
-            mode_runtime=ModeRuntime(),
-            authority=ProgressAuthority(),
-            runner_run=lambda *args, **kwargs: None,
-            tool_facts={"move_step": {"precondition_missing": True}},
-            trace=trace,
-        )
-        sdk_tool = next(tool for tool in runtime.agent.tools if tool.name == "move_step")
-        context = RuntimeRunContext(
-            agent_context=runtime.agent_context,
-            weld_context=runtime.weld_context,
-            profile=ModeRuntime().profile_for(LifecycleState.ACTIVE),
-            tool_facts=runtime.tool_facts,
-            trace=trace,
-        )
-
-        class Wrapper:
-            def __init__(self, context):
-                self.context = context
-
-        wrapper = Wrapper(context)
-        self.assertFalse(sdk_tool.is_enabled(wrapper, runtime.agent))
-        runtime.set_tool_facts("move_step", {})
-        context.tool_facts = runtime.tool_facts
-        self.assertTrue(sdk_tool.is_enabled(wrapper, runtime.agent))
-        out = asyncio.run(sdk_tool.on_invoke_tool(wrapper, json.dumps({"dx": 1})))
-
-        self.assertTrue(out["success"])
-        events = trace.snapshot()
-        self.assertTrue(any(event["event"] == "tool_enabled" and event["enabled"] is False for event in events))
-        self.assertTrue(
-            any(
-                event["event"] == "tool_invoke"
-                and event["tool"] == "move_step"
-                and event["source"] == "unknown"
-                and event["tool_type"] == "general"
-                and event["permission"] == "move"
-                and event["body_scope"] == ["navigation"]
-                and event["terminal_truth"] == ["position"]
-                and event["arguments_summary"] == '{"dx": 1}'
-                for event in events
-            )
-        )
-        self.assertTrue(any(event["event"] == "tool_result" and event["reason"] == "completed" for event in events))
-
     def test_progress_abort_from_runner_becomes_lifecycle_yield(self):
         body = FakeBody()
         registry = ToolRegistry()
@@ -3181,55 +2648,6 @@ class AgentRunnerSpineTests(unittest.TestCase):
         self.assertEqual(outcome.lifecycle, LifecycleState.RECOVERING)
         self.assertEqual(outcome.profile.situational, "death")
         self.assertTrue(any(event["event"] == "body_recovery_required" for event in runtime.trace.snapshot()))
-
-    def test_repeated_tool_transport_errors_yield_without_death_recovery(self):
-        body = FakeBody()
-        registry = ToolRegistry()
-
-        def broken_tool(_params):
-            raise RconError("RCON socket closed")
-
-        registry.register(
-            RegisteredTool(
-                "read_state",
-                "Read state",
-                {"type": "object", "properties": {}, "additionalProperties": False},
-                broken_tool,
-                ToolSidecar("read_state", mutating=False, permission="read_state", body_scope=("state",)),
-            )
-        )
-
-        async def fake_runner(agent, input_text, *, context=None, **kwargs):
-            tool = next(tool for tool in agent.tools if tool.name == "read_state")
-
-            class Wrapper:
-                def __init__(self, context):
-                    self.context = context
-
-            for _ in range(3):
-                await tool.on_invoke_tool(Wrapper(context), '{"intent":"finish the requested body work"}')
-
-        runtime = AgentRuntime(
-            body=body,
-            registry=registry,
-            agent_context=AgentContext(system_prompt="sys", goal_text="collect"),
-            lifecycle=LifecycleController(),
-            mode_runtime=ModeRuntime(),
-            authority=ProgressAuthority(),
-            runner_run=fake_runner,
-        )
-
-        outcome = asyncio.run(runtime.run_turn())
-
-        self.assertEqual(outcome.status, "yielded")
-        self.assertEqual(outcome.lifecycle, LifecycleState.YIELDED)
-        self.assertIn("body_transport_unstable", outcome.message)
-        self.assertIn("body_transport_unstable", outcome.yielded_facts.recent_events[-1])
-        self.assertEqual(outcome.progress_stop_reason.value, "body_transport")
-        trace = runtime.trace.snapshot()
-        self.assertEqual(len([event for event in trace if event["event"] == "body_transport_error"]), 3)
-        self.assertFalse(any(event["event"] == "body_recovery_required" for event in trace))
-        self.assertTrue(any(event["event"] == "progress_yielded" for event in trace))
 
     def test_nested_wrappers_count_one_action_reconciliation_once(self):
         body = FakeBody()
@@ -3414,3 +2832,23 @@ def test_a_recorded_checkpoint_ends_the_sdk_run_and_a_rejected_one_does_not():
     assert recorded.is_final_output and recorded.final_output == ""
     assert not end_run_after_checkpoint(None, [result("checkpoint_task", "task_checkpoint_rejected")]).is_final_output
     assert not end_run_after_checkpoint(None, [result("read_area", "area_read")]).is_final_output
+
+def test_surface_receipt_preserves_the_actual_landing_and_bucket_outcome():
+    landing = [-55, 78, -127]
+    payload = _model_tool_payload("go_to_surface", {
+        "success": True, "reason": "surface_reached", "metrics": {
+            "descent": "bucket", "descent_landing": landing, "cushion": "cushioned",
+            "water_taken_back": False, "surface": {"terrain_access": True},
+        },
+    }, trace_ref="fall")
+    assert payload["summary"]["descent_landing"] == landing
+    assert payload["summary"]["water_taken_back"] is False
+    assert payload["summary"]["terrain_access"] is True
+    for success in (False, True):
+        stream = {"descent": "stream", "stream_source": [-11, 81, -61], "stream_touchdown": [-11, 63, -61],
+                  "dry_stand": success, "water_taken_back": False}
+        receipt = _model_tool_payload("go_to_surface", {
+            "success": success, "reason": "surface_reached" if success else "no_path_ashore",
+            "metrics": stream,
+        }, trace_ref="flow")
+        assert {key: receipt["summary"][key] for key in stream} == stream

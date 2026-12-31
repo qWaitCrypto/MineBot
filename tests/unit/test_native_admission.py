@@ -11,18 +11,15 @@ from minebot.app.client_body_tools import BUILD_MAX_CELLS, _build_observation, c
 from minebot.body import cluster_collection
 from minebot.body.cluster_collection import collect_native_cluster
 from minebot.body.inventory import _parse_recipe_variants
-from minebot.body.native_admission import harvest_tool_denial, required_tier_for, work_volume_denial
+from minebot.body.native_admission import harvest_tool_denial, required_tier_for
 from minebot.body.resource_collection import ResourceCollectionConfig
 from minebot.brain.acquisition import AcquisitionError, resolve_acquisition
-from minebot.contract import Event, PerceptionResult, Region, Result
-from minebot.contract.results import RECIPE_SOURCE_UNLOCKED_BOOK
+from minebot.contract import Event, PerceptionResult, Result
 from minebot.game.errors import BodyActionTimeoutError
-
-REGION = Region("work", (-64, 0, -64), (64, 200, 64))
 
 
 class NativeBody:
-    """A disposable-world client whose mining action yields what the test says."""
+    """A client whose mining action yields what the test says."""
 
     bot_name = "Bot1"
 
@@ -38,7 +35,7 @@ class NativeBody:
         return SimpleNamespace(inventory_counts=dict(self.inventory), pos=self.pos, selected_item="oak_log")
 
     def perceive(self, scope, params):
-        data = {"disposable_world": True} if scope == "baritoneState" else {"blocks": []}
+        data = {} if scope == "baritoneState" else {"blocks": []}
         return PerceptionResult(bot=self.bot_name, scope=scope, type="perception", ok=True, complete=True, data=data)
 
     def execute(self, action):
@@ -157,28 +154,9 @@ def test_native_collection_still_completes_when_it_produces() -> None:
     assert result.success and result.reason == "resource_collected"
 
 
-def test_work_volume_must_lie_inside_a_natural_region() -> None:
-    assert work_volume_denial([REGION], (0, 64, 0), (9, 70, 9)) is None
-    assert work_volume_denial([], (0, 64, 0), (900, 70, 9)) is None  # no region governance configured
-    denied = work_volume_denial([REGION], (60, 64, 0), (70, 70, 9))
-    assert denied.reason == "outside_natural_region"
-
-
-def test_native_build_outside_the_region_is_refused_before_reaching_the_client() -> None:
-    body = Mock()
-    tools = {tool.name: tool for tool in client_body_tools(body, [REGION])}
-
-    result = tools["build_structure"].callable({"anchor": [60, 64, 0], "size": [10, 1, 10], "block": "cobblestone"})
-
-    assert result.reason == "outside_natural_region"
-    body.execute.assert_not_called()
-    assert tools["clear_area"].callable({"start": [0, 64, 0], "end": [500, 64, 0]}).reason == "outside_natural_region"
-    assert tools["farm_area"].callable({"anchor": [60, 64, 0], "range": 16}).reason == "outside_natural_region"
-
-
 def test_a_build_larger_than_the_client_accepts_is_refused_with_the_bound() -> None:
     body = Mock()
-    tools = {tool.name: tool for tool in client_body_tools(body, [REGION])}
+    tools = {tool.name: tool for tool in client_body_tools(body)}
 
     result = tools["build_structure"].callable({"anchor": [0, 64, 0], "size": [30, 1, 20], "block": "oak_planks"})
 
@@ -200,33 +178,21 @@ def test_build_observation_does_not_report_unmeasured_cells_as_zero() -> None:
     assert measured["unknown_cell_count"] == 0
 
 
-def _recipe_answer(source: str | None) -> PerceptionResult:
-    data = {"variants": []}
-    if source:
-        data["recipe_source"] = source
-    return PerceptionResult(bot="Bot1", scope="recipeData", type="perception", ok=True, complete=True, data=data)
+def test_an_item_the_game_has_no_recipe_for_is_not_found() -> None:
+    answer = PerceptionResult(bot="Bot1", scope="recipeData", type="perception", ok=True, complete=True,
+                              data={"variants": []})
 
+    absent = _parse_recipe_variants("stone_pickaxe", answer)
 
-def test_empty_recipe_book_answer_is_not_unlocked_rather_than_not_found() -> None:
-    locked = _parse_recipe_variants("stone_pickaxe", _recipe_answer(RECIPE_SOURCE_UNLOCKED_BOOK))
-    absent = _parse_recipe_variants("stone_pickaxe", _recipe_answer(None))
-
-    assert locked.reason == "recipe_not_unlocked" and locked.can_retry
-    assert "wiki" in locked.next_suggestion
     assert absent.reason == "recipe_not_found" and not absent.can_retry
 
 
-def test_planner_reports_that_the_missing_recipe_is_only_locked() -> None:
-    def lookup(item):
-        return []
-
-    lookup.recipe_source = RECIPE_SOURCE_UNLOCKED_BOOK
-
-    plan = resolve_acquisition("stone_pickaxe", 1, {}, lookup, max_depth=18)
+def test_planner_names_the_item_without_a_recipe() -> None:
+    plan = resolve_acquisition("stone_pickaxe", 1, {}, lambda item: [], max_depth=18)
 
     assert isinstance(plan, AcquisitionError)
     assert plan.reason == "unplannable"
-    assert plan.detail == {"missing_recipe": "stone_pickaxe", "recipe_source": RECIPE_SOURCE_UNLOCKED_BOOK}
+    assert plan.detail == {"missing_recipe": "stone_pickaxe"}
 
 
 def test_unreachable_target_is_remembered_and_can_be_retried(monkeypatch: pytest.MonkeyPatch) -> None:

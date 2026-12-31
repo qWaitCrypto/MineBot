@@ -9,13 +9,16 @@ from time import monotonic, sleep
 from typing import Callable
 
 from minebot.contract import action_with_timeout, action_wait_timeout_s
+from minebot.contract.execution import remaining_s
 from minebot.body.combat import entity_target_terminal_mismatch, resolve_entity_target
 from minebot.body.navigation import (
     NavigationRunConfig,
     NavigationTransactions,
+    confirm_arrival,
     SERVER_GOAL_SET_LIMIT,
 )
-from minebot.contract import Action, Body, BreakContext, Position, ToolResult
+from minebot.contract import Action, Body, Position, ToolResult
+from minebot.game.own_blocks import OwnBlocks
 from minebot.game.navigation import (
     GoalBlock,
     GoalComposite,
@@ -31,24 +34,51 @@ from minebot.game.navigation import (
 PORTAL_REASONS = ("entered_portal", "standing_in_portal")
 
 
+# Include a chunk to either side of each direct leg for local detours.
+ROUTE_MARGIN = 16
+
+
+def _route_blocks(ledger: OwnBlocks, start: Position, dimension: str | None, goal: dict, *, margin: int = ROUTE_MARGIN) -> list[dict]:
+    legs = goal.get("goals") or [goal]
+    xs = [start[0], *(leg.get("x", start[0]) for leg in legs)]
+    ys = [start[1], *(leg.get("y", start[1]) for leg in legs)]
+    zs = [start[2], *(leg.get("z", start[2]) for leg in legs)]
+    bounds = [(min(axis) - margin, max(axis) + margin) for axis in (xs, ys, zs)]
+    placed = ledger.all_bot_placements().get(dimension or ledger.current_dimension(), {})
+    existing = ledger.existing_structure(dimension)
+    def on_route(pos):
+        return all(lo <= c <= hi for c, (lo, hi) in zip(pos, bounds))
+
+    blocks = [{"pos": list(pos), "block_type": kind, "structure": True}
+              for pos, kind in existing.items() if on_route(pos)]
+    blocks.extend({"pos": list(pos), "block_type": p.block_type,
+                   **({"structure": True} if p.purpose in {"structure", "build"} else {})}
+                  for pos, p in placed.items() if pos not in existing and on_route(pos))
+    return blocks
+
+
 class ObjectiveNavigationTransactions(NavigationTransactions):
     """Translate neutral navigation goals into one provider-owned objective."""
 
-    def __init__(self, body: Body) -> None:
+    def __init__(self, body: Body, *, own_blocks: OwnBlocks | None = None) -> None:
         super().__init__(body)
+        self.own_blocks = own_blocks
 
-    # The public navigate_to is the base class's: it holds a pure-movement
-    # walk to walking only, then runs this. Overriding navigate_to itself here
-    # once left every client-Body walk outside that rule (easy run-24).
-    def _navigate_to(
+    def add_walk_protections(self, params: dict) -> None:
+        if self.own_blocks is None or not self.own_blocks.has_walk_facts():
+            return
+        state = self.body.get_state()
+        owned = _route_blocks(self.own_blocks, tuple(map(floor, state.pos)), state.dimension, params["goal"])
+        if owned:
+            params["owned_blocks"] = owned
+
+    def navigate_to(
         self,
         goal: GoalLike,
         *,
-        break_context: BreakContext | str = BreakContext.TRAVEL,
         config: NavigationRunConfig | None = None,
         timeout_s: float | None = None,
         arrival_radius: float | None = None,
-        mutation_blacklist: set[Position] | None = None,
         continuation_check: Callable[[], str | None] | None = None,
     ) -> ToolResult:
         normalized = normalize_goal(goal)
@@ -70,6 +100,8 @@ class ObjectiveNavigationTransactions(NavigationTransactions):
         )
         if effective_timeout_s <= 0:
             return ToolResult(False, "invalid_navigation_timeout", False)
+        if cfg.yield_after_segment:
+            effective_timeout_s = min(effective_timeout_s, cfg.segment_timeout_s)
 
         survival = self._prepare_survival(cfg)
         if survival is not None:
@@ -98,28 +130,18 @@ class ObjectiveNavigationTransactions(NavigationTransactions):
                 normalized,
                 payload,
                 cfg=cfg,
-                break_context=break_context,
                 timeout_s=effective_timeout_s,
                 arrival_radius=arrival_radius,
-                mutation_blacklist=mutation_blacklist,
             )
 
         # A Java objective owns the fine-grained path.  For callers that must
         # regain the decision lane, issue the same objective in finite time
-        # slices and inspect only after each completed provider action. Governed
-        # slices share one authority: only a consistent server mutation receipt
-        # permits continuation, with the remaining allowance (never a refill).
+        # slices and inspect only after each completed provider action.
         remaining_timeout_s = effective_timeout_s
         deadline = monotonic() + effective_timeout_s
         completed_segments = 0
-        governed_break = bool(
-            cfg.aquatic_traversal and cfg.allow_break and cfg.max_break_steps > 0
-        )
         max_segments = max(1, ceil(effective_timeout_s / max(0.05, cfg.segment_timeout_s)))
         previous: ToolResult | None = None
-        remaining_breaks = cfg.max_break_steps
-        mutations_completed = 0
-        slice_results: list[dict[str, object]] = []
         while remaining_timeout_s > 0:
             continuation_reason = continuation_check()
             if continuation_reason is not None:
@@ -134,39 +156,15 @@ class ObjectiveNavigationTransactions(NavigationTransactions):
             previous = self._execute_objective(
                 normalized,
                 payload,
-                cfg=replace(cfg, max_break_steps=remaining_breaks) if governed_break else cfg,
-                break_context=break_context,
+                cfg=cfg,
                 timeout_s=segment_timeout_s,
                 arrival_radius=arrival_radius,
-                mutation_blacklist=mutation_blacklist,
             )
             completed_segments += 1
             remaining_timeout_s -= segment_timeout_s
-            progress_receipt = False
-            if governed_break:
-                metrics = dict(previous.metrics or {})
-                used = metrics.get("mutations_completed")
-                left = metrics.get("budget_remaining")
-                valid_receipt = (
-                    type(used) is int and type(left) is int
-                    and 0 <= used <= remaining_breaks
-                    and left == remaining_breaks - used
-                )
-                slice_results.append(previous.to_payload())
-                if valid_receipt:
-                    mutations_completed += used
-                    remaining_breaks = left
-                    progress_receipt = used > 0 and left > 0
-                metrics.update(
-                    mutations_completed=mutations_completed,
-                    budget_remaining=remaining_breaks,
-                    navigation_slices=list(slice_results),
-                    mutation_receipt_valid=valid_receipt,
-                )
-                previous = replace(previous, metrics=metrics)
             if previous.success or previous.reason != "timeout_ticks_exhausted":
                 return previous
-            if (governed_break and not progress_receipt) or completed_segments >= max_segments:
+            if completed_segments >= max_segments:
                 return previous
 
         assert previous is not None
@@ -178,10 +176,8 @@ class ObjectiveNavigationTransactions(NavigationTransactions):
         payload: dict[str, object],
         *,
         cfg: NavigationRunConfig,
-        break_context: BreakContext | str,
         timeout_s: float,
         arrival_radius: float | None,
-        mutation_blacklist: set[Position] | None,
     ) -> ToolResult:
 
         final_reach_distance = (
@@ -204,27 +200,25 @@ class ObjectiveNavigationTransactions(NavigationTransactions):
             "allow_ascend": bool(cfg.allow_ascend),
             "allow_descend": bool(cfg.allow_descend),
             "allow_swim": bool(cfg.allow_swim),
+            "aquatic_traversal": bool(cfg.aquatic_traversal),
             "max_fall_depth": max(0, min(32, int(cfg.max_safe_fall_depth))),
             "max_water_drop_depth": max(0, min(64, int(cfg.max_water_drop_depth))),
         }
-        # The Java provider keeps ordinary NAVIGATE pure movement.  Terrain
-        # mutation is available only on the explicit governed-mobility
-        # escalation profile: pure aquatic traversal also sets
-        # ``aquatic_traversal`` but clears ``allow_break``.
-        governed_break = bool(
-            cfg.aquatic_traversal
-            and cfg.allow_break
-            and cfg.max_break_steps > 0
-        )
-        if governed_break:
-            action_params.update({
-                "allow_break": True,
-                "break_budget": int(cfg.max_break_steps),
-                "break_context": BreakContext(break_context).value,
-                "denied_mutations": [
-                    list(pos) for pos in sorted(mutation_blacklist or set())
-                ],
-            })
+        if cfg.escape:
+            action_params["escape"] = True
+        if cfg.flight:
+            action_params["flight"] = True
+        if cfg.escape and cfg.escape_within_s is not None and cfg.escape_max_damage is not None:
+            # The client plans each next leg as it nears the last and runs on to it (MineBotClientBody.fleeOn).
+            action_params["no_progress_ticks"] = cfg.server_no_progress_ticks
+            action_params["escape_until"] = {"within_s": cfg.escape_within_s, "max_damage": cfg.escape_max_damage}
+        if cfg.max_dig is not None:
+            action_params["max_dig"] = max(0, int(cfg.max_dig))
+        self.add_walk_protections(action_params)
+        if cfg.protect_blocks:
+            action_params["protect_blocks"] = [[int(p[0]), int(p[1]), int(p[2])] for p in cfg.protect_blocks]
+        if cfg.walk_only:
+            action_params["walk_only"] = True
         if final_reach_distance is not None:
             action_params["final_reach_distance"] = final_reach_distance
         action = Action.create("navigate", dict(action_params))
@@ -324,19 +318,25 @@ class ObjectiveNavigationTransactions(NavigationTransactions):
         selected = _selected_goal_from_terminal(normalized, metrics)
         if selected is not None:
             metrics["selected_goal"] = list(selected)
-            if final_reach_distance is not None:
-                metrics["provider_centered"] = _terminal_within_center_radius(
-                    metrics,
-                    selected,
-                    final_reach_distance,
-                )
         reason = "arrived" if success else str(result.error or "body_rejected")
+        navigation = metrics.get("navigation")
+        if isinstance(navigation, Mapping) and navigation.get("circled_cells"):
+            # A walk that went round the same cells says which, where a program reads its result.
+            metrics["circled_cells"] = navigation["circled_cells"]
         if success and metrics.get("reason") in PORTAL_REASONS:
             # The destination was a portal cell: the Body went into the portal
             # (entered_portal: it is in another dimension now; standing_in_portal:
             # it stands in a nether portal). Said as "arrived", the Agent and
             # Decision could not tell the walk carried it away.
             reason = str(metrics["reason"])
+        elif success and (issue := confirm_arrival(self.body, metrics)):
+            # Keep the provider receipt and its final coordinates for the next choice.
+            metrics["arrival_verified"] = False
+            success, reason = False, issue
+        if selected is not None and final_reach_distance is not None:
+            # Settling can change the center offset without leaving the target block.
+            metrics["provider_centered"] = success and _terminal_within_center_radius(
+                metrics, selected, final_reach_distance)
         return ToolResult(success, reason, not success, metrics=metrics)
 
     def follow_entity(
@@ -375,6 +375,14 @@ class ObjectiveNavigationTransactions(NavigationTransactions):
                 "timeout_ticks": max(20, min(12_000, int(timeout_s * 20))),
             },
         )
+        if self.own_blocks is not None:
+            # A moving target has no fixed endpoint and no second path attempt.
+            state = self.body.get_state()
+            local = _route_blocks(self.own_blocks, tuple(map(floor, state.pos)), state.dimension, {},
+                                  margin=action.params["acquire_radius"])
+            structures = [entry for entry in local if entry.get("structure")]
+            if structures:
+                action.params["owned_blocks"] = structures
         if resolved is not None:
             action.params["target_uuid"] = resolved.target_uuid
         try:
@@ -549,7 +557,7 @@ def _objective_goal_payload(
         radius = float(goal.radius) if goal.radius > 0 else _exact_cell_range(arrival_radius)
         return _near_payload(goal.pos, radius)
     if isinstance(goal, GoalXZ):
-        return {"kind": "xz", "x": int(goal.x), "z": int(goal.z)}
+        return goal.payload()
     if isinstance(goal, GoalComposite):
         if goal.mode != "any":
             raise ValueError("Java objective navigation supports only any-composite goals")
@@ -648,7 +656,7 @@ def _wait_for_reflex_completion(body: Body, *, after_seq: int, timeout_s: float)
     poll_events = getattr(body, "poll_events", None)
     if not callable(poll_events):
         return None
-    deadline = monotonic() + max(0.0, timeout_s)
+    deadline = monotonic() + remaining_s(max(0.0, timeout_s))
     while monotonic() < deadline:
         found = matching(poll_events())
         if found is not None:

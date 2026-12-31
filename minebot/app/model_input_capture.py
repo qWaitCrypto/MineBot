@@ -3,7 +3,7 @@
 Off unless MINEBOT_CAPTURE_MODEL_INPUT names a file.  Each line holds one
 call: the system prompt, the input items, and the tools (written in full
 when they change, otherwise by hash).  Used to ask two models the same
-turn (agent-model A/B, 2026-11-09).
+turn.
 """
 from __future__ import annotations
 

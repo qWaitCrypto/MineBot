@@ -3,7 +3,6 @@ package dev.minebot.client.body.gametest;
 import baritone.api.BaritoneAPI;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
-import com.google.gson.JsonParser;
 import net.fabricmc.fabric.api.client.gametest.v1.FabricClientGameTest;
 import net.fabricmc.fabric.api.client.gametest.v1.context.ClientGameTestContext;
 import net.fabricmc.fabric.api.client.gametest.v1.context.TestServerContext;
@@ -16,15 +15,10 @@ import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.phys.Vec3;
 
-import java.io.BufferedReader;
-import java.io.InputStreamReader;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 
-/** Six investigations of the 2026-10-19 Body gaps. No Agent or Decision participates.
+/** Six investigations of Body gaps. No Agent or Decision participates.
  * Evidence is recorded before each truth assertion. The three repaired gaps
  * (B19, B20, B22) are hard assertions; the remaining measurements retain the
  * historical observed-failure reporting behavior. Setup, transport,
@@ -38,6 +32,9 @@ public class BodyTruthClientGameTest implements FabricClientGameTest {
 
     @Override
     public void runTest(ClientGameTestContext context) {
+        // A case picked by name belongs to another class: do not start this world.
+        String only = System.getenv().getOrDefault("MINEBOT_GAMETEST_CASE", "");
+        if (!only.isEmpty() && !only.startsWith("bodyTruth")) return;
         try (TestSingleplayerContext world = context.worldBuilder().create()) {
             TestServerContext server = world.getServer();
             server.runCommand("forceload add -48 -16 48 16");
@@ -50,7 +47,7 @@ public class BodyTruthClientGameTest implements FabricClientGameTest {
             try (BodyIpc body = BodyIpc.connect(context)) {
                 sprintDuringTwentyBlockEscape(context, server, body);
                 cancelThenMoveInTheOppositeDirection(context, server, body);
-                moveOutOfAnOwnedClosedHut(context, server, body);
+                moveOutOfAClosedHut(context, server, body);
                 surfaceArrivalRequiresDryGround(context, server, body);
                 firstMeleeSwingHitsWithinReach(context, server, body);
                 fullInventoryCraftReportsInventoryTruth(context, server, body);
@@ -95,7 +92,7 @@ public class BodyTruthClientGameTest implements FabricClientGameTest {
                 fact.addProperty("moving_speed_mps", (start.x() + 20 - moving.x()) * 20 / (crossing - moving.tick()));
             }
             fact.addProperty("twenty_blocks_observed", end != null);
-            record(fact); // B5 is measurement only: deliberately no speed/sprint assertion.
+            record(fact); // Record speed and sprinting without asserting a threshold.
         }
     }
 
@@ -134,7 +131,7 @@ public class BodyTruthClientGameTest implements FabricClientGameTest {
         });
     }
 
-    private static void moveOutOfAnOwnedClosedHut(ClientGameTestContext context, TestServerContext server, BodyIpc body) {
+    private static void moveOutOfAClosedHut(ClientGameTestContext context, TestServerContext server, BodyIpc body) {
         reset(context, server, body);
         List<BlockPos> hut = new ArrayList<>();
         for (int x = -2; x <= 2; x++) for (int z = -2; z <= 2; z++) for (int y = Y - 1; y <= Y + 2; y++) {
@@ -146,54 +143,33 @@ public class BodyTruthClientGameTest implements FabricClientGameTest {
             && client.level.getBlockState(new BlockPos(2, Y, 0)).is(net.minecraft.world.level.block.Blocks.OAK_PLANKS), 200);
         check(server.computeOnServer(s -> hut.stream().allMatch(p -> s.overworld().getBlockState(p)
             .is(net.minecraft.world.level.block.Blocks.OAK_PLANKS))), "hut fixture is not closed planks");
-        // The production ledger is Python-side. Keep a real policy/ledger alive
-        // while navigating, restored exactly as persisted place_block rows are.
-        try (LedgerFixture ledger = LedgerFixture.load(hut)) {
-            JsonArray protectedPositions = new JsonArray();
-            hut.forEach(pos -> protectedPositions.add(xyz(pos)));
-            JsonObject protectedSettings = new JsonObject();
-            protectedSettings.add("protected_positions", protectedPositions);
-            body.settings(protectedSettings);
-            String id = body.startObjective("near:10:" + Y + ":0:0", 800);
-            JsonObject terminal = body.terminal(id, 840, () -> {});
-            JsonArray edits = body.worldEdits(id), broken = new JsonArray();
-            for (var raw : edits) {
-                JsonObject edit = raw.getAsJsonObject();
-                JsonArray at = edit.getAsJsonArray("pos");
-                BlockPos pos = new BlockPos(at.get(0).getAsInt(), at.get(1).getAsInt(), at.get(2).getAsInt());
-                if ("break".equals(string(edit, "op")) && hut.contains(pos)) broken.add(edit);
-            }
-            JsonArray missing = server.computeOnServer(s -> {
-                JsonArray result = new JsonArray();
-                for (BlockPos pos : hut) if (!s.overworld().getBlockState(pos).is(net.minecraft.world.level.block.Blocks.OAK_PLANKS)) {
-                    result.add(xyz(pos));
-                }
-                return result;
-            });
-            JsonObject fact = evidence("B19", "moveOutOfAnOwnedClosedHut", terminal);
-            boolean completeReceipt = terminal.has("world_edit_count")
-                && terminal.get("world_edit_count").getAsInt() == edits.size()
-                && !terminal.get("world_edits_truncated").getAsBoolean()
-                && terminal.get("world_edits_unconfirmed").getAsInt() == 0;
-            fact.add("ledger", ledger.ready);
-            fact.addProperty("allowBreak", context.computeOnClient(client -> BaritoneAPI.getSettings().allowBreak.value).booleanValue());
-            fact.addProperty("hut_blocks", hut.size());
-            fact.addProperty("complete_receipt", completeReceipt);
-            fact.add("hut_break_receipts", broken);
-            fact.add("hut_blocks_removed", missing);
-            record(fact);
-            hardTruth("B19", () -> {
-                check(completeReceipt, "world edit receipts are incomplete; hut preservation is not established");
-                check(!completed(terminal), "navigation reported success despite no legal route: " + summary(terminal));
-                check(broken.isEmpty() && missing.isEmpty(),
-                    "navigation broke own hut blocks " + broken + "; missing cells " + missing);
-            });
-        } finally {
-            // The set outlives a rejoin, so later cases must not inherit the hut.
-            JsonObject cleared = new JsonObject();
-            cleared.add("protected_positions", new JsonArray());
-            body.settings(cleared);
+        // The Bot's own hut is no prison: a walk out breaks a wall as a player does.
+        String id = body.startObjective("near:10:" + Y + ":0:0", 800);
+        JsonObject terminal = body.terminal(id, 840, () -> {});
+        JsonArray edits = body.worldEdits(id), broken = new JsonArray();
+        for (var raw : edits) {
+            JsonObject edit = raw.getAsJsonObject();
+            JsonArray at = edit.getAsJsonArray("pos");
+            BlockPos pos = new BlockPos(at.get(0).getAsInt(), at.get(1).getAsInt(), at.get(2).getAsInt());
+            if ("break".equals(string(edit, "op")) && hut.contains(pos)) broken.add(edit);
         }
+        Vec3 end = context.computeOnClient(client -> client.player.position());
+        JsonObject fact = evidence("B19", "moveOutOfAClosedHut", terminal);
+        boolean completeReceipt = terminal.has("world_edit_count")
+            && terminal.get("world_edit_count").getAsInt() == edits.size()
+            && !terminal.get("world_edits_truncated").getAsBoolean()
+            && terminal.get("world_edits_unconfirmed").getAsInt() == 0;
+        fact.addProperty("hut_blocks", hut.size());
+        fact.addProperty("complete_receipt", completeReceipt);
+        fact.add("hut_break_receipts", broken);
+        fact.addProperty("end_x", end.x);
+        record(fact);
+        hardTruth("B19", () -> {
+            check(completed(terminal), "the walk out of the closed hut ended " + summary(terminal));
+            check(Math.abs(end.x - 10.5) <= 1.5 && Math.abs(end.z - 0.5) <= 1.5, "the walk ended at " + end);
+            check(completeReceipt, "world edit receipts are incomplete: " + summary(terminal));
+            check(!broken.isEmpty(), "the Body left a closed hut without breaking it: " + summary(terminal));
+        });
     }
 
     private static void surfaceArrivalRequiresDryGround(ClientGameTestContext context, TestServerContext server, BodyIpc body) {
@@ -233,8 +209,13 @@ public class BodyTruthClientGameTest implements FabricClientGameTest {
         fact.addProperty("oxygen_before", oxygenBefore);
         fact.add("server_stand", stand);
         record(fact);
-        hardTruth("B20", () -> check(!completed(terminal) || stand.get("dry_stand").getAsBoolean(),
-            "arrival reported without a dry stand: " + stand));
+        // Surfacing is not going ashore: an ascent may end afloat, and then says
+        // so; a completed ascent that does not say afloat stands dry.
+        boolean afloat = terminal.has("afloat") && terminal.get("afloat").getAsBoolean();
+        hardTruth("B20", () -> check(!completed(terminal) || (afloat
+                ? stand.get("head_air").getAsBoolean() && stand.get("feet_fluid").getAsBoolean()
+                : stand.get("dry_stand").getAsBoolean()),
+            "arrival reported without the stand it says: afloat=" + afloat + " " + stand));
     }
 
     private static void firstMeleeSwingHitsWithinReach(ClientGameTestContext context, TestServerContext server, BodyIpc body) {
@@ -415,53 +396,5 @@ public class BodyTruthClientGameTest implements FabricClientGameTest {
             if (BuiltInRegistries.ITEM.getKey(stack.getItem()).getPath().equals(item)) total += stack.getCount();
         }
         return total;
-    }
-
-    private static final class LedgerFixture implements AutoCloseable {
-        private final Process process;
-        private final BufferedReader reader;
-        private final JsonObject ready;
-
-        private LedgerFixture(Process process, BufferedReader reader, JsonObject ready) {
-            this.process = process; this.reader = reader; this.ready = ready;
-        }
-
-        static LedgerFixture load(List<BlockPos> blocks) {
-            try {
-                Path root = Path.of("").toAbsolutePath();
-                while (root != null && !Files.isDirectory(root.resolve("minebot"))) root = root.getParent();
-                check(root != null, "cannot locate worktree for the production ownership ledger");
-                String python = Path.of(System.getProperty("user.home"), "MineBot", ".venv", "bin", "python").toString();
-                Path script = root.resolve("minecraft/client/body/src/gametest/resources/body_truth_ledger.py");
-                ProcessBuilder builder = new ProcessBuilder(python, "-B", "-u", script.toString()).directory(root.toFile());
-                builder.environment().put("PYTHONPATH", root.toString());
-                builder.redirectError(ProcessBuilder.Redirect.INHERIT);
-                Process process = builder.start();
-                JsonArray rows = new JsonArray();
-                for (BlockPos pos : blocks) rows.add(xyz(pos));
-                process.getOutputStream().write((rows + "\n").getBytes(StandardCharsets.UTF_8));
-                process.getOutputStream().flush();
-                BufferedReader reader = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8));
-                String line = reader.readLine();
-                check(line != null, "production ledger fixture exited before ready");
-                JsonObject ready = JsonParser.parseString(line).getAsJsonObject();
-                check(ready.get("owned").getAsInt() == blocks.size() && ready.get("protected").getAsInt() == blocks.size(),
-                    "the hut ledger fixture did not protect every block: " + ready);
-                return new LedgerFixture(process, reader, ready);
-            } catch (java.io.IOException error) {
-                throw new AssertionError("ledger fixture failed", error);
-            }
-        }
-
-        @Override public void close() {
-            try {
-                process.getOutputStream().close();
-                reader.close();
-                check(process.waitFor(10, java.util.concurrent.TimeUnit.SECONDS) && process.exitValue() == 0,
-                    "ownership ledger fixture failed to stop cleanly");
-            } catch (java.io.IOException | InterruptedException error) {
-                throw new AssertionError("ledger fixture cleanup failed", error);
-            } finally { process.destroyForcibly(); }
-        }
     }
 }

@@ -1,19 +1,10 @@
 import time
 import unittest
+from math import floor
 
 from minebot.body import BlockWork
 from minebot.body.block_work import _scan_place_here_candidates, _surface_lateral_columns
-from minebot.game.governance import BreakContext, GovernancePolicy, PlaceContext, Region
-from minebot.contract import (
-    Action,
-    BodyState,
-    Event,
-    PerceptionResult,
-    Result,
-    StructureRiskAssessment,
-    StructureRiskLevel,
-    ToolResult,
-)
+from minebot.contract import Action, BodyState, Event, PerceptionResult, Result, ToolResult
 from minebot.game.navigation import GoalComposite, NavigationGoal
 from tests.unit._body_batch_helper import batch_block_cells_from_blockat
 
@@ -51,6 +42,14 @@ def goal_position(goal) -> tuple[int, int, int]:
     if isinstance(goal, NavigationGoal):
         return goal.representative((0, 0, 0))
     return (int(goal[0]), int(goal[1]), int(goal[2]))
+
+def shaft_blocks() -> dict[tuple[int, int, int], tuple[str, str]]:
+    """Rock round a shaft one by one, its bottom at y 64 over x 0, z 0."""
+    blocks = {(x, y, z): ("stone", "SOLID") for x in range(-3, 4) for z in range(-3, 4) for y in range(58, 70)}
+    for y in range(64, 70):
+        blocks[(0, y, 0)] = ("air", "CLEAR")
+    return blocks
+
 
 
 class FakeBody:
@@ -90,6 +89,8 @@ class FakeBody:
         self.find_block_pages = list(find_block_pages or [])
         self.find_blocks_complete = find_blocks_complete
         self.find_blocks_uncertainty = list(find_blocks_uncertainty or [])
+        # The client's surface observation: a dict, or a function of this body.
+        self.surface = None
         self.state_pos = (
             float(self.perception.data.get("x", 0)),
             float(self.perception.data.get("y", 64)),
@@ -350,6 +351,7 @@ class FakeBody:
             weather=None,
             dimension="overworld",
             complete=True,
+            surface=self.surface(self) if callable(self.surface) else self.surface,
         )
 
     def poll_events(self) -> list[Event]:
@@ -359,6 +361,16 @@ class FakeBody:
         if self.terminal.data.get("action_id") != action_id:
             raise AssertionError("terminal action id mismatch")
         return self.terminal
+
+
+def sky_opens_when_moved(body: FakeBody) -> None:
+    """The client reports the sky blocked over the start cell and open anywhere else."""
+    start = tuple(floor(value) for value in body.state_pos)
+    body.surface = lambda current: (
+        {"sky": "blocked", "height_from_ground": -3, "blocked_y": start[1] + 2, "blocked_by": "minecraft:stone"}
+        if tuple(floor(value) for value in current.state_pos) == start
+        else {"sky": "open", "height_from_ground": 0}
+    )
 
 
 class FakeNavigator:
@@ -495,16 +507,15 @@ class BlockWorkTests(unittest.TestCase):
             (1, 64, 0): ("minecraft:grass_block", "SOLID"),
         }
         body = FakeBody(blocks=blocks)
-        body.state_pos = (4.5, 65.0, 0.5)
+        body.state_pos = (7.5, 65.0, 0.5)
         navigator = FakeNavigator()
         navigator.body = body
         work = BlockWork(
             body,
-            GovernancePolicy(natural_regions=[Region("mine", (-10, 0, -10), (10, 100, 10))]),
             navigator=navigator,
         )
 
-        result = work.mine_block((0, 64, 0), context=BreakContext.TRAVEL)
+        result = work.mine_block((0, 64, 0))
 
         self.assertTrue(result.success, result.to_payload())
         self.assertEqual([action.name for action in body.actions], ["mineBlock"])
@@ -514,7 +525,7 @@ class BlockWorkTests(unittest.TestCase):
 
     def test_search_for_block_requires_filter(self):
         body = FakeBody()
-        work = BlockWork(body, GovernancePolicy(natural_regions=[Region("search", (-10, 0, -10), (10, 100, 10))]))
+        work = BlockWork(body)
 
         result = work.search_for_block(block_types=())
 
@@ -523,12 +534,25 @@ class BlockWorkTests(unittest.TestCase):
 
     def test_search_for_block_reports_not_found(self):
         body = FakeBody(find_blocks=[])
-        work = BlockWork(body, GovernancePolicy(natural_regions=[Region("search", (-10, 0, -10), (10, 100, 10))]))
+        work = BlockWork(body)
 
         result = work.search_for_block(block_types=("oak_log",), search_radius=8)
 
         self.assertFalse(result.success)
         self.assertEqual(result.reason, "search_block_not_found")
+        self.assertEqual(result.metrics["candidates"], [])
+        self.assertEqual(result.metrics["total_matches"], 0)
+        self.assertFalse(result.metrics["budget_exhausted"])
+
+    def test_partial_empty_search_has_unknown_total_in_program(self):
+        from minebot.app.body_program import Result
+        from minebot.app.phase1_runtime import _search_projection
+
+        body = FakeBody(find_blocks=[], find_blocks_complete=False, find_blocks_uncertainty=[{"reason": "unloaded"}])
+        result = BlockWork(body).search_for_block(block_types=("spawner",), search_radius=8)
+        data = _search_projection(result.reason, result.metrics)
+        r = Result.from_payload("search_for_block", {"success": False, "reason": result.reason, "summary": data})
+        assert r.get("candidates") == [] and r.get("total_matches") is None and r.truncated
 
     def test_search_for_block_returns_distant_candidates_without_navigation(self):
         blocks = {
@@ -550,7 +574,7 @@ class BlockWorkTests(unittest.TestCase):
             blocks=blocks,
             find_blocks=[{"x": 8, "y": 64, "z": 0, "type": "minecraft:oak_log"}],
         )
-        work = BlockWork(body, GovernancePolicy(natural_regions=[Region("search", (-20, 0, -20), (20, 100, 20))]))
+        work = BlockWork(body)
 
         result = work.search_for_block(block_types=("oak_log",), search_radius=12)
 
@@ -565,13 +589,30 @@ class BlockWorkTests(unittest.TestCase):
         self.assertIn("get_to_block", result.next_suggestion)
         self.assertEqual(body.actions, [])
 
+    def test_search_for_block_keeps_the_fluid_and_cover_facts_from_the_search_page(self):
+        body = FakeBody(find_blocks=[
+            {"x": 3, "y": 64, "z": 0, "type": "water", "fluid": "flowing_water",
+             "fluid_source": False, "fluid_height": 0.5, "solid_above": 15},
+            {"x": 5, "y": 64, "z": 0, "type": "water", "fluid": "water", "fluid_source": True, "solid_above": 0},
+        ])
+
+        result = BlockWork(body).search_for_block(block_types=("water",))
+
+        self.assertTrue(result.success, result.to_payload())
+        first, second = result.metrics["candidates"]
+        self.assertEqual(result.metrics["target"], first)
+        self.assertIs(first["fluid_source"], False)
+        self.assertEqual(first["fluid_height"], 0.5)
+        self.assertIs(second["fluid_source"], True)
+        # Not filtered or reordered: the covered one stays first, each says its cover.
+        self.assertEqual((first["solid_above"], second["solid_above"]), (15, 0))
+
     def test_search_for_block_in_range_does_not_claim_interaction_readiness(self):
         body = FakeBody(
             find_blocks=[{"x": 3, "y": 64, "z": 0, "type": "minecraft:oak_log"}],
         )
         work = BlockWork(
             body,
-            GovernancePolicy(natural_regions=[Region("search", (-20, 0, -20), (20, 100, 20))]),
         )
 
         result = work.search_for_block(block_types=("oak_log",), search_radius=12)
@@ -608,7 +649,6 @@ class BlockWorkTests(unittest.TestCase):
         navigator.body = body
         work = BlockWork(
             body,
-            GovernancePolicy(natural_regions=[Region("search", (-20, 0, -20), (20, 100, 20))]),
             navigator=navigator,
         )
 
@@ -637,7 +677,6 @@ class BlockWorkTests(unittest.TestCase):
         navigator.body = body
         work = BlockWork(
             body,
-            GovernancePolicy(natural_regions=[Region("search", (-20, 0, -20), (20, 100, 20))]),
             navigator=navigator,
         )
 
@@ -699,7 +738,6 @@ class BlockWorkTests(unittest.TestCase):
         navigator.body = body
         work = BlockWork(
             body,
-            GovernancePolicy(natural_regions=[Region("search", (-20, 0, -20), (20, 100, 20))]),
             navigator=navigator,
         )
 
@@ -737,7 +775,6 @@ class BlockWorkTests(unittest.TestCase):
         navigator = AlwaysStuckNavigator()
         work = BlockWork(
             body,
-            GovernancePolicy(natural_regions=[Region("search", (-32, 0, -32), (32, 100, 32))]),
             navigator=navigator,
         )
 
@@ -755,7 +792,7 @@ class BlockWorkTests(unittest.TestCase):
                 return super().get_state()
 
         body = SlowStateBody()
-        work = BlockWork(body, GovernancePolicy())
+        work = BlockWork(body)
 
         result = work.search_for_block(
             block_types=("oak_log",),
@@ -835,7 +872,6 @@ class BlockWorkTests(unittest.TestCase):
         navigator.body = body
         work = BlockWork(
             body,
-            GovernancePolicy(natural_regions=[Region("search", (-20, 0, -20), (20, 100, 20))]),
             navigator=navigator,
         )
 
@@ -885,7 +921,6 @@ class BlockWorkTests(unittest.TestCase):
         body = FakeBody(blocks=blocks, find_block_pages=pages)
         work = BlockWork(
             body,
-            GovernancePolicy(natural_regions=[Region("search", (-20, 0, -20), (20, 100, 20))]),
         )
 
         result = work.search_for_block(block_types=("oak_log",), search_radius=12, find_limit=1, max_pages=2)
@@ -931,7 +966,6 @@ class BlockWorkTests(unittest.TestCase):
         body = FakeBody(blocks=blocks, find_block_pages=pages)
         work = BlockWork(
             body,
-            GovernancePolicy(natural_regions=[Region("search", (-20, 0, -20), (20, 100, 20))]),
         )
 
         result = work.search_for_block(
@@ -948,6 +982,18 @@ class BlockWorkTests(unittest.TestCase):
         self.assertNotIn("start", find_calls[1])
         self.assertEqual(result.metrics["pages_read"], 2)
 
+    def test_search_reports_only_the_box_the_client_can_read(self):
+        for blocks in ([], [{"x": 4, "y": 64, "z": 0, "type": "minecraft:oak_log"}]):
+            body = FakeBody(find_blocks=blocks)
+            result = BlockWork(body).search_for_block(
+                block_types=("oak_log",), search_radius=96, y_radius=80)
+            query = next(params for scope, params in body.perceptions if scope == "findBlocks")
+            self.assertEqual((query["radius"], query["y_radius"]), (64, 64))
+            self.assertEqual((result.metrics["search_radius"], result.metrics["y_radius"]), (64, 64))
+            self.assertEqual(result.success, bool(blocks))
+            if not blocks:
+                self.assertNotIn("expand", result.next_suggestion)
+
     def test_search_for_block_caps_find_blocks_vertical_window_for_large_radius(self):
         body = FakeBody(
             blocks={(4, 64, 0): ("minecraft:oak_log", "SOLID")},
@@ -955,7 +1001,6 @@ class BlockWorkTests(unittest.TestCase):
         )
         work = BlockWork(
             body,
-            GovernancePolicy(natural_regions=[Region("search", (-100, 0, -100), (100, 140, 100))]),
         )
 
         result = work.search_for_block(block_types=("oak_log",), search_radius=64)
@@ -995,7 +1040,6 @@ class BlockWorkTests(unittest.TestCase):
         navigator.body = body
         work = BlockWork(
             body,
-            GovernancePolicy(natural_regions=[Region("search", (-20, 0, -20), (20, 100, 20))]),
             navigator=navigator,
         )
 
@@ -1005,63 +1049,7 @@ class BlockWorkTests(unittest.TestCase):
         self.assertEqual(result.reason, "block_candidates_found")
         self.assertEqual(navigator.calls, [])
 
-    def test_mine_block_denies_unknown_provenance_without_executing_action(self):
-        body = FakeBody(
-            PerceptionResult(
-                bot="Bot1",
-                scope="blockAt",
-                type="perception",
-                ok=True,
-                complete=True,
-                data={"x": 100, "y": 64, "z": 100, "type": "stone", "state": "SOLID"},
-            )
-        )
-        runtime = BlockWork(body, GovernancePolicy())
-
-        result = runtime.mine_block((100, 64, 100), context=BreakContext.TRAVEL)
-
-        self.assertFalse(result.success)
-        self.assertEqual(result.reason, "break_denied:unknown_provenance")
-        self.assertEqual(body.actions, [])
-        self.assertEqual(result.metrics["legality"]["allowed"], False)
-
-    def test_mine_block_marks_complete_ambiguous_structure_as_confirmation_required(self):
-        class AmbiguousRisk:
-            def assess(self, pos, block_type, context, *, bot_placements=None):
-                return StructureRiskAssessment(
-                    pos=pos,
-                    block_type=block_type,
-                    level=StructureRiskLevel.AMBIGUOUS,
-                    score=0.4,
-                    complete=True,
-                    sampled_cells=63,
-                    signals=("local_axis_symmetry",),
-                )
-
-        body = FakeBody(
-            PerceptionResult(
-                bot="Bot1",
-                scope="blockAt",
-                type="perception",
-                ok=True,
-                complete=True,
-                data={"x": 100, "y": 64, "z": 100, "type": "stone", "state": "SOLID"},
-            )
-        )
-        policy = GovernancePolicy(
-            structure_risk_assessor=AmbiguousRisk(),
-            require_structure_assessment=True,
-        )
-        result = BlockWork(body, policy).mine_block((100, 64, 100), context=BreakContext.DIRECT)
-
-        self.assertFalse(result.success)
-        self.assertEqual(result.reason, "break_denied:governance_confirmation_required")
-        self.assertTrue(result.can_retry)
-        self.assertEqual(result.metrics["evidence_state"], "confirmation_required")
-        self.assertIn("challenge_id", result.metrics["governance_confirmation"])
-        self.assertEqual(body.actions, [])
-
-    def test_mine_block_executes_when_governance_allows_collect_target(self):
+    def test_mine_block_executes_on_a_natural_target(self):
         body = FakeBody(
             PerceptionResult(
                 bot="Bot1",
@@ -1072,18 +1060,15 @@ class BlockWorkTests(unittest.TestCase):
                 data={"x": 0, "y": 64, "z": 0, "type": "diamond_ore", "state": "SOLID"},
             )
         )
-        policy = GovernancePolicy(natural_regions=[Region("mine", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy)
+        runtime = BlockWork(body)
 
-        result = runtime.mine_block((0, 64, 0), context=BreakContext.COLLECT, timeout_s=1.0)
+        result = runtime.mine_block((0, 64, 0), timeout_s=1.0)
 
         self.assertTrue(result.success, result.to_payload())
         self.assertEqual(len(body.actions), 1)
         self.assertEqual(body.actions[0].name, "mineBlock")
         self.assertEqual(body.actions[0].params["target"], [0, 64, 0])
-        self.assertEqual(body.actions[0].params["context"], "collect")
         self.assertEqual(body.actions[0].params["timeout_ticks"], 20)
-        self.assertEqual(body.actions[0].params["legality"]["reason"], "allowed_natural")
 
     def test_mine_block_approaches_target_before_mining_when_out_of_reach(self):
         body = FakeBody(
@@ -1091,12 +1076,11 @@ class BlockWorkTests(unittest.TestCase):
         )
         body.state_pos = (0.5, 65.0, 0.5)
         settled: list[float] = []
-        policy = GovernancePolicy(natural_regions=[Region("mine", (-10, 0, -10), (10, 100, 10))])
         navigator = FakeNavigator()
         navigator.body = body
-        runtime = BlockWork(body, policy, navigator=navigator, settle=settled.append)
+        runtime = BlockWork(body, navigator=navigator, settle=settled.append)
 
-        result = runtime.mine_block((0, 64, 6), context=BreakContext.TRAVEL, timeout_s=1.0)
+        result = runtime.mine_block((0, 64, 6), timeout_s=1.0)
 
         self.assertTrue(result.success)
         self.assertEqual([action.name for action in body.actions], ["mineBlock"])
@@ -1117,19 +1101,16 @@ class BlockWorkTests(unittest.TestCase):
             ],
         )
         body.state_pos = (0.5, 64.0, 0.5)
-        policy = GovernancePolicy(natural_regions=[Region("mine", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy)
+        runtime = BlockWork(body)
 
         result = runtime.mine_block_collect(
             (0, 66, 2),
-            context=BreakContext.COLLECT,
             target_block_types=("spruce_log",),
             timeout_s=1.0,
         )
 
         self.assertTrue(result.success, result)
         self.assertEqual([action.name for action in body.actions], ["mineBlock"])
-        self.assertEqual(body.actions[0].params["context"], BreakContext.COLLECT.value)
         self.assertNotIn("mine_approach", result.metrics["mine_result"]["metrics"])
 
     def test_mine_block_collect_classifies_unreachable_approach_as_candidate_skip(self):
@@ -1137,11 +1118,10 @@ class BlockWorkTests(unittest.TestCase):
 
         body = FakeBody(blocks={(0, 64, 5): ("dirt", "SOLID")})
         body.state_pos = (0.5, 65.0, 0.5)
-        policy = GovernancePolicy(natural_regions=[Region("mine", (-10, 0, -10), (10, 100, 10))])
         navigator = FakeNavigator(result=False, reason="stuck")
-        runtime = BlockWork(body, policy, navigator=navigator)
+        runtime = BlockWork(body, navigator=navigator)
 
-        result = runtime.mine_block_collect((0, 64, 5), context=BreakContext.COLLECT, timeout_s=1.0)
+        result = runtime.mine_block_collect((0, 64, 5), timeout_s=1.0)
 
         self.assertFalse(result.success)
         self.assertEqual(result.reason, "mine_approach_failed:stuck")
@@ -1172,10 +1152,9 @@ class BlockWorkTests(unittest.TestCase):
         body.state_pos = (0.5, 65.0, 0.5)
         navigator = NearTargetFailureNavigator()
         navigator.body = body
-        policy = GovernancePolicy(natural_regions=[Region("mine", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy, navigator=navigator)
+        runtime = BlockWork(body, navigator=navigator)
 
-        result = runtime.mine_block((0, 64, 6), context=BreakContext.COLLECT, timeout_s=1.0)
+        result = runtime.mine_block((0, 64, 6), timeout_s=1.0)
 
         self.assertTrue(result.success, result.to_payload())
         self.assertEqual([action.name for action in body.actions], ["mineBlock"])
@@ -1209,10 +1188,9 @@ class BlockWorkTests(unittest.TestCase):
         body.state_pos = (0.5, 65.0, 0.5)
         navigator = NearTargetPreemptedNavigator()
         navigator.body = body
-        policy = GovernancePolicy(natural_regions=[Region("mine", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy, navigator=navigator)
+        runtime = BlockWork(body, navigator=navigator)
 
-        result = runtime.mine_block((0, 64, 6), context=BreakContext.COLLECT, timeout_s=1.0)
+        result = runtime.mine_block((0, 64, 6), timeout_s=1.0)
 
         self.assertFalse(result.success)
         self.assertEqual(result.reason, "mine_approach_failed:preempted")
@@ -1224,8 +1202,8 @@ class BlockWorkTests(unittest.TestCase):
 
         self.assertTrue(is_candidate_skip("target_occluded"))
 
-    def test_mine_block_collect_uses_governed_goal_set_break_edge_for_buried_stand(self):
-        class GovernedBreakNavigator(FakeNavigator):
+    def test_mine_block_collect_uses_goal_set_break_edge_for_buried_stand(self):
+        class BreakEdgeNavigator(FakeNavigator):
             def navigate_to(self, goal, **kwargs):
                 self.calls.append((goal, kwargs))
                 selected = goal_position(goal)
@@ -1253,19 +1231,14 @@ class BlockWorkTests(unittest.TestCase):
             ],
         )
         body.state_pos = (0.5, 65.0, 0.5)
-        navigator = GovernedBreakNavigator()
+        navigator = BreakEdgeNavigator()
         navigator.body = body
-        policy = GovernancePolicy(natural_regions=[Region("mine", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy, navigator=navigator)
+        runtime = BlockWork(body, navigator=navigator)
 
-        result = runtime.mine_block_collect((0, 64, 5), context=BreakContext.COLLECT, timeout_s=1.0)
+        result = runtime.mine_block_collect((0, 64, 5), timeout_s=1.0)
 
         self.assertEqual(len(navigator.calls), 1)
         self.assertIsInstance(navigator.calls[0][0], GoalComposite)
-        nav_kwargs = navigator.calls[-1][1]
-        self.assertEqual(nav_kwargs["break_context"], BreakContext.COLLECT_APPROACH)
-        nav_config = nav_kwargs["config"]
-        self.assertEqual(nav_config.max_break_steps, BlockWork.MINE_APPROACH_MAX_BREAK_STEPS)
         self.assertEqual(body.blocks[(0, 65, 4)], ("air", "CLEAR"))
         mine_actions = [action for action in body.actions if action.name == "mineBlock"]
         self.assertEqual([action.params["target"] for action in mine_actions], [[0, 64, 5]])
@@ -1312,10 +1285,9 @@ class BlockWorkTests(unittest.TestCase):
         body.state_pos = (0.5, 65.0, 0.5)
         navigator = AlternateStandNavigator()
         navigator.body = body
-        policy = GovernancePolicy(natural_regions=[Region("mine", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy, navigator=navigator)
+        runtime = BlockWork(body, navigator=navigator)
 
-        result = runtime.mine_block_collect((0, 64, 5), context=BreakContext.COLLECT, timeout_s=1.0)
+        result = runtime.mine_block_collect((0, 64, 5), timeout_s=1.0)
 
         self.assertTrue(result.success, result)
         approach = result.metrics["mine_result"]["metrics"]["mine_approach"]
@@ -1326,12 +1298,7 @@ class BlockWorkTests(unittest.TestCase):
         self.assertIn((-1, 65, 5), goals)
         self.assertEqual(approach["selected_goal"], [-1, 65, 5])
         self.assertEqual(body.blocks[(0, 65, 4)], ("spruce_leaves", "SOLID"))
-        cleared_targets = [
-            action.params["target"]
-            for action in body.actions
-            if action.name == "mineBlock" and action.params.get("context") == BreakContext.COLLECT_APPROACH.value
-        ]
-        self.assertEqual(cleared_targets, [])
+        self.assertNotIn([0, 65, 4], [action.params["target"] for action in body.actions if action.name == "mineBlock"])
 
     def test_mine_block_collect_disables_local_terrain_fallback_for_goal_set_navigation(self):
         class StuckThenNavBody(FakeBody):
@@ -1366,17 +1333,13 @@ class BlockWorkTests(unittest.TestCase):
         body.state_pos = (0.5, 65.0, 0.5)
         navigator = FakeNavigator(result=False, reason="no_path")
         navigator.body = body
-        policy = GovernancePolicy(natural_regions=[Region("mine", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy, navigator=navigator)
+        runtime = BlockWork(body, navigator=navigator)
 
-        result = runtime.mine_block_collect((0, 64, 5), context=BreakContext.COLLECT, timeout_s=1.0)
+        result = runtime.mine_block_collect((0, 64, 5), timeout_s=1.0)
 
         self.assertFalse(result.success)
         self.assertEqual(result.reason, "mine_approach_failed:no_path")
         self.assertTrue(navigator.calls)
-        nav_config = navigator.calls[-1][1]["config"]
-
-
 
     def test_mine_block_collect_goal_set_failure_is_not_progress_neutral(self):
         body = FakeBody(
@@ -1387,10 +1350,9 @@ class BlockWorkTests(unittest.TestCase):
         )
         body.state_pos = (0.5, 65.0, 0.5)
         navigator = FakeNavigator(result=False, reason="stuck")
-        policy = GovernancePolicy(natural_regions=[Region("mine", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy, navigator=navigator)
+        runtime = BlockWork(body, navigator=navigator)
 
-        result = runtime.mine_block_collect((0, 64, 5), context=BreakContext.COLLECT, timeout_s=1.0)
+        result = runtime.mine_block_collect((0, 64, 5), timeout_s=1.0)
 
         self.assertFalse(result.success)
         self.assertEqual(result.reason, "mine_approach_failed:stuck")
@@ -1405,13 +1367,12 @@ class BlockWorkTests(unittest.TestCase):
                 (2, 65, -1): ("air", "CLEAR"),
             },
         )
-        body.state_pos = (0.5, 64.0, 0.5)
-        policy = GovernancePolicy(natural_regions=[Region("work", (-10, 0, -10), (10, 100, 10))])
+        body.state_pos = (-3.5, 64.0, 0.5)
         navigator = FakeNavigator()
         navigator.body = body
-        runtime = BlockWork(body, policy, navigator=navigator)
+        runtime = BlockWork(body, navigator=navigator)
 
-        result = runtime.mine_block((2, 65, 0), context=BreakContext.DIRECT)
+        result = runtime.mine_block((2, 65, 0))
 
         self.assertTrue(result.success)
         self.assertEqual([action.name for action in body.actions], ["mineBlock"])
@@ -1429,7 +1390,7 @@ class BlockWorkTests(unittest.TestCase):
                 uncertainty=[{"reason": "limit_exceeded"}],
             )
         )
-        runtime = BlockWork(body, GovernancePolicy())
+        runtime = BlockWork(body)
 
         result = runtime.mine_block((0, 64, 0))
 
@@ -1442,14 +1403,12 @@ class BlockWorkTests(unittest.TestCase):
             (0, 64, 0): ("diamond_ore", "SOLID"),
         }
         body = FakeBody(blocks=blocks)
-        policy = GovernancePolicy(natural_regions=[Region("mine", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy)
+        runtime = BlockWork(body)
 
         result = runtime.mine_block_dry((0, 64, 0), timeout_s=1.0)
 
         self.assertTrue(result.success)
         self.assertEqual([action.name for action in body.actions], ["mineBlock"])
-        self.assertEqual(body.actions[0].params["context"], "collect")
         self.assertEqual(result.metrics["dry_mining"]["initial_liquid_faces"], 0)
 
     def test_mine_block_dry_refuses_too_many_liquid_faces_without_mutation(self):
@@ -1460,8 +1419,7 @@ class BlockWorkTests(unittest.TestCase):
             (0, 65, 0): ("water", "LIQUID"),
         }
         body = FakeBody(blocks=blocks)
-        policy = GovernancePolicy(natural_regions=[Region("mine", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy)
+        runtime = BlockWork(body)
 
         result = runtime.mine_block_dry((0, 64, 0), max_seal_faces=2)
 
@@ -1504,8 +1462,7 @@ class BlockWorkTests(unittest.TestCase):
             (1, 64, 0): ("water", "LIQUID"),
         }
         body = NativeBatchBody(blocks=blocks)
-        policy = GovernancePolicy(natural_regions=[Region("mine", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy)
+        runtime = BlockWork(body)
 
         result = runtime.mine_block_dry((0, 64, 0), max_seal_faces=0)
 
@@ -1534,8 +1491,7 @@ class BlockWorkTests(unittest.TestCase):
         }
         settled: list[float] = []
         body = FakeBody(blocks=blocks, inventory_pages=[inventory_page([slot(9, "minecraft:cobblestone", 3)])])
-        policy = GovernancePolicy(natural_regions=[Region("mine", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy, settle=settled.append)
+        runtime = BlockWork(body, settle=settled.append)
 
         result = runtime.mine_block_dry((0, 64, 0), seal_blocks=("cobblestone",), timeout_s=1.0)
 
@@ -1549,8 +1505,6 @@ class BlockWorkTests(unittest.TestCase):
         self.assertEqual(result.metrics["dry_mining"]["initial_liquid_faces"], 1)
         self.assertEqual(result.metrics["dry_mining"]["sealed_faces"][0]["pos"], [1, 64, 0])
         self.assertEqual(result.metrics["dry_mining"]["seal_inventory_counts"]["cobblestone"], 3)
-        cleanup = policy.can_break((1, 64, 0), "cobblestone", BreakContext.BOT_CLEANUP)
-        self.assertTrue(cleanup.allowed)
 
     def test_mine_block_dry_approaches_seal_face_before_placing_when_enabled(self):
         blocks = {
@@ -1559,8 +1513,7 @@ class BlockWorkTests(unittest.TestCase):
         }
         body = FakeBody(blocks=blocks, inventory_pages=[inventory_page([slot(9, "minecraft:cobblestone", 3)])])
         navigator = FakeNavigator()
-        policy = GovernancePolicy(natural_regions=[Region("mine", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy, navigator=navigator)
+        runtime = BlockWork(body, navigator=navigator)
 
         result = runtime.mine_block_dry(
             (0, 64, 0),
@@ -1570,7 +1523,6 @@ class BlockWorkTests(unittest.TestCase):
         )
 
         self.assertTrue(result.success)
-        self.assertEqual(navigator.calls, [((1, 64, 0), {"break_context": BreakContext.TRAVEL})])
         self.assertEqual([action.name for action in body.actions], ["placeBlock", "mineBlock"])
 
     def test_mine_block_dry_reports_seal_approach_failure_without_placing(self):
@@ -1580,8 +1532,7 @@ class BlockWorkTests(unittest.TestCase):
         }
         body = FakeBody(blocks=blocks, inventory_pages=[inventory_page([slot(9, "minecraft:cobblestone", 3)])])
         navigator = FakeNavigator(result=False, reason="navigation_blocked:unloaded")
-        policy = GovernancePolicy(natural_regions=[Region("mine", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy, navigator=navigator)
+        runtime = BlockWork(body, navigator=navigator)
 
         result = runtime.mine_block_dry(
             (0, 64, 0),
@@ -1602,8 +1553,7 @@ class BlockWorkTests(unittest.TestCase):
             (1, 64, 0): ("water", "LIQUID"),
         }
         body = FakeBody(blocks=blocks, inventory_pages=[inventory_page([slot(9, "minecraft:cobblestone", 3)])])
-        policy = GovernancePolicy(natural_regions=[Region("mine", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy)
+        runtime = BlockWork(body)
 
         result = runtime.mine_block_dry(
             (0, 64, 0),
@@ -1628,8 +1578,7 @@ class BlockWorkTests(unittest.TestCase):
                 inventory_page([slot(46, "minecraft:netherrack", 1)]),
             ],
         )
-        policy = GovernancePolicy(natural_regions=[Region("mine", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy)
+        runtime = BlockWork(body)
 
         result = runtime.mine_block_dry(
             (0, 64, 0),
@@ -1648,8 +1597,7 @@ class BlockWorkTests(unittest.TestCase):
             (1, 64, 0): ("water", "LIQUID"),
         }
         body = FakeBody(blocks=blocks, inventory_pages=[inventory_page([slot(9, "minecraft:torch", 4)])])
-        policy = GovernancePolicy(natural_regions=[Region("mine", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy)
+        runtime = BlockWork(body)
 
         result = runtime.mine_block_dry((0, 64, 0), seal_blocks=("cobblestone", "dirt"), timeout_s=1.0)
 
@@ -1671,8 +1619,7 @@ class BlockWorkTests(unittest.TestCase):
             (1, 64, 0): ("water", "LIQUID"),
         }
         body = LeakyBody(blocks=blocks, inventory_pages=[inventory_page([slot(9, "minecraft:cobblestone", 3)])])
-        policy = GovernancePolicy(natural_regions=[Region("mine", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy)
+        runtime = BlockWork(body)
 
         result = runtime.mine_block_dry((0, 64, 0), seal_blocks=("cobblestone",), timeout_s=1.0)
 
@@ -1693,8 +1640,7 @@ class BlockWorkTests(unittest.TestCase):
                 inv_page_with_pickaxe([slot(9, "minecraft:diamond", 1)]),
             ],
         )
-        policy = GovernancePolicy(natural_regions=[Region("mine", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy)
+        runtime = BlockWork(body)
 
         result = runtime.mine_block_collect((0, 64, 0), timeout_s=1.0)
 
@@ -1708,6 +1654,69 @@ class BlockWorkTests(unittest.TestCase):
         self.assertEqual(result.metrics["mine_result"]["reason"], "mineDone")
         self.assertEqual(result.metrics["tool_gate"]["required_tier"], "iron")
 
+    def test_mining_distinguishes_a_seen_item_from_an_empty_later_pickup_scan(self):
+        from unittest.mock import patch
+        from minebot.app.body_program import Result as ProgramResult
+        from minebot.app.runner import _metrics_summary
+        from minebot.contract.messages import CANDIDATE_SKIP_REASONS
+
+        pos = (-276, -55, -439)
+        entity = {"type": "item", "item": "minecraft:obsidian", "id": "visible",
+                  "pos": [-275.57, -54.40, -438.85], "item_count": 1, "tracked_s": 0}
+        for row, seen in ((entity, True), ({**entity, "item": "diamond"}, False),
+                          ({**entity, "pos": [-274.990715, -55., -438.875]}, True),
+                          ({**entity, "pos": [-274.875, -55., -438.875]}, False),
+                          ({**entity, "pos": [-275.5, -54., -438.875]}, False),
+                          ({**entity, "pos": [-274.5, -54.4, -438.85]}, False),
+                          ({**entity, "type": "player"}, False), ({"type": "item"}, False)):
+            with self.subTest(row=row):
+                body = FakeBody(blocks={pos: ("obsidian", "SOLID")},
+                                inventory_pages=[inv_page_with_pickaxe([], "minecraft:diamond_pickaxe")])
+                work = BlockWork(body)
+                contact = {"below": {"pos": [-276, -56, -439], "block": "lava"}}
+                later = [-276.1, -61., -438.]
+                body.get_context_entities = lambda: ({**entity, "id": "other"}, {**entity, "pos": later})
+                mine = ToolResult(True, "block_mined", False, metrics={"entities": [row], "block_contact": contact})
+                empty = {"after": {}, "deltas": {}, "collected_total": 0, "assist": {}, "reason": "no_drop_seen"}
+                with patch.object(work, "mine_block", return_value=mine), \
+                        patch.object(work, "_collect_inventory_delta", return_value=empty):
+                    result = work.mine_block_collect(pos, settle_s=0)
+                self.assertFalse(result.success)
+                self.assertEqual(result.reason, "drop_not_recovered" if seen else "mined_no_drop")
+                self.assertIn(result.reason, CANDIDATE_SKIP_REASONS)
+                self.assertNotIn("drops nothing", result.next_suggestion)
+                self.assertEqual(result.metrics["mined_positions"], [list(pos)])
+                self.assertEqual(result.metrics["collected_total"], 0)
+                report = ProgramResult(False, result.reason, got=result.metrics, tool="mine_block_collect").report()
+                summary = _metrics_summary("mine_block_collect", result.reason, result.metrics)
+                for receipt in (report, summary):
+                    self.assertEqual(receipt["block_contact"], contact)
+                    self.assertEqual("observed_drop" in receipt, seen)
+                    if seen:
+                        self.assertEqual(receipt["observed_drop"]["item"], "obsidian")
+                        self.assertEqual(receipt["observed_drop"]["pos"], row["pos"])
+                        self.assertEqual(receipt["observed_drop"]["last_seen"], later)
+
+    def test_drop_tracking_requires_same_entity_and_valid_changed_position(self):
+        from minebot.body.block_work import _mined_drop_in_view
+        original = dict(type="item", id="a", item="diamond", pos=[1.5, 64., 3.4])
+        falling = dict(original, pos=[2., 45., 3.2])
+        for override in ({"id": "b"}, {"item": "dirt"}, {"type": "player"},
+                         {"pos": [2., float("nan"), 3.]}, {"pos": original["pos"]}, {"id": None}):
+            first = original if override.get("id", "a") else dict(original, id=None)
+            seen = _mined_drop_in_view([first], [(1, 64, 3)], ("diamond",), [falling | override])
+            self.assertEqual(seen, {"item": "diamond", "pos": original["pos"]})
+
+    def test_cast_obsidian_still_needs_a_diamond_pickaxe_to_collect(self):
+        pos = (132, 180, 126)
+        body = FakeBody(blocks={pos: ("obsidian", "SOLID")},
+                        inventory_pages=[inventory_page([slot(9, "minecraft:iron_pickaxe", 1)])])
+        result = BlockWork(body).mine_block_collect(pos, expected_drops=["obsidian"])
+        self.assertEqual(result.reason, "missing_required_tool")
+        self.assertIn("diamond_pickaxe", result.next_suggestion)
+        self.assertIn("iron_pickaxe", result.next_suggestion)
+        self.assertEqual(body.actions, [])
+
     def test_mine_block_collect_refuses_missing_required_tool_before_breaking(self):
         blocks = {
             (0, 64, 0): ("diamond_ore", "SOLID"),
@@ -1718,8 +1727,7 @@ class BlockWorkTests(unittest.TestCase):
                 inventory_page([slot(9, "minecraft:stone_pickaxe", 1)]),
             ],
         )
-        policy = GovernancePolicy(natural_regions=[Region("mine", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy)
+        runtime = BlockWork(body)
 
         result = runtime.mine_block_collect((0, 64, 0), timeout_s=1.0)
 
@@ -1744,8 +1752,7 @@ class BlockWorkTests(unittest.TestCase):
                 inv_page_with_pickaxe([slot(9, "minecraft:diamond", 0)]),
             ],
         )
-        policy = GovernancePolicy(natural_regions=[Region("mine", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy, settle=lambda _s: None)
+        runtime = BlockWork(body, settle=lambda _s: None)
 
         result = runtime.mine_block_collect((0, 64, 0), pickup_timeout_s=0.05, timeout_s=1.0)
 
@@ -1767,7 +1774,15 @@ class BlockWorkTests(unittest.TestCase):
         # cell the drop rests in — then waits again. This test pins that the
         # walk target is `pos` (NOT `pos-1`, which is the SOLID floor and can
         # never be stood in), uses TRAVEL (pure reposition, no digging), and
-        # that a delta appearing only AFTER the walk still counts as collected.
+        # that a delta appearing only AFTER the walk still counts as collected. The walk is for a scan that cannot
+        # tell (incomplete): a complete scan with no item near ends as mined_no_drop without walking.
+        class IncompleteScanBody(FakeBody):
+            def perceive(self, scope, params):
+                if scope == "nearbyEntities":
+                    return PerceptionResult(bot="Bot1", scope="nearbyEntities", type="perception", ok=True,
+                                            complete=False, data={"entities": []})
+                return super().perceive(scope, params)
+
         class LagThenCollectNavigator:
             def __init__(self, body: FakeBody) -> None:
                 self.body = body
@@ -1778,7 +1793,7 @@ class BlockWorkTests(unittest.TestCase):
                 selected = goal_position(goal)
                 if isinstance(goal, GoalComposite):
                     self.body.state_pos = (float(selected[0]), float(selected[1]), float(selected[2]))
-                    if not kwargs["config"].allow_break:
+                    if kwargs.get("arrival_radius") == 0.25:
                         self.body.inventory_pages.append(
                             inventory_page([slot(9, "minecraft:dirt", 1)])
                         )
@@ -1800,7 +1815,7 @@ class BlockWorkTests(unittest.TestCase):
                     metrics={"goal": list(selected), "selected_goal": list(selected)},
                 )
 
-        body = FakeBody(
+        body = IncompleteScanBody(
             blocks={(0, 64, 5): ("dirt", "SOLID")},
             inventory_pages=[
                 inventory_page([slot(9, "minecraft:dirt", 0)]),  # before
@@ -1809,8 +1824,7 @@ class BlockWorkTests(unittest.TestCase):
         )
         body.state_pos = (0.5, 65.0, 0.5)
         navigator = LagThenCollectNavigator(body)
-        policy = GovernancePolicy(natural_regions=[Region("mine", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy, navigator=navigator, settle=lambda _s: None)
+        runtime = BlockWork(body, navigator=navigator, settle=lambda _s: None)
 
         result = runtime.mine_block_collect((0, 64, 5), pickup_timeout_s=0.05, timeout_s=1.0)
 
@@ -1824,21 +1838,14 @@ class BlockWorkTests(unittest.TestCase):
         goal, nav_kwargs = navigator.calls[-1]
         self.assertIsInstance(goal, GoalComposite)
         self.assertIn((0, 64, 5), {child.pos for child in goal.goals})
-        self.assertEqual(nav_kwargs["break_context"], BreakContext.TRAVEL)
         self.assertEqual(nav_kwargs["arrival_radius"], 0.25)
-        self.assertFalse(nav_kwargs["config"].allow_break)
-        self.assertFalse(nav_kwargs["config"].allow_place)
         assist = result.metrics["pickup_assist"]
         self.assertTrue(assist["moved"])
         self.assertTrue(assist["waited"])
 
     def test_mine_block_collect_walks_to_drop_entity_position_not_mined_cell(self):
-        # pickup-B: a log mined at trunk height drops an item that FALLS away
-        # from the mined cell `pos`. The assist must read nearbyEntities and walk
-        # to the drop ENTITY's actual position, not `pos`. This is the case the
-        # §8 walk-to-pos could not cover (it only works when the drop stays put).
-        # Beats Mindcraft's pickupNearbyItems, which gives up if the first item
-        # is unreachable; here we walk to the real drop and collect it.
+        # A log mined at trunk height can fall away from the mined cell.
+        # Use nearbyEntities to locate the drop and walk to its current position.
         class DropEntityBody(FakeBody):
             def __init__(self, *a, item_pos, **kw):
                 super().__init__(*a, **kw)
@@ -1869,7 +1876,7 @@ class BlockWorkTests(unittest.TestCase):
                 selected = goal_position(goal)
                 if isinstance(goal, GoalComposite):
                     self.body.state_pos = (float(selected[0]), float(selected[1]), float(selected[2]))
-                    if not kwargs["config"].allow_break:
+                    if kwargs.get("arrival_radius") == 0.25:
                         self.body.inventory_pages.append(
                             inventory_page([slot(9, "minecraft:dirt", 1)])
                         )
@@ -1901,8 +1908,7 @@ class BlockWorkTests(unittest.TestCase):
         )
         body.state_pos = (0.5, 65.0, 0.5)
         navigator = RecordingNavigator(body)
-        policy = GovernancePolicy(natural_regions=[Region("mine", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy, navigator=navigator, settle=lambda _s: None)
+        runtime = BlockWork(body, navigator=navigator, settle=lambda _s: None)
 
         result = runtime.mine_block_collect((0, 64, 5), pickup_timeout_s=0.05, timeout_s=1.0)
 
@@ -1916,7 +1922,6 @@ class BlockWorkTests(unittest.TestCase):
         self.assertEqual(goal.goals[0].pos, (2, 64, 5))
         self.assertEqual(tuple(child.pos for child in goal.goals), ((2, 64, 5),))
         self.assertNotEqual(goal.goals[0].pos, (0, 64, 5))
-        self.assertEqual(nav_kwargs["break_context"], BreakContext.TRAVEL)
         self.assertEqual(nav_kwargs["arrival_radius"], 0.25)
         assist = result.metrics["pickup_assist"]
         self.assertEqual(assist["scans"][0]["candidate_count"], 1)
@@ -1934,8 +1939,7 @@ class BlockWorkTests(unittest.TestCase):
                 inv_page_with_pickaxe([slot(9, "minecraft:raw_iron", 3)], "minecraft:stone_pickaxe"),
             ],
         )
-        policy = GovernancePolicy(natural_regions=[Region("mine", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy)
+        runtime = BlockWork(body)
 
         result = runtime.mine_block_collect((0, 64, 0), timeout_s=1.0)
 
@@ -1944,6 +1948,67 @@ class BlockWorkTests(unittest.TestCase):
         self.assertEqual(body.actions[0].params["item"], "stone_pickaxe")
         self.assertEqual(result.metrics["expected_drops"], ["raw_iron"])
         self.assertEqual(result.metrics["deltas"], {"raw_iron": 1})
+
+    def test_collection_matches_products_across_block_aliases_tools_and_strict_requests(self):
+        from minebot.app.body_program import Result as ProgramResult
+        from minebot.app.runner import _model_tool_payload
+
+        for block, product, amount, explicit, ok in (
+            ("wall_torch", "torch", 1, None, True),
+            ("dead_bush", "stick", 2, None, True),
+            ("dead_bush", "dead_bush", 1, None, True),
+            ("dead_bush", "stick", 2, ("dead_bush",), False),
+            ("coarse_dirt", "coarse_dirt", 1, None, True),
+            ("rooted_dirt", "rooted_dirt", 1, None, True),
+            ("rooted_dirt", "dirt", 1, None, False),
+            ("clay", "clay_ball", 4, None, True),
+            ("melon", "melon_slice", 3, None, True),
+            ("short_grass", "wheat_seeds", 1, None, True),
+            ("oak_leaves", "apple", 1, None, True),
+            ("cobweb", "string", 1, None, True),
+        ):
+            with self.subTest(block=block, product=product, explicit=explicit):
+                old = [slot(9, "minecraft:" + product, 3)]
+                new = [slot(9, "minecraft:" + product, 3 + amount)]
+                body = FakeBody(blocks={(0, 64, 0): (block, "SOLID")},
+                                inventory_pages=[inventory_page(old)] + [inventory_page(new) for _ in range(6)])
+                result = BlockWork(body).mine_block_collect(
+                    (0, 64, 0), expected_drops=explicit, timeout_s=1, pickup_timeout_s=0.01, settle_s=0)
+                self.assertEqual(ok, result.success, result.reason)
+                self.assertEqual(amount if ok else 0, result.metrics["collected_total"])
+                payload = _model_tool_payload("mine_block_collect", result.to_payload(), trace_ref="receipt")
+                report = ProgramResult.from_payload("mine_block_collect", payload).report()
+                self.assertEqual(report["deltas" if ok else "other_gains"][product], amount)
+                self.assertEqual(product in result.metrics["expected_drops"], ok)
+                if not ok:
+                    self.assertNotIn(product, report["deltas"])
+
+    def test_gravel_pickup_counts_either_product_but_keeps_a_specific_request_narrow(self):
+        for product, expected, ok in (
+            ("flint", None, True),
+            ("gravel", None, True),
+            ("gravel", ("flint",), False),
+            ("flint", ("flint",), True),
+            ("dirt", None, False),
+        ):
+            with self.subTest(product=product, expected=expected):
+                initial = [slot(9, "minecraft:gravel", 3)]
+                final = ([slot(9, "minecraft:gravel", 4)] if product == "gravel"
+                         else [*initial, slot(10, "minecraft:" + product, 1)])
+                body = FakeBody(
+                    blocks={(0, 64, 0): ("gravel", "SOLID")},
+                    inventory_pages=[inventory_page(initial)] + [inventory_page(final) for _ in range(6)],
+                )
+                result = BlockWork(body).mine_block_collect(
+                    (0, 64, 0), target_block_types=("gravel",), expected_drops=expected,
+                    timeout_s=1.0, pickup_timeout_s=0.01, settle_s=0,
+                )
+                self.assertEqual(result.success, ok, result.reason)
+                self.assertEqual(result.metrics["collected_total"], int(ok))
+                if ok:
+                    self.assertEqual(result.metrics["deltas"][product], 1)
+                if expected:
+                    self.assertEqual(result.metrics["expected_drops"], list(expected))
 
     def test_mine_block_collect_allows_explicit_target_block_to_drop_different_item(self):
         blocks = {
@@ -1957,8 +2022,7 @@ class BlockWorkTests(unittest.TestCase):
                 inv_page_with_pickaxe([slot(9, "minecraft:cobblestone", 1)], "minecraft:wooden_pickaxe"),
             ],
         )
-        policy = GovernancePolicy(natural_regions=[Region("mine", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy)
+        runtime = BlockWork(body)
 
         result = runtime.mine_block_collect(
             (0, 64, 0),
@@ -1975,7 +2039,7 @@ class BlockWorkTests(unittest.TestCase):
         self.assertEqual(result.metrics["expected_drops"], ["cobblestone"])
         self.assertEqual(result.metrics["deltas"], {"cobblestone": 1})
 
-    def test_mine_block_collect_refuses_explicit_target_block_mismatch_before_breaking(self):
+    def test_mine_block_collect_reports_explicit_target_block_mismatch_before_breaking(self):
         blocks = {
             (0, 64, 0): ("stone", "SOLID"),
         }
@@ -1983,8 +2047,7 @@ class BlockWorkTests(unittest.TestCase):
             blocks=blocks,
             inventory_pages=[inv_page_with_pickaxe([slot(9, "minecraft:diamond", 0)])],
         )
-        policy = GovernancePolicy(natural_regions=[Region("mine", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy)
+        runtime = BlockWork(body)
 
         result = runtime.mine_block_collect(
             (0, 64, 0),
@@ -1994,7 +2057,7 @@ class BlockWorkTests(unittest.TestCase):
         )
 
         self.assertFalse(result.success)
-        self.assertEqual(result.reason, "break_denied:collect_target_required")
+        self.assertEqual(result.reason, "target_block_mismatch")
         self.assertEqual(body.actions, [])
         self.assertEqual(blocks[(0, 64, 0)], ("stone", "SOLID"))
         self.assertEqual(result.metrics["block_type"], "stone")
@@ -2014,8 +2077,7 @@ class BlockWorkTests(unittest.TestCase):
                 inv_page_with_pickaxe([slot(9, "minecraft:diamond", 1), slot(10, "minecraft:cobblestone", 2)]),
             ],
         )
-        policy = GovernancePolicy(natural_regions=[Region("mine", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy)
+        runtime = BlockWork(body)
 
         result = runtime.mine_block_collect(
             (0, 64, 0),
@@ -2037,8 +2099,7 @@ class BlockWorkTests(unittest.TestCase):
             (0, 63, 0): ("stone", "SOLID"),
         }
         body = FallingBody(blocks=blocks)
-        policy = GovernancePolicy(natural_regions=[Region("shaft", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy, settle=lambda _seconds: None)
+        runtime = BlockWork(body, settle=lambda _seconds: None)
 
         result = runtime.dig_down_one(current_pos=(0, 64, 0), timeout_s=1.0)
 
@@ -2055,8 +2116,7 @@ class BlockWorkTests(unittest.TestCase):
             (0, 62, 0): ("stone", "SOLID"),
         }
         body = FallingBody(blocks=blocks)
-        policy = GovernancePolicy(natural_regions=[Region("shaft", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy, settle=lambda _seconds: None)
+        runtime = BlockWork(body, settle=lambda _seconds: None)
 
         result = runtime.dig_down_one(current_pos=(0, 64, 0), timeout_s=1.0)
 
@@ -2075,8 +2135,7 @@ class BlockWorkTests(unittest.TestCase):
             (0, 60, 0): ("stone", "SOLID"),
         }
         body = FallingBody(blocks=blocks)
-        policy = GovernancePolicy(natural_regions=[Region("shaft", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy, settle=lambda _seconds: None)
+        runtime = BlockWork(body, settle=lambda _seconds: None)
 
         result = runtime.dig_down_one(current_pos=(0, 64, 0), max_clear_fall=2, timeout_s=1.0)
 
@@ -2086,29 +2145,6 @@ class BlockWorkTests(unittest.TestCase):
         self.assertEqual(result.metrics["fall_clearance"], 3)
         self.assertEqual(result.metrics["max_clear_fall"], 2)
 
-    def test_dig_down_one_refuses_protected_region_before_mutation(self):
-        # Under type-based provenance a natural stone floor is now diggable, so
-        # the red-line refusal-before-mutation property is pinned via an explicit
-        # protected_region instead of unknown provenance.
-        blocks = {
-            (50, 64, 50): ("air", "CLEAR"),
-            (50, 65, 50): ("air", "CLEAR"),
-            (50, 63, 50): ("stone", "SOLID"),
-            (50, 62, 50): ("stone", "SOLID"),
-        }
-        body = FakeBody(blocks=blocks)
-        runtime = BlockWork(
-            body,
-            GovernancePolicy(protected_regions=[Region("base", (40, 0, 40), (60, 100, 60))]),
-        )
-
-        result = runtime.dig_down_one(current_pos=(50, 64, 50), timeout_s=1.0)
-
-        self.assertFalse(result.success)
-        self.assertEqual(result.reason, "dig_down_denied:protected_region")
-        self.assertEqual(body.actions, [])
-        self.assertEqual(result.metrics["legality"]["protected"], True)
-
     def test_dig_down_one_mines_floor_after_safety_checks(self):
         blocks = {
             (0, 64, 0): ("air", "CLEAR"),
@@ -2117,8 +2153,7 @@ class BlockWorkTests(unittest.TestCase):
             (0, 62, 0): ("stone", "SOLID"),
         }
         body = FallingBody(blocks=blocks)
-        policy = GovernancePolicy(natural_regions=[Region("shaft", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy, settle=lambda _seconds: None)
+        runtime = BlockWork(body, settle=lambda _seconds: None)
 
         result = runtime.dig_down_one(current_pos=(0, 64, 0), timeout_s=1.0)
 
@@ -2138,8 +2173,7 @@ class BlockWorkTests(unittest.TestCase):
             (0, 61, 0): ("stone", "SOLID"),
         }
         body = FallingBody(blocks=blocks)
-        policy = GovernancePolicy(natural_regions=[Region("shaft", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy, settle=lambda _seconds: None)
+        runtime = BlockWork(body, settle=lambda _seconds: None)
 
         result = runtime.dig_down_one(current_pos=(0, 64, 0), max_clear_fall=2, timeout_s=1.0)
 
@@ -2159,8 +2193,7 @@ class BlockWorkTests(unittest.TestCase):
             (0, 61, 0): ("air", "CLEAR"),
         }
         body = FallProbeBatchFailureBody(blocks=blocks)
-        policy = GovernancePolicy(natural_regions=[Region("shaft", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy, settle=lambda _seconds: None)
+        runtime = BlockWork(body, settle=lambda _seconds: None)
 
         result = runtime.dig_down_one(current_pos=(0, 64, 0), max_clear_fall=2, timeout_s=1.0)
 
@@ -2194,8 +2227,7 @@ class BlockWorkTests(unittest.TestCase):
             (0, 62, 0): ("stone", "SOLID"),
         }
         body = FallingBody(blocks=blocks)
-        policy = GovernancePolicy(natural_regions=[Region("shaft", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy, settle=lambda _seconds: None)
+        runtime = BlockWork(body, settle=lambda _seconds: None)
 
         result = runtime.dig_down_one(current_pos=(0, 64, 0), timeout_s=1.0)
 
@@ -2232,8 +2264,7 @@ class BlockWorkTests(unittest.TestCase):
             (-1, 62, -1): ("stone", "SOLID"),
         }
         body = StateBody(blocks=blocks)
-        policy = GovernancePolicy(natural_regions=[Region("shaft", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy)
+        runtime = BlockWork(body)
 
         result = runtime.dig_down_one(timeout_s=1.0)
 
@@ -2250,8 +2281,7 @@ class BlockWorkTests(unittest.TestCase):
             (0, 61, 0): ("stone", "SOLID"),
         }
         body = FallingBody(blocks=blocks)
-        policy = GovernancePolicy(natural_regions=[Region("shaft", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy, settle=lambda _seconds: None)
+        runtime = BlockWork(body, settle=lambda _seconds: None)
 
         result = runtime.dig_down_to_y(62, current_pos=(0, 64, 0), dig_timeout_s=1.0, move_timeout_s=1.0)
 
@@ -2271,8 +2301,7 @@ class BlockWorkTests(unittest.TestCase):
         }
         body = EdgeSupportedFallingBody(blocks=blocks)
         body.state_pos = (0.98, 64.0, 0.5)
-        policy = GovernancePolicy(natural_regions=[Region("shaft", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy, settle=lambda _seconds: None)
+        runtime = BlockWork(body, settle=lambda _seconds: None)
 
         result = runtime.dig_down_to_y(63, current_pos=(0, 64, 0), dig_timeout_s=1.0, move_timeout_s=1.0)
 
@@ -2314,8 +2343,7 @@ class BlockWorkTests(unittest.TestCase):
         }
         body = BlockedCenterBody(blocks=blocks)
         body.state_pos = (0.98, 64.0, 0.5)
-        policy = GovernancePolicy(natural_regions=[Region("shaft", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy, settle=lambda _seconds: None)
+        runtime = BlockWork(body, settle=lambda _seconds: None)
 
         result = runtime.dig_down_to_y(63, current_pos=(0, 64, 0), dig_timeout_s=1.0, move_timeout_s=1.0)
 
@@ -2354,8 +2382,7 @@ class BlockWorkTests(unittest.TestCase):
         }
         body = GravityWinsBody(blocks=blocks)
         body.state_pos = (0.98, 64.0, 0.5)
-        policy = GovernancePolicy(natural_regions=[Region("shaft", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy, settle=lambda _seconds: None)
+        runtime = BlockWork(body, settle=lambda _seconds: None)
 
         result = runtime.dig_down_to_y(63, current_pos=(0, 64, 0), dig_timeout_s=1.0, move_timeout_s=1.0)
 
@@ -2376,8 +2403,7 @@ class BlockWorkTests(unittest.TestCase):
             (0, 59, 0): ("stone", "SOLID"),
         }
         body = FallingBody(blocks=blocks)
-        policy = GovernancePolicy(natural_regions=[Region("shaft", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy, settle=lambda _seconds: None)
+        runtime = BlockWork(body, settle=lambda _seconds: None)
 
         result = runtime.dig_down_to_y(60, current_pos=(0, 64, 0), max_clear_fall=2, dig_timeout_s=1.0, move_timeout_s=1.0)
 
@@ -2396,8 +2422,7 @@ class BlockWorkTests(unittest.TestCase):
             (0, 61, 0): ("stone", "SOLID"),
         }
         body = FallingBody(blocks=blocks)
-        policy = GovernancePolicy(natural_regions=[Region("shaft", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy, settle=lambda _seconds: None)
+        runtime = BlockWork(body, settle=lambda _seconds: None)
 
         result = runtime.dig_down_to_y(61, current_pos=(0, 64, 0), max_steps=1, dig_timeout_s=1.0, move_timeout_s=1.0)
 
@@ -2407,11 +2432,16 @@ class BlockWorkTests(unittest.TestCase):
         self.assertEqual(result.metrics["step_budget"], 1)
         self.assertEqual(result.metrics["steps_completed"], 1)
 
-    def test_dig_down_to_y_short_circuits_when_already_at_or_below_target(self):
+    def test_dig_down_to_y_short_circuits_when_at_target_and_rejects_reverse(self):
         body = FakeBody(blocks={(0, 62, 0): ("air", "CLEAR")})
-        runtime = BlockWork(body, GovernancePolicy())
+        runtime = BlockWork(body)
 
-        result = runtime.dig_down_to_y(63, current_pos=(0, 62, 0), dig_timeout_s=1.0, move_timeout_s=1.0)
+        reverse = runtime.dig_down_to_y(63, current_pos=(0, 62, 0), dig_timeout_s=1.0, move_timeout_s=1.0)
+        self.assertFalse(reverse.success)
+        self.assertEqual(reverse.reason, "vertical_target_wrong_direction")
+        self.assertEqual(reverse.metrics["steps_completed"], 0)
+
+        result = runtime.dig_down_to_y(62, current_pos=(0, 62, 0), dig_timeout_s=1.0, move_timeout_s=1.0)
 
         self.assertTrue(result.success)
         self.assertEqual(result.reason, "dig_down_target_reached")
@@ -2425,8 +2455,7 @@ class BlockWorkTests(unittest.TestCase):
             (0, 66, 0): ("air", "CLEAR"),
         }
         body = FakeBody(blocks=blocks, inventory_pages=[inventory_page([slot(9, "minecraft:torch", 4)])])
-        policy = GovernancePolicy(natural_regions=[Region("shaft", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy)
+        runtime = BlockWork(body)
 
         result = runtime.dig_up_one(current_pos=(0, 64, 0), timeout_s=1.0)
 
@@ -2441,8 +2470,7 @@ class BlockWorkTests(unittest.TestCase):
             (0, 66, 0): ("air", "CLEAR"),
         }
         body = FakeBody(blocks=blocks, inventory_pages=[inventory_page([slot(9, "minecraft:cobblestone", 4)])])
-        policy = GovernancePolicy(natural_regions=[Region("shaft", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy)
+        runtime = BlockWork(body)
 
         result = runtime.dig_up_one(current_pos=(0, 64, 0), timeout_s=1.0)
 
@@ -2477,8 +2505,7 @@ class BlockWorkTests(unittest.TestCase):
             (0, 66, 0): ("stone", "SOLID"),
         }
         body = RisingBody(blocks=blocks, inventory_pages=[inventory_page([slot(9, "minecraft:cobblestone", 4)])])
-        policy = GovernancePolicy(natural_regions=[Region("shaft", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy)
+        runtime = BlockWork(body)
 
         result = runtime.dig_up_one(current_pos=(0, 64, 0), timeout_s=1.0)
 
@@ -2488,8 +2515,6 @@ class BlockWorkTests(unittest.TestCase):
         self.assertEqual(result.metrics["gained_y"], 1.0)
         self.assertEqual(result.metrics["scaffold_block"], "cobblestone")
         self.assertEqual(result.metrics["final_pos"], [0, 65, 0])
-        cleanup = policy.can_break((0, 64, 0), "cobblestone", BreakContext.BOT_CLEANUP)
-        self.assertTrue(cleanup.allowed)
 
     def test_dig_up_one_fails_when_jump_does_not_gain_height(self):
         blocks = {
@@ -2498,8 +2523,7 @@ class BlockWorkTests(unittest.TestCase):
             (0, 66, 0): ("air", "CLEAR"),
         }
         body = FakeBody(blocks=blocks, inventory_pages=[inventory_page([slot(9, "minecraft:cobblestone", 4)])])
-        policy = GovernancePolicy(natural_regions=[Region("shaft", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy)
+        runtime = BlockWork(body)
 
         result = runtime.dig_up_one(current_pos=(0, 64, 0), timeout_s=1.0)
 
@@ -2540,8 +2564,7 @@ class BlockWorkTests(unittest.TestCase):
                 inventory_page([slot(9, "minecraft:cobblestone", 7)]),
             ],
         )
-        policy = GovernancePolicy(natural_regions=[Region("shaft", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy)
+        runtime = BlockWork(body)
 
         result = runtime.dig_up_to_y(66, current_pos=(0, 64, 0), timeout_s=1.0)
 
@@ -2593,8 +2616,7 @@ class BlockWorkTests(unittest.TestCase):
                 inventory_page([slot(9, "minecraft:cobblestone", 7)]),
             ],
         )
-        policy = GovernancePolicy(natural_regions=[Region("shaft", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy)
+        runtime = BlockWork(body)
 
         result = runtime.dig_up_to_y(66, current_pos=(0, 64, 0), timeout_s=1.0)
 
@@ -2629,8 +2651,7 @@ class BlockWorkTests(unittest.TestCase):
             (0, 66, 0): ("air", "CLEAR"),
         }
         body = RisingBody(blocks=blocks, inventory_pages=[inventory_page([slot(9, "minecraft:cobblestone", 8)])])
-        policy = GovernancePolicy(natural_regions=[Region("shaft", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy)
+        runtime = BlockWork(body)
 
         result = runtime.dig_up_to_y(66, current_pos=(0, 64, 0), max_steps=1, timeout_s=1.0)
 
@@ -2640,11 +2661,16 @@ class BlockWorkTests(unittest.TestCase):
         self.assertEqual(result.metrics["steps_completed"], 1)
         self.assertEqual(result.metrics["step_budget"], 1)
 
-    def test_dig_up_to_y_short_circuits_when_already_at_or_above_target(self):
+    def test_dig_up_to_y_short_circuits_when_at_target_and_rejects_reverse(self):
         body = FakeBody(blocks={(0, 66, 0): ("air", "CLEAR")})
-        runtime = BlockWork(body, GovernancePolicy())
+        runtime = BlockWork(body)
 
-        result = runtime.dig_up_to_y(65, current_pos=(0, 66, 0), timeout_s=1.0)
+        reverse = runtime.dig_up_to_y(65, current_pos=(0, 66, 0), timeout_s=1.0)
+        self.assertFalse(reverse.success)
+        self.assertEqual(reverse.reason, "vertical_target_wrong_direction")
+        self.assertEqual(reverse.metrics["steps_completed"], 0)
+
+        result = runtime.dig_up_to_y(66, current_pos=(0, 66, 0), timeout_s=1.0)
 
         self.assertTrue(result.success)
         self.assertEqual(result.reason, "dig_up_target_reached")
@@ -2692,9 +2718,9 @@ class BlockWorkTests(unittest.TestCase):
         }
         body = RisingBody(blocks=blocks, inventory_pages=[inventory_page([slot(9, "minecraft:cobblestone", 8)])])
         body.state_pos = (0.5, 64.0, 0.5)
-        policy = GovernancePolicy(natural_regions=[Region("surface", (-10, 0, -10), (10, 120, 10))])
+        sky_opens_when_moved(body)
         navigator = MovingNavigator(body)
-        runtime = BlockWork(body, policy, navigator=navigator)
+        runtime = BlockWork(body, navigator=navigator)
 
         result = runtime.go_to_surface(timeout_s=1.0, surface_scan_height=4, world_top_y=70)
 
@@ -2702,57 +2728,65 @@ class BlockWorkTests(unittest.TestCase):
         self.assertEqual(result.reason, "surface_reached")
         self.assertEqual(result.metrics["target_surface"], [1, 65, 0])
         self.assertEqual(result.metrics["final_pos"], [1, 65, 0])
-        self.assertEqual(result.metrics["terminal_surface"]["candidate"], True)
+        self.assertEqual(result.metrics["surface"]["sky"], "open")
         self.assertEqual(len(navigator.calls), 1)
         self.assertIsInstance(navigator.calls[0][0], GoalComposite)
         self.assertEqual(navigator.calls[0][1]["arrival_radius"], 0.25)
-        nav_config = navigator.calls[0][1]["config"]
-        self.assertTrue(nav_config.allow_break)
-        self.assertTrue(nav_config.allow_pillar)
-        self.assertFalse(nav_config.allow_downward)
         self.assertEqual(body.actions, [])
 
-    def test_go_to_surface_requires_verified_surface_feet_after_navigation(self):
-        class MissNavigator(FakeNavigator):
-            def __init__(self, body):
-                super().__init__(result=True, reason="arrived")
-                self.body = body
-
-            def navigate_to(self, goal, **kwargs):
-                self.calls.append((goal, kwargs))
-                self.body.state_pos = (0.5, 65.0, 0.5)
-                selected = goal_position(goal)
-                return ToolResult(
-                    success=True,
-                    reason="arrived",
-                    can_retry=False,
-                    metrics={"goal": list(selected), "selected_goal": list(selected), "kwargs": kwargs},
-                )
-
+    def test_go_to_surface_judges_arrival_by_the_client_surface_fact(self):
+        # Every Python block read at the start and at the arrival cell says open sky;
+        # only the client fact decides whether the surface was reached.
         blocks = {
-            (0, 64, 0): ("air", "CLEAR"),
-            (0, 65, 0): ("air", "CLEAR"),
-            (0, 66, 0): ("air", "CLEAR"),
+            (0, 63, 0): ("stone", "SOLID"),
             (1, 64, 0): ("stone", "SOLID"),
-            (1, 65, 0): ("air", "CLEAR"),
-            (1, 66, 0): ("air", "CLEAR"),
-            (2, 64, 0): ("stone", "SOLID"),
-            (2, 65, 0): ("air", "CLEAR"),
-            (2, 66, 0): ("air", "CLEAR"),
         }
-        body = FakeBody(blocks=blocks)
-        body.state_pos = (0.5, 65.0, 0.5)
-        policy = GovernancePolicy(natural_regions=[Region("surface", (-10, 0, -10), (10, 120, 10))])
-        navigator = MissNavigator(body)
-        runtime = BlockWork(body, policy, navigator=navigator)
 
-        result = runtime.go_to_surface(timeout_s=1.0, surface_scan_height=4, world_top_y=70)
+        def run(surface):
+            body = FakeBody(blocks=dict(blocks))
+            body.state_pos = (0.5, 64.0, 0.5)
+            body.surface = surface
+            navigator = FakeNavigator()
+            navigator.body = body
+            result = BlockWork(body, navigator=navigator).go_to_surface(
+                timeout_s=1.0, surface_scan_height=2, world_top_y=70)
+            return result, navigator
 
+        blocked = {"sky": "blocked", "height_from_ground": -4, "blocked_y": 68, "blocked_by": "minecraft:glass"}
+        result, navigator = run(blocked)
         self.assertFalse(result.success, result.to_payload())
-        self.assertEqual(result.reason, "surface_verification_failed")
-        self.assertEqual(result.metrics["final_pos"], [0, 65, 0])
-        self.assertEqual(navigator.calls[0][1]["arrival_radius"], 0.25)
+        self.assertEqual(result.reason, "surface_not_reached")
+        self.assertEqual(result.metrics["surface"], blocked)
         self.assertEqual(len(navigator.calls), 1)
+
+        result, navigator = run(lambda body: blocked if floor(body.state_pos[0]) == 0 else {"sky": "open", "height_from_ground": 0})
+        self.assertTrue(result.success, result.to_payload())
+        self.assertEqual(result.reason, "surface_reached")
+        self.assertEqual(result.metrics["surface"]["sky"], "open")
+
+        result, navigator = run(None)
+        self.assertFalse(result.success, result.to_payload())
+        self.assertEqual(result.reason, "surface_fact_unknown")
+        self.assertEqual(navigator.calls, [])
+
+        result, navigator = run(lambda body: blocked if floor(body.state_pos[0]) == 0 else {"sky": "unknown", "reason": "body_chunk_unloaded"})
+        self.assertFalse(result.success, result.to_payload())
+        self.assertEqual(result.reason, "surface_fact_unknown")
+
+        for isolated in ({"sky": "open", "height_from_ground": 49},
+                         {"sky": "open", "height_from_ground": 0, "terrain_access": False}):
+            result, navigator = run(isolated)
+            self.assertFalse(result.success)
+            self.assertEqual(len(navigator.calls), 1)
+
+        result, navigator = run({"sky": "blocked", "terrain_access": True})
+        self.assertTrue(result.success)
+        self.assertEqual(navigator.calls, [])
+
+        result, navigator = run({"sky": "open", "height_from_ground": 0})
+        self.assertTrue(result.success, result.to_payload())
+        self.assertEqual(result.reason, "surface_reached")
+        self.assertEqual(navigator.calls, [])
 
     def test_go_to_surface_can_use_same_level_alternate_surface(self):
         class MovingNavigator(FakeNavigator):
@@ -2777,9 +2811,9 @@ class BlockWorkTests(unittest.TestCase):
         }
         body = FakeBody(blocks=blocks)
         body.state_pos = (0.5, 64.0, 0.5)
-        policy = GovernancePolicy(natural_regions=[Region("surface", (-10, 0, -10), (10, 120, 10))])
+        sky_opens_when_moved(body)
         navigator = MovingNavigator(body)
-        runtime = BlockWork(body, policy, navigator=navigator)
+        runtime = BlockWork(body, navigator=navigator)
 
         result = runtime.go_to_surface(timeout_s=1.0, surface_scan_height=0, world_top_y=70)
 
@@ -2789,120 +2823,6 @@ class BlockWorkTests(unittest.TestCase):
         self.assertEqual(result.metrics["final_pos"], [1, 64, 0])
         self.assertIsInstance(navigator.calls[0][0], GoalComposite)
         self.assertEqual(navigator.calls[0][1]["arrival_radius"], 0.25)
-
-    def test_go_to_surface_stages_covered_water_egress_before_surface_navigation(self):
-        class StagedNavigator(FakeNavigator):
-            def __init__(self, body):
-                super().__init__(result=True, reason="arrived")
-                self.body = body
-
-            def navigate_to(self, goal, **kwargs):
-                result = super().navigate_to(goal, **kwargs)
-                selected = goal_position(goal)
-                self.body.state_pos = (float(selected[0]), float(selected[1]), float(selected[2]))
-                return result
-
-        blocks = {
-            (0, 63, 0): ("stone", "SOLID"),
-            (0, 64, 0): ("water", "LIQUID"),
-            (0, 67, 0): ("stone", "SOLID"),
-            (1, 64, 0): ("water", "LIQUID"),
-            (2, 64, 0): ("stone", "SOLID"),
-            (2, 67, 0): ("stone", "SOLID"),
-            (3, 65, 0): ("stone", "SOLID"),
-        }
-        body = FakeBody(blocks=blocks)
-        body.state_pos = (0.5, 64.0, 0.5)
-        policy = GovernancePolicy(natural_regions=[Region("surface", (-20, 0, -20), (20, 120, 20))])
-        navigator = StagedNavigator(body)
-        runtime = BlockWork(body, policy, navigator=navigator)
-
-        result = runtime.go_to_surface(
-            timeout_s=1.0,
-            surface_scan_height=2,
-            world_top_y=70,
-        )
-
-        self.assertTrue(result.success, result.to_payload())
-        self.assertEqual(result.reason, "surface_reached")
-        self.assertEqual(result.metrics["origin"], [0, 64, 0])
-        self.assertEqual(result.metrics["surface_origin"], [2, 65, 0])
-        self.assertEqual(result.metrics["final_pos"], [3, 66, 0])
-        self.assertEqual(len(navigator.calls), 2)
-        egress_goal, egress_kwargs = navigator.calls[0]
-        self.assertIsInstance(egress_goal, GoalComposite)
-        self.assertIn((2, 65, 0), tuple(goal_position(goal) for goal in egress_goal.goals))
-        egress_config = egress_kwargs["config"]
-        self.assertFalse(egress_config.allow_break)
-        self.assertFalse(egress_config.allow_place)
-        self.assertFalse(egress_config.allow_pillar)
-        self.assertFalse(egress_config.allow_downward)
-        surface_goal, surface_kwargs = navigator.calls[1]
-        self.assertIsInstance(surface_goal, GoalComposite)
-        self.assertIn((3, 66, 0), tuple(goal_position(goal) for goal in surface_goal.goals))
-        self.assertTrue(surface_kwargs["config"].allow_break)
-        self.assertEqual(result.metrics["surface_egress"]["final_pos"], [2, 65, 0])
-        self.assertTrue(result.metrics["surface_egress"]["terminal_stand"]["standable"])
-
-    def test_go_to_surface_promotes_wrapped_egress_no_path_to_governed_search(self):
-        class RecoveryNavigator(FakeNavigator):
-            def __init__(self, body):
-                super().__init__(result=True, reason="arrived")
-                self.body = body
-                self.outcomes = [
-                    ToolResult(
-                        success=False,
-                        reason="recovery_exhausted:no_path",
-                        can_retry=True,
-                        metrics={"selected_goal": [2, 65, 0]},
-                    ),
-                    ToolResult(
-                        success=True,
-                        reason="arrived",
-                        can_retry=False,
-                        metrics={"selected_goal": [2, 65, 0]},
-                    ),
-                ]
-
-            def navigate_to(self, goal, **kwargs):
-                self.calls.append((goal, kwargs))
-                result = self.outcomes.pop(0)
-                if result.success:
-                    selected = goal_position(goal)
-                    self.body.state_pos = tuple(float(value) for value in selected)
-                return result
-
-        blocks = {
-            (0, 63, 0): ("stone", "SOLID"),
-            (0, 64, 0): ("water", "LIQUID"),
-            (0, 67, 0): ("stone", "SOLID"),
-            (1, 64, 0): ("water", "LIQUID"),
-            (2, 64, 0): ("stone", "SOLID"),
-        }
-        body = FakeBody(blocks=blocks)
-        body.state_pos = (0.5, 64.0, 0.5)
-        policy = GovernancePolicy(natural_regions=[Region("surface", (-20, 0, -20), (20, 120, 20))])
-        navigator = RecoveryNavigator(body)
-        runtime = BlockWork(body, policy, navigator=navigator)
-
-        result = runtime.go_to_surface(
-            timeout_s=1.0,
-            surface_scan_height=2,
-            surface_scan_radius=2,
-            world_top_y=70,
-        )
-
-        self.assertTrue(result.success, result.to_payload())
-        self.assertEqual(result.reason, "surface_reached")
-        self.assertEqual(len(navigator.calls), 2)
-        egress_config = navigator.calls[0][1]["config"]
-        self.assertFalse(egress_config.allow_break)
-        self.assertTrue(egress_config.allow_swim)
-        surface_config = navigator.calls[1][1]["config"]
-        self.assertTrue(surface_config.allow_break)
-        self.assertTrue(surface_config.allow_swim)
-        self.assertTrue(surface_config.aquatic_traversal)
-        self.assertEqual(result.metrics["surface_egress"]["fallback"], "surface_domain_governed_mobility")
 
     def test_go_to_surface_falls_back_when_no_nearby_dry_egress_exists(self):
         class MovingNavigator(FakeNavigator):
@@ -2923,9 +2843,9 @@ class BlockWorkTests(unittest.TestCase):
         }
         body = FakeBody(blocks=blocks)
         body.state_pos = (0.5, 64.0, 0.5)
-        policy = GovernancePolicy(natural_regions=[Region("surface", (-20, 0, -20), (20, 120, 20))])
+        sky_opens_when_moved(body)
         navigator = MovingNavigator(body)
-        runtime = BlockWork(body, policy, navigator=navigator)
+        runtime = BlockWork(body, navigator=navigator)
 
         result = runtime.go_to_surface(
             timeout_s=1.0,
@@ -2937,16 +2857,13 @@ class BlockWorkTests(unittest.TestCase):
         self.assertTrue(result.success, result.to_payload())
         self.assertEqual(result.reason, "surface_reached")
         self.assertEqual(result.metrics["target_surface"], [0, 66, 0])
-        self.assertEqual(result.metrics["surface_egress"]["domain"]["candidate_count"], 0)
         self.assertEqual(len(navigator.calls), 1)
         config = navigator.calls[0][1]["config"]
-        self.assertTrue(config.allow_break)
         self.assertTrue(config.allow_swim)
         self.assertTrue(config.aquatic_traversal)
-        self.assertFalse(config.allow_downward)
         self.assertEqual(body.actions, [])
 
-    def test_go_to_surface_mobile_egress_promotes_governed_profile_after_dry_failure(self):
+    def test_go_to_surface_mobile_egress_promotes_swim_profile_after_dry_failure(self):
         class MovingNavigator(FakeNavigator):
             def __init__(self, body):
                 super().__init__(result=True, reason="arrived")
@@ -2965,9 +2882,9 @@ class BlockWorkTests(unittest.TestCase):
         }
         body = FakeBody(blocks=blocks)
         body.state_pos = (0.5, 64.0, 0.5)
-        policy = GovernancePolicy(natural_regions=[Region("surface", (-20, 0, -20), (20, 120, 20))])
+        sky_opens_when_moved(body)
         navigator = MovingNavigator(body)
-        runtime = BlockWork(body, policy, navigator=navigator)
+        runtime = BlockWork(body, navigator=navigator)
 
         result = runtime.go_to_surface(
             timeout_s=1.0,
@@ -2979,73 +2896,11 @@ class BlockWorkTests(unittest.TestCase):
 
         self.assertTrue(result.success, result.to_payload())
         self.assertEqual(result.reason, "surface_reached")
-        self.assertTrue(result.metrics["surface_egress"]["fallback"] == "surface_domain_governed_mobility")
+        self.assertTrue(result.metrics["surface_egress"]["fallback"] == "surface_domain_swim")
         self.assertEqual(len(navigator.calls), 1)
         config = navigator.calls[0][1]["config"]
         self.assertTrue(config.allow_swim)
         self.assertTrue(config.aquatic_traversal)
-        self.assertTrue(config.allow_break)
-        self.assertTrue(config.allow_place)
-        self.assertTrue(config.allow_pillar)
-
-    def test_egress_to_dry_leaves_an_open_water_surface_without_mutation(self):
-        class EgressNavigator(FakeNavigator):
-            def __init__(self, body):
-                super().__init__(result=True, reason="arrived")
-                self.body = body
-
-            def navigate_to(self, goal, **kwargs):
-                result = super().navigate_to(goal, **kwargs)
-                selected = goal_position(goal)
-                self.body.state_pos = (float(selected[0]), float(selected[1]), float(selected[2]))
-                return result
-
-        blocks = {
-            (0, 63, 0): ("stone", "SOLID"),
-            (0, 64, 0): ("water", "LIQUID"),
-            (1, 64, 0): ("water", "LIQUID"),
-            (2, 64, 0): ("stone", "SOLID"),
-        }
-        body = FakeBody(blocks=blocks)
-        body.state_pos = (0.5, 64.0, 0.5)
-        policy = GovernancePolicy(natural_regions=[Region("surface", (-20, 0, -20), (20, 120, 20))])
-        navigator = EgressNavigator(body)
-        runtime = BlockWork(body, policy, navigator=navigator)
-
-        result = runtime.egress_to_dry(timeout_s=1.0)
-
-        self.assertTrue(result.success, result.to_payload())
-        self.assertEqual(result.reason, "dry_egress_reached")
-        self.assertEqual(result.metrics["final_pos"], [2, 65, 0])
-        self.assertTrue(result.metrics["terminal_stand"]["standable"])
-        self.assertEqual(len(navigator.calls), 1)
-        config = navigator.calls[0][1]["config"]
-        self.assertFalse(config.allow_break)
-        self.assertFalse(config.allow_place)
-        self.assertFalse(config.allow_pillar)
-        self.assertFalse(config.allow_downward)
-        self.assertTrue(config.aquatic_traversal)
-
-    def test_egress_to_dry_yields_non_liquid_unsupported_position_to_bounded_ascend(self):
-        blocks = {
-            (0, 63, 0): ("air", "CLEAR"),
-            (0, 64, 0): ("air", "CLEAR"),
-            (0, 65, 0): ("air", "CLEAR"),
-            (1, 64, 0): ("stone", "SOLID"),
-        }
-        body = FakeBody(blocks=blocks)
-        body.state_pos = (0.5, 64.0, 0.5)
-        policy = GovernancePolicy(natural_regions=[Region("surface", (-20, 0, -20), (20, 120, 20))])
-        navigator = FakeNavigator()
-        runtime = BlockWork(body, policy, navigator=navigator)
-
-        result = runtime.egress_to_dry(timeout_s=1.0)
-
-        self.assertFalse(result.success)
-        self.assertEqual(result.reason, "dry_egress_not_liquid")
-        self.assertTrue(result.can_retry)
-        self.assertFalse(result.metrics["initial_stand"]["standable"])
-        self.assertEqual(navigator.calls, [])
 
     def test_go_to_surface_mobile_egress_leaves_an_already_exposed_island(self):
         remote_surface = (-16, 64, -16)
@@ -3074,9 +2929,9 @@ class BlockWorkTests(unittest.TestCase):
         }
         body = FakeBody(blocks=blocks)
         body.state_pos = (0.5, 64.0, 0.5)
-        policy = GovernancePolicy(natural_regions=[Region("surface", (-40, 0, -40), (40, 120, 40))])
+        sky_opens_when_moved(body)
         navigator = MovingNavigator(body)
-        runtime = BlockWork(body, policy, navigator=navigator)
+        runtime = BlockWork(body, navigator=navigator)
 
         result = runtime.go_to_surface(
             timeout_s=1.0,
@@ -3092,10 +2947,6 @@ class BlockWorkTests(unittest.TestCase):
         self.assertEqual(len(navigator.calls), 1)
         config = navigator.calls[0][1]["config"]
         self.assertTrue(config.allow_swim)
-        self.assertFalse(config.allow_break)
-        self.assertFalse(config.allow_place)
-        self.assertFalse(config.allow_pillar)
-        self.assertFalse(config.allow_downward)
         self.assertTrue(config.aquatic_traversal)
 
     def test_go_to_surface_mobile_egress_keeps_nearby_dry_surface_candidates(self):
@@ -3118,9 +2969,9 @@ class BlockWorkTests(unittest.TestCase):
         }
         body = FakeBody(blocks=blocks)
         body.state_pos = (0.5, 64.0, 0.5)
-        policy = GovernancePolicy(natural_regions=[Region("surface", (-40, 0, -40), (40, 120, 40))])
+        sky_opens_when_moved(body)
         navigator = MovingNavigator(body)
-        runtime = BlockWork(body, policy, navigator=navigator)
+        runtime = BlockWork(body, navigator=navigator)
 
         result = runtime.go_to_surface(
             timeout_s=1.0,
@@ -3136,19 +2987,14 @@ class BlockWorkTests(unittest.TestCase):
         goals = tuple(goal_position(candidate) for candidate in navigator.calls[0][0].goals)
         self.assertIn(local_surface, goals)
         self.assertNotIn((0, 64, 0), goals)
-        config = navigator.calls[0][1]["config"]
-        self.assertFalse(config.allow_break)
-        self.assertFalse(config.allow_place)
-        self.assertFalse(config.allow_pillar)
-        self.assertFalse(config.allow_downward)
 
     def test_go_to_surface_mobile_egress_refuses_to_relabel_an_island_as_a_surface_exit(self):
         blocks = {(0, 63, 0): ("stone", "SOLID")}
         body = FakeBody(blocks=blocks)
         body.state_pos = (0.5, 64.0, 0.5)
-        policy = GovernancePolicy(natural_regions=[Region("surface", (-40, 0, -40), (40, 120, 40))])
+        sky_opens_when_moved(body)
         navigator = FakeNavigator()
-        runtime = BlockWork(body, policy, navigator=navigator)
+        runtime = BlockWork(body, navigator=navigator)
 
         result = runtime.go_to_surface(
             timeout_s=1.0,
@@ -3161,87 +3007,6 @@ class BlockWorkTests(unittest.TestCase):
         self.assertEqual(result.reason, "surface_mobility_egress_unavailable")
         self.assertTrue(result.can_retry)
         self.assertFalse(navigator.calls)
-
-    def test_go_to_surface_uses_sparse_lateral_surface_after_covered_water_egress(self):
-        remote_surface = (2, 66, -32)
-
-        class AmbiguousMutationRisk:
-            def __init__(self):
-                self.calls = []
-
-            def assess(self, pos, block_type, context, *, bot_placements=None):
-                self.calls.append((pos, block_type, context))
-                return StructureRiskAssessment(
-                    pos=pos,
-                    block_type=block_type,
-                    level=StructureRiskLevel.AMBIGUOUS,
-                    score=0.35,
-                    complete=True,
-                    sampled_cells=63,
-                    signals=("exposed_regular_plane",),
-                )
-
-        class LateralNavigator(FakeNavigator):
-            def __init__(self, body):
-                super().__init__(result=True, reason="arrived")
-                self.body = body
-
-            def navigate_to(self, goal, **kwargs):
-                self.calls.append((goal, kwargs))
-                goals = tuple(goal_position(candidate) for candidate in goal.goals)
-                selected = goals[0] if len(self.calls) == 1 else remote_surface
-                if selected not in goals:
-                    raise AssertionError(f"expected lateral surface missing from {goals}")
-                self.body.state_pos = tuple(float(value) for value in selected)
-                return ToolResult(
-                    success=True,
-                    reason="arrived",
-                    can_retry=False,
-                    metrics={"goal": list(selected), "selected_goal": list(selected)},
-                )
-
-        blocks = {
-            (0, 63, 0): ("stone", "SOLID"),
-            (0, 64, 0): ("water", "LIQUID"),
-            (0, 67, 0): ("stone", "SOLID"),
-            (1, 64, 0): ("water", "LIQUID"),
-            (2, 64, 0): ("stone", "SOLID"),
-            (2, 67, 0): ("stone", "SOLID"),
-            (3, 65, 0): ("stone", "SOLID"),
-            (2, 65, -32): ("stone", "SOLID"),
-            (18, 74, 0): ("stone", "SOLID"),
-        }
-        body = FakeBody(blocks=blocks)
-        body.state_pos = (0.5, 64.0, 0.5)
-        assessor = AmbiguousMutationRisk()
-        policy = GovernancePolicy(
-            natural_regions=[Region("surface", (-40, 0, -40), (40, 120, 40))],
-            structure_risk_assessor=assessor,
-            require_structure_assessment=True,
-        )
-        navigator = LateralNavigator(body)
-        runtime = BlockWork(body, policy, navigator=navigator)
-
-        result = runtime.go_to_surface(timeout_s=1.0, surface_scan_height=2, world_top_y=70)
-
-        self.assertTrue(result.success, result.to_payload())
-        self.assertEqual(result.metrics["final_pos"], list(remote_surface))
-        self.assertEqual(result.metrics["surface_domain"]["selection"], "covered_water_lateral_surface")
-        self.assertEqual(result.metrics["surface_lateral_domain"]["source"], "surfaceColumns")
-        self.assertIn(
-            remote_surface,
-            tuple(goal_position(candidate) for candidate in navigator.calls[1][0].goals),
-        )
-        self.assertNotIn(
-            (18, 75, 0),
-            tuple(goal_position(candidate) for candidate in navigator.calls[1][0].goals),
-        )
-        self.assertEqual(result.metrics["surface_lateral_domain"]["selection_strategy"], "minimum_vertical_effort_tier")
-        self.assertEqual(result.metrics["surface_lateral_domain"]["selected_vertical_effort"], 1)
-        self.assertGreater(result.metrics["surface_lateral_domain"]["deferred_candidate_count"], 0)
-        self.assertEqual(result.metrics["terminal_surface"]["candidate"], True)
-        self.assertEqual(result.metrics["terminal_surface"]["support_legality"]["reason"], "allowed_stand")
-        self.assertEqual(assessor.calls, [])
 
     def test_go_to_surface_excludes_constructible_candidates_without_scaffold(self):
         blocks = {
@@ -3256,8 +3021,8 @@ class BlockWorkTests(unittest.TestCase):
         }
         body = FakeBody(blocks=blocks)
         body.state_pos = (0.5, 64.0, 0.5)
-        policy = GovernancePolicy(natural_regions=[Region("surface", (-10, 0, -10), (10, 120, 10))])
-        runtime = BlockWork(body, policy, navigator=FakeNavigator())
+        sky_opens_when_moved(body)
+        runtime = BlockWork(body, navigator=FakeNavigator())
 
         result = runtime.go_to_surface(
             timeout_s=1.0,
@@ -3292,10 +3057,9 @@ class BlockWorkTests(unittest.TestCase):
                 return result
 
         class MovingNavigator(FakeNavigator):
-            def __init__(self, body, policy):
+            def __init__(self, body):
                 super().__init__(result=True, reason="arrived")
                 self.body = body
-                self.policy = policy
 
             def navigate_to(self, goal, **kwargs):
                 result = super().navigate_to(goal, **kwargs)
@@ -3304,7 +3068,6 @@ class BlockWorkTests(unittest.TestCase):
                 self.body.blocks[support] = ("cobblestone", "SOLID")
                 self.body.blocks[selected] = ("air", "CLEAR")
                 self.body.blocks[(selected[0], selected[1] + 1, selected[2])] = ("air", "CLEAR")
-                self.policy.record_bot_placement(support, "cobblestone", "pillar", self.body.bot_name)
                 self.body.state_pos = (float(selected[0]), float(selected[1]), float(selected[2]))
                 return result
 
@@ -3323,9 +3086,9 @@ class BlockWorkTests(unittest.TestCase):
         }
         body = RisingBody(blocks=blocks, inventory_pages=[inventory_page([slot(9, "minecraft:cobblestone", 8)])])
         body.state_pos = (0.5, 64.0, 0.5)
-        policy = GovernancePolicy(natural_regions=[Region("surface", (-10, 0, -10), (10, 120, 10))])
-        navigator = MovingNavigator(body, policy)
-        runtime = BlockWork(body, policy, navigator=navigator)
+        sky_opens_when_moved(body)
+        navigator = MovingNavigator(body)
+        runtime = BlockWork(body, navigator=navigator)
 
         result = runtime.go_to_surface(timeout_s=1.0, surface_scan_height=2, world_top_y=70)
 
@@ -3333,7 +3096,6 @@ class BlockWorkTests(unittest.TestCase):
         self.assertEqual(result.reason, "surface_reached")
         self.assertEqual(result.metrics["target_surface"], [1, 65, 0])
         self.assertEqual(result.metrics["final_pos"], [1, 65, 0])
-        self.assertEqual(result.metrics["terminal_surface"]["support_legality"]["reason"], "allowed_bot_owned")
         self.assertIsInstance(navigator.calls[0][0], GoalComposite)
         self.assertEqual(len(navigator.calls), 1)
         self.assertEqual(navigator.calls[0][1]["arrival_radius"], 0.25)
@@ -3383,9 +3145,9 @@ class BlockWorkTests(unittest.TestCase):
         }
         body = RisingBody(blocks=blocks, inventory_pages=[inventory_page([slot(9, "minecraft:cobblestone", 8)])])
         body.state_pos = (0.5, 64.0, 0.5)
-        policy = GovernancePolicy(natural_regions=[Region("surface", (-10, 0, -10), (10, 120, 10))])
+        sky_opens_when_moved(body)
         navigator = MovingNavigator(body)
-        runtime = BlockWork(body, policy, navigator=navigator)
+        runtime = BlockWork(body, navigator=navigator)
 
         result = runtime.go_to_surface(timeout_s=1.0, surface_scan_height=2, surface_scan_radius=2, world_top_y=70)
 
@@ -3426,9 +3188,9 @@ class BlockWorkTests(unittest.TestCase):
         }
         body = FakeBody(blocks=blocks, inventory_pages=[inventory_page([slot(9, "minecraft:cobblestone", 8)])])
         body.state_pos = (0.5, 64.0, 0.5)
-        policy = GovernancePolicy(natural_regions=[Region("surface", (-10, 0, -10), (10, 120, 10))])
+        sky_opens_when_moved(body)
         navigator = MovingNavigator(body)
-        runtime = BlockWork(body, policy, navigator=navigator)
+        runtime = BlockWork(body, navigator=navigator)
 
         result = runtime.go_to_surface(
             timeout_s=1.0,
@@ -3439,7 +3201,7 @@ class BlockWorkTests(unittest.TestCase):
         self.assertTrue(result.success, result.to_payload())
         self.assertEqual(result.reason, "surface_reached")
         self.assertEqual(result.metrics["target_surface"], [1, 65, 0])
-        self.assertEqual(result.metrics["terminal_surface"]["candidate"], True)
+        self.assertEqual(result.metrics["surface"]["sky"], "open")
         self.assertIsInstance(navigator.calls[0][0], GoalComposite)
         self.assertEqual(len(navigator.calls), 1)
         self.assertEqual(navigator.calls[0][1]["arrival_radius"], 0.25)
@@ -3461,20 +3223,20 @@ class BlockWorkTests(unittest.TestCase):
             (0, 63, 0): ("stone", "SOLID"),
             (0, 64, 0): ("air", "CLEAR"),
             (0, 65, 0): ("air", "CLEAR"),
-            (0, 66, 0): ("chest", "SOLID"),
+            (0, 66, 0): ("bedrock", "SOLID"),
             (1, 64, 0): ("stone", "SOLID"),
             (1, 65, 0): ("air", "CLEAR"),
             (1, 66, 0): ("air", "CLEAR"),
-            (1, 67, 0): ("chest", "SOLID"),
+            (1, 67, 0): ("bedrock", "SOLID"),
             (2, 65, 0): ("stone", "SOLID"),
             (2, 66, 0): ("air", "CLEAR"),
             (2, 67, 0): ("air", "CLEAR"),
         }
         body = FakeBody(blocks=blocks, inventory_pages=[inventory_page([slot(9, "minecraft:cobblestone", 8)])])
         body.state_pos = (0.5, 64.0, 0.5)
-        policy = GovernancePolicy(natural_regions=[Region("surface", (-10, 0, -10), (10, 120, 10))])
+        sky_opens_when_moved(body)
         navigator = MovingNavigator(body)
-        runtime = BlockWork(body, policy, navigator=navigator)
+        runtime = BlockWork(body, navigator=navigator)
 
         result = runtime.go_to_surface(
             timeout_s=1.0,
@@ -3486,7 +3248,7 @@ class BlockWorkTests(unittest.TestCase):
         self.assertTrue(result.success, result.to_payload())
         self.assertEqual(result.reason, "surface_reached")
         self.assertEqual(result.metrics["target_surface"], [2, 66, 0])
-        self.assertEqual(result.metrics["terminal_surface"]["candidate"], True)
+        self.assertEqual(result.metrics["surface"]["sky"], "open")
         self.assertIsInstance(navigator.calls[0][0], GoalComposite)
         self.assertEqual(len(navigator.calls), 1)
         self.assertEqual(navigator.calls[0][1]["arrival_radius"], 0.25)
@@ -3522,8 +3284,8 @@ class BlockWorkTests(unittest.TestCase):
         }
         body = RisingBody(blocks=blocks, inventory_pages=[inventory_page([slot(9, "minecraft:cobblestone", 8)])])
         body.state_pos = (0.5, 64.0, 0.5)
-        policy = GovernancePolicy(natural_regions=[Region("surface", (-10, 0, -10), (10, 120, 10))])
-        runtime = BlockWork(body, policy)
+        sky_opens_when_moved(body)
+        runtime = BlockWork(body)
 
         result = runtime.go_to_surface(timeout_s=1.0, surface_scan_height=4, world_top_y=70)
 
@@ -3551,8 +3313,8 @@ class BlockWorkTests(unittest.TestCase):
         }
         body = FakeBody(blocks=blocks)
         body.state_pos = (0.5, 64.0, 0.5)
-        policy = GovernancePolicy(natural_regions=[Region("surface", (-10, 0, -10), (10, 120, 10))])
-        runtime = BlockWork(body, policy)
+        sky_opens_when_moved(body)
+        runtime = BlockWork(body)
 
         result = runtime.go_to_surface(timeout_s=1.0, surface_scan_height=1, world_top_y=70)
 
@@ -3598,7 +3360,7 @@ class BlockWorkTests(unittest.TestCase):
             (0, 67, 0): ("stone", "SOLID"),
         }
         body = NativeBatchBody(blocks=blocks)
-        runtime = BlockWork(body, GovernancePolicy())
+        runtime = BlockWork(body)
 
         sky = runtime.sky_exposed((0, 64, 0), world_top_y=70)
 
@@ -3620,7 +3382,7 @@ class BlockWorkTests(unittest.TestCase):
             (0, 68, 0): ("air", "CLEAR"),
         }
         body = ScopeBatchFailureBody(blocks=blocks, failed_scope="surface_column")
-        runtime = BlockWork(body, GovernancePolicy(natural_regions=[Region("surface", (-10, 0, -10), (10, 120, 10))]))
+        runtime = BlockWork(body)
 
         result = runtime._constructible_surface_column_at((0, 64, 0), target_y=67, world_top_y=70)
 
@@ -3632,26 +3394,6 @@ class BlockWorkTests(unittest.TestCase):
             body.perceptions,
         )
         self.assertIn(("blockAt", {"x": 0, "y": 65, "z": 0}), body.perceptions)
-
-    def test_place_block_denies_unknown_region_without_executing_action(self):
-        body = FakeBody(
-            PerceptionResult(
-                bot="Bot1",
-                scope="blockAt",
-                type="perception",
-                ok=True,
-                complete=True,
-                data={"x": 100, "y": 64, "z": 100, "type": "air", "state": "CLEAR"},
-            )
-        )
-        body.state_pos = (0.5, 64.0, 0.5)
-        runtime = BlockWork(body, GovernancePolicy())
-
-        result = runtime.place_block((100, 64, 100), "cobblestone", context=PlaceContext.TRAVEL)
-
-        self.assertFalse(result.success)
-        self.assertEqual(result.reason, "place_denied:unknown_provenance")
-        self.assertEqual(body.actions, [])
 
     def test_place_block_executes_and_records_bot_ledger_on_success(self):
         body = FakeBody(
@@ -3672,10 +3414,9 @@ class BlockWorkTests(unittest.TestCase):
             )
         )
         body.state_pos = (0.5, 64.0, 0.5)
-        policy = GovernancePolicy(natural_regions=[Region("work", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy)
+        runtime = BlockWork(body)
 
-        result = runtime.place_block((1, 64, 0), "minecraft:cobblestone", context=PlaceContext.WORK, purpose="bridge")
+        result = runtime.place_block((1, 64, 0), "minecraft:cobblestone", purpose="bridge")
 
         self.assertTrue(result.success)
         self.assertEqual(len(body.actions), 1)
@@ -3683,10 +3424,6 @@ class BlockWorkTests(unittest.TestCase):
         self.assertEqual(body.actions[0].params["target"], [1, 64, 0])
         self.assertEqual(body.actions[0].params["purpose"], "bridge")
         self.assertEqual(body.actions[0].params["timeout_ticks"], 600)
-
-        cleanup = policy.can_break((1, 64, 0), "cobblestone", BreakContext.BOT_CLEANUP)
-        self.assertTrue(cleanup.allowed)
-        self.assertTrue(cleanup.bot_owned)
 
     def test_place_block_records_observed_unintended_placement_without_claiming_success(self):
         body = FakeBody(
@@ -3712,22 +3449,16 @@ class BlockWorkTests(unittest.TestCase):
             ),
         )
         body.state_pos = (0.5, 64.0, 0.5)
-        policy = GovernancePolicy(natural_regions=[Region("work", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy)
+        runtime = BlockWork(body)
 
         result = runtime.place_block(
             (1, 64, 0),
             "minecraft:cobblestone",
-            context=PlaceContext.WORK,
             purpose="workstation",
         )
 
         self.assertFalse(result.success)
         self.assertEqual(result.reason, "placement_target_missed")
-        self.assertEqual(result.metrics["recorded_unintended_placements"], [[2, 64, 0]])
-        cleanup = policy.can_break((2, 64, 0), "cobblestone", BreakContext.BOT_CLEANUP)
-        self.assertTrue(cleanup.allowed)
-        self.assertTrue(cleanup.bot_owned)
 
     def test_place_block_does_not_execute_when_target_occupied(self):
         body = FakeBody(
@@ -3740,10 +3471,9 @@ class BlockWorkTests(unittest.TestCase):
                 data={"x": 1, "y": 64, "z": 0, "type": "stone", "state": "SOLID"},
             )
         )
-        policy = GovernancePolicy(natural_regions=[Region("work", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy)
+        runtime = BlockWork(body)
 
-        result = runtime.place_block((1, 64, 0), "minecraft:cobblestone", context=PlaceContext.WORK)
+        result = runtime.place_block((1, 64, 0), "minecraft:cobblestone")
 
         self.assertFalse(result.success)
         self.assertEqual(result.reason, "place_denied:target_occupied")
@@ -3762,10 +3492,9 @@ class BlockWorkTests(unittest.TestCase):
                 uncertainty=[{"reason": "limit_exceeded"}],
             )
         )
-        policy = GovernancePolicy(natural_regions=[Region("work", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy)
+        runtime = BlockWork(body)
 
-        result = runtime.place_block((1, 64, 0), "minecraft:cobblestone", context=PlaceContext.WORK)
+        result = runtime.place_block((1, 64, 0), "minecraft:cobblestone")
 
         self.assertFalse(result.success)
         self.assertEqual(result.reason, "perception_failed")
@@ -3776,10 +3505,9 @@ class BlockWorkTests(unittest.TestCase):
             blocks={(0, 65, 0): ("air", "CLEAR")},
         )
         body.state_pos = (0.5, 64.0, 0.5)
-        policy = GovernancePolicy(natural_regions=[Region("work", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy)
+        runtime = BlockWork(body)
 
-        result = runtime.place_block((0, 65, 0), "minecraft:cobblestone", context=PlaceContext.WORK)
+        result = runtime.place_block((0, 65, 0), "minecraft:cobblestone")
 
         self.assertFalse(result.success)
         self.assertEqual(result.reason, "place_denied:body_collision")
@@ -3799,28 +3527,71 @@ class BlockWorkTests(unittest.TestCase):
                 body.state_pos = (1.5, 64.0, 0.5)
                 return ToolResult(True, "arrived", False)
 
-        policy = GovernancePolicy(natural_regions=[Region("work", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy, navigator=Navigator())
+        runtime = BlockWork(body, navigator=Navigator())
         # The cell the Body stands in would put the block in its head.
         with patch("minebot.body.block_work.interaction_stand_points", return_value=[(0, 64, 0), (1, 64, 0)]):
-            runtime.place_block((0, 65, 0), "minecraft:cobblestone", context=PlaceContext.WORK)
+            runtime.place_block((0, 65, 0), "minecraft:cobblestone")
 
         self.assertEqual(len(goals), 1)
         self.assertEqual([candidate.pos for candidate in goals[0].goals], [(1, 64, 0)])
         self.assertEqual([action.name for action in body.actions][:1], ["placeBlock"])
+
+    def test_place_block_clears_the_edge_of_the_stand_before_placing(self):
+        from unittest.mock import patch
+
+        body = FakeBody(blocks={(-1, 65, 0): ("air", "CLEAR")})
+        body.state_pos = (0.039, 64.0, 0.991)
+        nav = FakeNavigator()
+        work = BlockWork(body, navigator=nav)
+        with patch("minebot.body.block_work.interaction_stand_points", return_value=[(0, 64, 0), (0, 64, -1)]):
+            result = work.place_block((-1, 65, 0), "redstone_lamp")
+
+        self.assertTrue(result.success)
+        self.assertEqual(nav.calls, [])
+        self.assertEqual([a.name for a in body.actions], ["moveTo", "placeBlock"])
+        self.assertEqual(body.actions[0].params["target"], [0.5, 64, 0.5])
+        self.assertEqual(body.actions[1].params["target"], [-1, 65, 0])
+
+    def test_placing_beside_a_torch_does_not_walk_through_the_wall(self):
+        from unittest.mock import patch
+
+        body = FakeBody(blocks={(15, 63, 0): ("torch", "CLEAR"), (16, 63, 0): ("air", "CLEAR")})
+        body.state_pos = (15.92, 63.0, 0.48)
+        nav = FakeNavigator()
+        # The stand search omits our torch and only offers the far side.
+        with patch("minebot.body.block_work.interaction_stand_points", return_value=[(17, 63, 0)]):
+            result = BlockWork(body, navigator=nav).place_block((16, 63, 0), "cobblestone")
+
+        self.assertTrue(result.success)
+        self.assertEqual(nav.calls, [])
+        self.assertEqual([a.name for a in body.actions], ["moveTo", "placeBlock"])
+        self.assertEqual(body.actions[0].params["target"], [15.5, 63, 0.5])
+
+    def test_place_block_rechecks_overlap_even_on_a_reported_arrival(self):
+        from unittest.mock import patch
+
+        body = FakeBody(blocks={(-1, 64, 0): ("air", "CLEAR")})
+        body.state_pos = (0.039, 64.0, 0.991)
+        work = BlockWork(body, navigator=FakeNavigator())
+        with (patch("minebot.body.block_work.interaction_stand_points", return_value=[(0, 64, 0)]),
+              patch("minebot.body.block_work.move_to_block_center", return_value=ToolResult(True, "arrived", False))):
+            result = work.place_block((-1, 64, 0), "stone")
+
+        self.assertFalse(result.success)
+        self.assertEqual(result.reason, "place_denied:body_collision")
+        self.assertFalse(result.metrics["step_aside"]["moved"])
+        self.assertFalse(body.actions)
 
     def test_place_block_allows_pillar_placement_after_body_clears_target(self):
         body = FakeBody(
             blocks={(0, 64, 0): ("air", "CLEAR")},
         )
         body.state_pos = (0.5, 65.0, 0.5)
-        policy = GovernancePolicy(natural_regions=[Region("work", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy)
+        runtime = BlockWork(body)
 
         result = runtime.place_block(
             (0, 64, 0),
             "minecraft:cobblestone",
-            context=PlaceContext.WORK,
             purpose="pillar",
         )
 
@@ -3839,10 +3610,9 @@ class BlockWorkTests(unittest.TestCase):
             },
         )
         body.state_pos = (0.5, 64.0, 0.5)
-        policy = GovernancePolicy(natural_regions=[Region("work", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy)
+        runtime = BlockWork(body)
 
-        result = runtime.place_here("minecraft:cobblestone", radius=1, context=PlaceContext.WORK, purpose="bridge")
+        result = runtime.place_here("minecraft:cobblestone", radius=1, purpose="bridge")
 
         self.assertTrue(result.success)
         self.assertIn(result.metrics["place_here"]["chosen_target"], ([0, 64, 1], [1, 64, 0]))
@@ -3862,10 +3632,9 @@ class BlockWorkTests(unittest.TestCase):
         body.state_pos = (0.82, 64.0, 0.5)
         navigator = FakeNavigator()
         navigator.body = body
-        policy = GovernancePolicy(natural_regions=[Region("work", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy, navigator=navigator)
+        runtime = BlockWork(body, navigator=navigator)
 
-        result = runtime.place_here("minecraft:cobblestone", radius=1, context=PlaceContext.WORK)
+        result = runtime.place_here("minecraft:cobblestone", radius=1)
 
         self.assertTrue(result.success)
         self.assertEqual(len(navigator.calls), 1)
@@ -3881,13 +3650,14 @@ class BlockWorkTests(unittest.TestCase):
                 (0, 63, 1): ("water", "LIQUID"),
                 (1, 64, 0): ("air", "CLEAR"),
                 (1, 63, 0): ("water", "LIQUID"),
+                (-1, 63, 0): ("water", "LIQUID"),
+                (0, 63, -1): ("water", "LIQUID"),
             },
         )
         body.state_pos = (0.5, 64.0, 0.5)
-        policy = GovernancePolicy(natural_regions=[Region("work", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy)
+        runtime = BlockWork(body)
 
-        result = runtime.place_here("minecraft:cobblestone", radius=1, context=PlaceContext.WORK)
+        result = runtime.place_here("minecraft:cobblestone", radius=1)
 
         self.assertFalse(result.success)
         self.assertEqual(result.reason, "place_here_no_supported_spot")
@@ -3899,6 +3669,11 @@ class BlockWorkTests(unittest.TestCase):
         body = FakeBody(
             blocks={
                 (0, 63, 0): ("stone", "SOLID"),
+                # Water round the block the Body stands on: nothing goes against its sides.
+                (1, 63, 0): ("water", "LIQUID"),
+                (-1, 63, 0): ("water", "LIQUID"),
+                (0, 63, 1): ("water", "LIQUID"),
+                (0, 63, -1): ("water", "LIQUID"),
                 (1, 66, 0): ("grass_block", "SOLID"),
                 (2, 66, 0): ("grass_block", "SOLID"),
             },
@@ -3908,14 +3683,12 @@ class BlockWorkTests(unittest.TestCase):
         navigator.body = body
         runtime = BlockWork(
             body,
-            GovernancePolicy(natural_regions=[Region("work", (-10, 0, -10), (10, 100, 10))]),
             navigator=navigator,
         )
 
         result = runtime.place_here(
             "minecraft:crafting_table",
             radius=1,
-            context=PlaceContext.DIRECT,
             purpose="workstation",
         )
 
@@ -3929,6 +3702,11 @@ class BlockWorkTests(unittest.TestCase):
         body = FakeBody(
             blocks={
                 (0, 63, 0): ("stone", "SOLID"),
+                # Water round the block the Body stands on: nothing goes against its sides.
+                (1, 63, 0): ("water", "LIQUID"),
+                (-1, 63, 0): ("water", "LIQUID"),
+                (0, 63, 1): ("water", "LIQUID"),
+                (0, 63, -1): ("water", "LIQUID"),
                 (1, 61, 0): ("grass_block", "SOLID"),
                 (2, 61, 0): ("grass_block", "SOLID"),
             },
@@ -3938,11 +3716,10 @@ class BlockWorkTests(unittest.TestCase):
         navigator.body = body
         runtime = BlockWork(
             body,
-            GovernancePolicy(natural_regions=[Region("work", (-10, 0, -10), (10, 100, 10))]),
             navigator=navigator,
         )
 
-        result = runtime.place_here("minecraft:cobblestone", radius=1, context=PlaceContext.WORK)
+        result = runtime.place_here("minecraft:cobblestone", radius=1)
 
         self.assertTrue(result.success, result.to_payload())
         self.assertEqual(result.metrics["place_here"]["chosen_target"], [1, 62, 0])
@@ -3953,6 +3730,11 @@ class BlockWorkTests(unittest.TestCase):
         body = FakeBody(
             blocks={
                 (0, 63, 0): ("stone", "SOLID"),
+                # Water round the block the Body stands on: nothing goes against its sides.
+                (1, 63, 0): ("water", "LIQUID"),
+                (-1, 63, 0): ("water", "LIQUID"),
+                (0, 63, 1): ("water", "LIQUID"),
+                (0, 63, -1): ("water", "LIQUID"),
                 (1, 67, 0): ("grass_block", "SOLID"),
                 (1, 68, 0): ("stone", "SOLID"),
             },
@@ -3960,46 +3742,13 @@ class BlockWorkTests(unittest.TestCase):
         body.state_pos = (0.5, 64.0, 0.5)
         runtime = BlockWork(
             body,
-            GovernancePolicy(natural_regions=[Region("work", (-10, 0, -10), (10, 100, 10))]),
         )
 
-        result = runtime.place_here("minecraft:cobblestone", radius=1, context=PlaceContext.WORK)
+        result = runtime.place_here("minecraft:cobblestone", radius=1)
 
         self.assertFalse(result.success)
         self.assertEqual(result.reason, "place_here_no_supported_spot")
         self.assertGreater(result.metrics["scan"]["rejection_counts"]["target_not_clear"], 0)
-        self.assertEqual(body.actions, [])
-
-    def test_place_here_preserves_governance_for_vertical_surface(self):
-        body = FakeBody(
-            blocks={
-                (0, 63, 0): ("stone", "SOLID"),
-                (0, 65, 0): ("stone", "SOLID"),
-                (1, 66, 0): ("grass_block", "SOLID"),
-            },
-        )
-        body.state_pos = (0.5, 64.0, 0.5)
-        navigator = FakeNavigator()
-        navigator.body = body
-        runtime = BlockWork(
-            body,
-            GovernancePolicy(
-                natural_regions=[Region("work", (-10, 0, -10), (10, 100, 10))],
-                protected_regions=[Region("protected", (1, 67, 0), (1, 67, 0))],
-            ),
-            navigator=navigator,
-        )
-
-        result = runtime.place_here(
-            "minecraft:crafting_table",
-            radius=1,
-            context=PlaceContext.DIRECT,
-            purpose="workstation",
-        )
-
-        self.assertFalse(result.success)
-        self.assertEqual(result.reason, "place_here_no_placeable_spot")
-        self.assertEqual(result.metrics["attempts"][0]["result"]["reason"], "place_denied:protected_region")
         self.assertEqual(body.actions, [])
 
     def test_place_here_vertical_scan_has_hard_column_and_candidate_budgets(self):
@@ -4030,30 +3779,6 @@ class BlockWorkTests(unittest.TestCase):
         self.assertEqual(scan.diagnostics["candidate_count"], 32)
         self.assertFalse(scan.diagnostics["candidates_complete"])
         self.assertEqual(len(scan.candidates), 32)
-
-    def test_place_here_skips_denied_candidate_and_uses_next_supported_spot(self):
-        body = FakeBody(
-            blocks={
-                (0, 63, 0): ("stone", "SOLID"),
-                (0, 64, 1): ("air", "CLEAR"),
-                (0, 63, 1): ("stone", "SOLID"),
-                (-1, 64, 0): ("air", "CLEAR"),
-                (-1, 63, 0): ("stone", "SOLID"),
-            },
-        )
-        body.state_pos = (0.5, 64.0, 0.5)
-        policy = GovernancePolicy(
-            natural_regions=[Region("work", (-10, 0, -10), (10, 100, 10))],
-            protected_regions=[Region("deny-first", (-1, 64, 0), (-1, 64, 0))],
-        )
-        runtime = BlockWork(body, policy)
-
-        result = runtime.place_here("minecraft:cobblestone", radius=1, context=PlaceContext.WORK)
-
-        self.assertTrue(result.success)
-        self.assertEqual(result.metrics["place_here"]["attempts"][0]["result"]["reason"], "place_denied:protected_region")
-        self.assertEqual(result.metrics["place_here"]["chosen_target"], [0, 64, 1])
-        self.assertEqual(body.actions[-1].params["target"], [0, 64, 1])
 
     def test_place_here_skips_physical_timeout_candidate_and_uses_next_supported_spot(self):
         class TimeoutFirstPlaceBody(FakeBody):
@@ -4086,10 +3811,9 @@ class BlockWorkTests(unittest.TestCase):
             },
         )
         body.state_pos = (0.5, 64.0, 0.5)
-        policy = GovernancePolicy(natural_regions=[Region("work", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy)
+        runtime = BlockWork(body)
 
-        result = runtime.place_here("minecraft:cobblestone", radius=1, context=PlaceContext.WORK)
+        result = runtime.place_here("minecraft:cobblestone", radius=1)
 
         self.assertTrue(result.success)
         place_actions = [action for action in body.actions if action.name == "placeBlock"]
@@ -4110,10 +3834,9 @@ class BlockWorkTests(unittest.TestCase):
             },
         )
         body.state_pos = (0.5, 64.0, 0.5)
-        policy = GovernancePolicy(natural_regions=[Region("work", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy)
+        runtime = BlockWork(body)
 
-        result = runtime.place_here("minecraft:cobblestone", radius=1, context=PlaceContext.WORK)
+        result = runtime.place_here("minecraft:cobblestone", radius=1)
 
         self.assertFalse(result.success)
         self.assertEqual(result.reason, "place_here_navigation_missing")
@@ -4151,11 +3874,10 @@ class BlockWorkTests(unittest.TestCase):
             },
         )
         body.state_pos = (0.5, 64.0, 0.5)
-        policy = GovernancePolicy(natural_regions=[Region("work", (-10, 0, -10), (10, 100, 10))])
         navigator = MissThenHitNavigator(body)
-        runtime = BlockWork(body, policy, navigator=navigator)
+        runtime = BlockWork(body, navigator=navigator)
 
-        result = runtime.place_here("minecraft:cobblestone", radius=1, context=PlaceContext.WORK)
+        result = runtime.place_here("minecraft:cobblestone", radius=1)
 
         self.assertTrue(result.success)
         approach = result.metrics["place_here"]["attempts"][0]["approach"]
@@ -4165,6 +3887,130 @@ class BlockWorkTests(unittest.TestCase):
         self.assertEqual(navigator.calls[0][1]["arrival_radius"], 0.1)
         self.assertEqual(navigator.calls[1][1]["arrival_radius"], 0.1)
         self.assertEqual(approach["stand_target"], list(navigator.calls[1][0]))
+
+    def test_place_here_places_from_an_off_centre_stand_without_walking(self):
+        # The Body's own cell is the only stand beside the one target, and the
+        # Body stands off its middle, as against a tunnel's end wall.
+        body = FakeBody(
+            blocks={
+                (1, 64, 0): ("air", "CLEAR"),
+                (1, 63, 0): ("stone", "SOLID"),
+                (2, 63, 0): ("stone", "SOLID"),
+                (2, 65, 0): ("air", "CLEAR"),
+            },
+        )
+        body.state_pos = (2.30, 64.0, 0.63)
+        navigator = FakeNavigator(result=True, reason="arrived")
+        runtime = BlockWork(body, navigator=navigator)
+
+        result = runtime.place_here("minecraft:cobblestone", radius=1)
+
+        self.assertTrue(result.success, result.to_payload())
+        self.assertEqual(result.metrics["target"], [1, 64, 0])
+        self.assertEqual(navigator.calls, [])
+
+    def test_place_here_digs_a_notch_in_a_one_wide_shaft(self):
+        body = FakeBody(blocks=shaft_blocks())
+        body.state_pos = (0.5, 64.0, 0.5)
+        runtime = BlockWork(body, navigator=FakeNavigator(result=False, reason="no_path"))
+
+        result = runtime.place_here("minecraft:crafting_table", radius=2, purpose="workstation")
+
+        self.assertTrue(result.success, result.to_payload())
+        self.assertEqual([action.name for action in body.actions], ["mineBlock", "placeBlock"])
+        self.assertEqual(body.actions[0].params["target"], [1, 64, 0])
+        self.assertEqual(body.actions[1].params["target"], [1, 64, 0])
+        self.assertEqual(body.actions[1].params["face"], "up")
+        self.assertEqual(result.metrics["place_here"]["dug_for_it"], [1, 64, 0])
+
+    def test_place_here_notches_the_shaft_before_walking_to_a_sealed_pocket(self):
+        # A cave pocket two blocks off behind rock: a clear cell on a floor,
+        # its only stand one lower, no way there from the shaft.
+        blocks = shaft_blocks()
+        for pos in ((-2, 64, 0), (-2, 64, -1), (-2, 63, -1)):
+            blocks[pos] = ("air", "CLEAR")
+        body = FakeBody(blocks=blocks)
+        body.state_pos = (0.5, 64.0, 0.5)
+        navigator = FakeNavigator(result=False, reason="deadline_exceeded")
+        runtime = BlockWork(body, navigator=navigator)
+
+        result = runtime.place_here("minecraft:crafting_table", radius=2, purpose="workstation")
+
+        self.assertTrue(result.success, result.to_payload())
+        self.assertEqual(navigator.calls, [])
+        self.assertEqual(result.metrics["place_here"]["chosen_target"], [1, 64, 0])
+        self.assertIn([-2, 64, 0], [candidate["target"] for candidate in result.metrics["place_here"]["candidates"]])
+
+    def test_place_here_on_a_pillar_top_places_against_the_pillar_side(self):
+        body = FakeBody(blocks={(0, 63, 0): ("stone", "SOLID"), (0, 62, 0): ("stone", "SOLID")})
+        body.state_pos = (0.5, 64.0, 0.5)
+        runtime = BlockWork(body)
+
+        result = runtime.place_here("minecraft:crafting_table", radius=2, purpose="workstation")
+
+        self.assertTrue(result.success, result.to_payload())
+        self.assertEqual([action.name for action in body.actions], ["placeBlock"])
+        self.assertEqual(body.actions[0].params["target"], [1, 63, 0])
+        self.assertEqual(body.actions[0].params["face"], "east")
+        self.assertTrue(result.metrics["place_here"]["clear_under_it"])
+
+    def test_place_here_puts_the_block_on_a_wall_top_at_head_height_without_digging(self):
+        blocks = {(x, y, z): ("stone", "SOLID") for x in (-1, 0, 1) for z in (-1, 0, 1) for y in (62, 63, 64)}
+        blocks[(0, 64, 0)] = ("air", "CLEAR")
+        body = FakeBody(blocks=blocks)
+        body.state_pos = (0.5, 64.0, 0.5)
+        runtime = BlockWork(body)
+
+        result = runtime.place_here("minecraft:crafting_table", radius=1, purpose="workstation")
+
+        self.assertTrue(result.success, result.to_payload())
+        self.assertEqual([action.name for action in body.actions], ["placeBlock"])
+        self.assertEqual(body.actions[0].params["target"][1], 65)
+        self.assertEqual(body.actions[0].params["face"], "up")
+
+    def test_place_here_standing_in_shallow_water_places_in_the_water_beside(self):
+        # The client reads a water cell as clear: a block put there replaces the water.
+        blocks = {(x, 63, z): ("stone", "SOLID") for x in (-1, 0, 1) for z in (-1, 0, 1)}
+        blocks.update({(x, 64, z): ("water", "CLEAR") for x in (-1, 0, 1) for z in (-1, 0, 1)})
+        body = FakeBody(blocks=blocks)
+        body.state_pos = (0.5, 64.0, 0.5)
+        runtime = BlockWork(body)
+
+        result = runtime.place_here("minecraft:crafting_table", radius=1, purpose="workstation")
+
+        self.assertTrue(result.success, result.to_payload())
+        self.assertEqual([action.name for action in body.actions], ["placeBlock"])
+        self.assertEqual(body.actions[0].params["face"], "up")
+
+    def test_place_here_does_not_notch_a_wall_that_floods_falls_in_or_holds_things(self):
+        blocks = shaft_blocks()
+        blocks[(1, 65, 0)] = ("water", "LIQUID")
+        blocks[(-1, 65, 0)] = ("gravel", "SOLID")
+        blocks[(0, 64, -1)] = ("chest", "SOLID")
+        blocks[(0, 63, 1)] = ("water", "LIQUID")
+
+        class ChestBody(FakeBody):
+            def perceive(self, scope, params):
+                seen = super().perceive(scope, params)
+                if scope == "blockAt" and seen.data.get("type") == "chest":
+                    seen.data["block_entity"] = True
+                return seen
+
+        body = ChestBody(blocks=blocks)
+        body.state_pos = (0.5, 64.0, 0.5)
+        runtime = BlockWork(body)
+
+        result = runtime.place_here("minecraft:crafting_table", radius=1, purpose="workstation")
+
+        self.assertFalse(result.success)
+        self.assertEqual(body.actions, [])
+        refused = {tuple(wall["target"]): wall.get("refused") for wall in result.metrics["walls_beside_feet"]}
+        self.assertEqual(refused, {
+            (1, 64, 0): "water_or_lava_beside",
+            (-1, 64, 0): "falls_in_from_above",
+            (0, 64, 1): "no_floor_under_it",
+            (0, 64, -1): "holds_a_block_entity",
+        })
 
     def test_place_here_recovers_headroom_by_mining_one_adjacent_head_block(self):
         class MovingNavigator(FakeNavigator):
@@ -4193,20 +4039,14 @@ class BlockWorkTests(unittest.TestCase):
             },
         )
         body.state_pos = (0.5, 64.0, 0.5)
-        policy = GovernancePolicy(natural_regions=[Region("work", (-10, 0, -10), (10, 100, 10))])
         navigator = MovingNavigator(body)
-        runtime = BlockWork(body, policy, navigator=navigator)
+        runtime = BlockWork(body, navigator=navigator)
 
-        result = runtime.place_here("minecraft:cobblestone", radius=1, context=PlaceContext.WORK)
+        result = runtime.place_here("minecraft:cobblestone", radius=1)
 
         self.assertTrue(result.success)
         self.assertEqual([action.name for action in body.actions], ["mineBlock", "placeBlock"])
         self.assertEqual(body.actions[0].params["target"], [2, 65, 0])
-        self.assertTrue(any(isinstance(goal, GoalComposite) for goal, _kwargs in navigator.calls))
-        self.assertIn(
-            ((2, 64, 0), {"timeout_s": 30.0, "break_context": BreakContext.TRAVEL, "arrival_radius": 0.1}),
-            navigator.calls,
-        )
         self.assertEqual(body.actions[-1].name, "placeBlock")
         self.assertTrue(result.metrics["place_here"]["headroom_recovery"]["recovered"])
 
@@ -4239,24 +4079,19 @@ class BlockWorkTests(unittest.TestCase):
             },
         )
         body.state_pos = (0.5, 64.0, 0.5)
-        policy = GovernancePolicy(natural_regions=[Region("work", (-10, 0, -10), (10, 100, 10))])
         navigator = MovingNavigator(body)
-        runtime = BlockWork(body, policy, navigator=navigator)
+        runtime = BlockWork(body, navigator=navigator)
 
-        result = runtime.place_here("minecraft:cobblestone", radius=1, context=PlaceContext.WORK)
+        result = runtime.place_here("minecraft:cobblestone", radius=1)
 
         self.assertTrue(result.success)
         self.assertEqual(body.actions[0].name, "mineBlock")
         self.assertEqual(body.actions[0].params["target"], [2, 64, 0])
         self.assertEqual(body.actions[-1].name, "placeBlock")
-        self.assertIn(
-            ((2, 64, 0), {"timeout_s": 30.0, "break_context": BreakContext.TRAVEL, "arrival_radius": 0.1}),
-            navigator.calls,
-        )
         self.assertTrue(result.metrics["place_here"]["stand_position_recovery"]["recovered"])
         self.assertEqual(result.metrics["place_here"]["stand_position_recovery"]["stand_pos"], [2, 64, 0])
 
-    def test_place_here_reports_no_stand_point_when_headroom_cannot_be_cleared_legally(self):
+    def test_place_here_reports_no_stand_point_when_headroom_is_unbreakable(self):
         body = FakeBody(
             blocks={
                 (0, 63, 0): ("air", "CLEAR"),
@@ -4264,7 +4099,7 @@ class BlockWorkTests(unittest.TestCase):
                 (1, 63, 0): ("stone", "SOLID"),
                 (2, 64, 0): ("air", "CLEAR"),
                 (2, 63, 0): ("stone", "SOLID"),
-                (2, 65, 0): ("chest", "SOLID"),
+                (2, 65, 0): ("bedrock", "SOLID"),
                 (1, 64, 1): ("air", "CLEAR"),
                 (1, 63, 1): ("air", "CLEAR"),
                 (1, 64, -1): ("air", "CLEAR"),
@@ -4272,25 +4107,24 @@ class BlockWorkTests(unittest.TestCase):
             },
         )
         body.state_pos = (0.5, 64.0, 0.5)
-        policy = GovernancePolicy(natural_regions=[Region("work", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy)
+        runtime = BlockWork(body)
 
-        result = runtime.place_here("minecraft:cobblestone", radius=1, context=PlaceContext.WORK)
+        result = runtime.place_here("minecraft:cobblestone", radius=1)
 
         self.assertFalse(result.success)
         self.assertEqual(result.reason, "place_here_no_stand_point")
         self.assertFalse(result.metrics["headroom_recovery"]["recovered"])
         self.assertEqual(body.actions, [])
 
-    def test_place_here_does_not_recover_stand_position_when_stand_block_is_illegal(self):
+    def test_place_here_does_not_recover_stand_position_when_stand_block_is_unbreakable(self):
         body = FakeBody(
             blocks={
                 (0, 63, 0): ("air", "CLEAR"),
                 (1, 64, 0): ("air", "CLEAR"),
                 (1, 63, 0): ("stone", "SOLID"),
-                (2, 64, 0): ("chest", "SOLID"),
+                (2, 64, 0): ("bedrock", "SOLID"),
                 (2, 65, 0): ("air", "CLEAR"),
-                (2, 66, 0): ("chest", "SOLID"),
+                (2, 66, 0): ("bedrock", "SOLID"),
                 (2, 63, 0): ("stone", "SOLID"),
                 (1, 64, 1): ("air", "CLEAR"),
                 (1, 63, 1): ("air", "CLEAR"),
@@ -4299,10 +4133,9 @@ class BlockWorkTests(unittest.TestCase):
             },
         )
         body.state_pos = (0.5, 64.0, 0.5)
-        policy = GovernancePolicy(natural_regions=[Region("work", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy)
+        runtime = BlockWork(body)
 
-        result = runtime.place_here("minecraft:cobblestone", radius=1, context=PlaceContext.WORK)
+        result = runtime.place_here("minecraft:cobblestone", radius=1)
 
         self.assertFalse(result.success)
         self.assertEqual(result.reason, "place_here_no_stand_point")
@@ -4336,11 +4169,10 @@ class BlockWorkTests(unittest.TestCase):
             },
         )
         body.state_pos = (0.5, 64.0, 0.5)
-        policy = GovernancePolicy(natural_regions=[Region("work", (-10, 0, -10), (10, 100, 10))])
         navigator = MovingNavigator(body)
-        runtime = BlockWork(body, policy, navigator=navigator)
+        runtime = BlockWork(body, navigator=navigator)
 
-        result = runtime.place_here("minecraft:cobblestone", radius=1, context=PlaceContext.WORK)
+        result = runtime.place_here("minecraft:cobblestone", radius=1)
 
         self.assertTrue(result.success)
         place_here = result.metrics["place_here"]
@@ -4353,20 +4185,15 @@ class BlockWorkTests(unittest.TestCase):
         self.assertEqual(body.actions[1].name, "mineBlock")
         self.assertEqual(body.actions[1].params["target"], [2, 65, 0])
         self.assertEqual(body.actions[-1].name, "placeBlock")
-        self.assertTrue(any(isinstance(goal, GoalComposite) for goal, _kwargs in navigator.calls))
-        self.assertIn(
-            ((2, 64, 0), {"timeout_s": 30.0, "break_context": BreakContext.TRAVEL, "arrival_radius": 0.1}),
-            navigator.calls,
-        )
 
-    def test_place_here_refuses_stand_point_creation_when_both_blockers_are_illegal(self):
+    def test_place_here_refuses_stand_point_creation_when_both_blockers_are_unbreakable(self):
         body = FakeBody(
             blocks={
                 (0, 63, 0): ("air", "CLEAR"),
                 (1, 64, 0): ("air", "CLEAR"),
                 (1, 63, 0): ("stone", "SOLID"),
-                (2, 64, 0): ("chest", "SOLID"),
-                (2, 65, 0): ("chest", "SOLID"),
+                (2, 64, 0): ("bedrock", "SOLID"),
+                (2, 65, 0): ("bedrock", "SOLID"),
                 (2, 63, 0): ("stone", "SOLID"),
                 (1, 64, 1): ("air", "CLEAR"),
                 (1, 63, 1): ("air", "CLEAR"),
@@ -4375,10 +4202,9 @@ class BlockWorkTests(unittest.TestCase):
             },
         )
         body.state_pos = (0.5, 64.0, 0.5)
-        policy = GovernancePolicy(natural_regions=[Region("work", (-10, 0, -10), (10, 100, 10))])
-        runtime = BlockWork(body, policy)
+        runtime = BlockWork(body)
 
-        result = runtime.place_here("minecraft:cobblestone", radius=1, context=PlaceContext.WORK)
+        result = runtime.place_here("minecraft:cobblestone", radius=1)
 
         self.assertFalse(result.success)
         self.assertEqual(result.reason, "place_here_no_stand_point")
@@ -4389,3 +4215,20 @@ class BlockWorkTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_exact_search_reports_omitted_resource_variants_without_inventing_hits():
+    from minebot.app.phase1_runtime import _search_projection
+    from minebot.app.body_program import Result
+    def report(names, total=0):
+        metrics = {"total_matches": total, "coverage": [{"block_type": k} for k in names]}
+        data = _search_projection("search_block_not_found", metrics)
+        r = Result.from_read("search_for_block", {"success": False, "summary": data}, {})
+        assert not r.matches
+        return r.report()
+
+    assert report(["minecraft:iron_ore"])["variants_not_searched"] == ["deepslate_iron_ore"]
+    assert report(["deepslate_diamond_ore"])["variants_not_searched"] == ["diamond_ore"]
+    assert "variants_not_searched" not in report(["diamond_ore", "deepslate_diamond_ore"])
+    assert "variants_not_searched" not in report(["nether_gold_ore", "stone", "oak_log"])
+    assert "variants_not_searched" not in report(["iron_ore"], None)

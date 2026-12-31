@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -15,11 +14,13 @@ from minebot.app.body_capability_tools import (
 )
 from minebot.app.context_compaction import MAX_ITEM_CHARS, bound_item
 from minebot.app.phase1_runtime import _craft_tool
-from minebot.app.reflex_tools import ReflexActivity, ReflexManager, reflex_observation_projector, register_reflex_tools
-from minebot.brain.registry import ToolRegistry
+from minebot.app.reflex_tools import (
+    REFLEX_TREE_CHARS,
+    reflex_fact_for_agent,
+    reflex_observation_projector,
+)
 from minebot.app.projection import bounded_summary_value
-from minebot.app.runner import BackgroundCall, _model_tool_payload
-from minebot.app.work_runtime import WorkRunResult
+from minebot.app.runner import _model_tool_payload
 from minebot.body.inventory import CraftRecipeVariant, InventoryTransactions, _choose_craft_plan
 from minebot.contract import InventorySlot, ToolResult
 from minebot.game import real_client_frame
@@ -100,6 +101,67 @@ def test_every_step_of_a_composite_result_loses_its_copy_of_the_frame():
     assert "entities" in raw["attempts"][0]["mine"]["metrics"]  # the stored result is untouched
 
 
+@pytest.mark.parametrize("tool,reason,details", [
+    ("dig_down", "vertical_liquid_hazard",
+     {"liquid": {"surface": [569, 50, 1328], "count": 1, "cells": [{"pos": "569,50,1328", "fluid_kind": "water", "fluid_source": False}]},
+      "dry_shaft_near": {"pos": [570, 51, 1326], "blocks": 2.2}}),
+    ("use_on_block", "bucket_obstructed",
+     {"bucket_probe": {"target": [132, 180, 125], "first_hit": [132, 181, 125], "use_sent": False,
+                       "other_sources_in_reach": {"lava": [134, 180, 124]}}}),
+    ("dig_down", "dig_down_fall_risk", {"fall_clearance": 3, "max_clear_fall": 2, "first_support": [569, 45, 1328]}),
+    ("discard_item", "enclosed_tunnel", {"fails_for_any": ["item", "count"], "dropped_count": 0}),
+    ("mine_block_collect", "inventory_full",
+     {"bag_checked_before_mine": True, "expected_drops": ["netherrack"], "target": [178, 63, -287]}),
+])
+def test_known_obstruction_reaches_a_program_even_if_its_fields_fit_the_tool_summary(tool, reason, details):
+    import asyncio
+
+    from minebot.app import body_program as bp
+    from tests.unit.test_body_program import FakeHost
+    from tests.unit.test_floor_programs import functions
+
+    receipt = ToolResult(False, reason, False, metrics={**details, "inventory_history": "long" * 400})
+    payload = _model_tool_payload(tool, receipt.to_payload(), trace_ref="row")
+    step = bp.Result.from_payload(tool, payload)
+    assert {k: step.failure.get(k) for k in details} == details
+    assert step.report()["failure"] == step.failure
+    # A caller may not print the result explicitly. The last failed step stays in the summary.
+    code = {"use_on_block": "use_on_block(item='bucket', pos=[132,180,125])",
+            "dig_down": "dig_down(target_y=49)", "discard_item": "discard_item('dirt', 4)",
+            "mine_block_collect": "mine_block_collect([178,63,-287])"}[tool]
+    run = bp.ProgramRun("p", code, "test the observed condition")
+    host = FakeHost({tool: [step]})
+    asyncio.run(bp.Interpreter(bp.parse_program(code, functions()), run, host, functions()).run())
+    assert run.summary()["steps"][0]["failure"] == step.failure
+    assert "inventory_history" not in str(run.summary())
+
+
+def test_an_inner_shaft_stop_keeps_actual_positions_bounded_and_separate_from_the_outer_target():
+    cells = [dict(pos=f"{x},62,228", fluid_kind="water", fluid_source=False) for x in range(6)]
+    inner = ToolResult(False, "vertical_liquid_hazard", False, metrics={
+        "reason": "vertical_liquid_hazard", "liquid": {"cells": cells, "count": 10}}).to_payload()
+    outer = ToolResult(False, "approach_failed", False, metrics={
+        "target": [100, 30, 27], "phase": "approach", "result": inner}).to_payload()
+    failure = _model_tool_payload("collect_resource", outer, trace_ref="row")["failure"]
+    assert failure["liquid"]["count"] == 10 and failure["liquid"]["cells"] == cells[:3]
+    assert "target" not in failure and failure["via"] == ["approach"]
+    assert len(json.dumps(failure)) <= 512
+    assert len(inner["metrics"]["liquid"]["cells"]) == 6
+
+
+def test_interrupted_approach_reports_the_time_held_to_the_program():
+    nav = {"last_instinct": "avert_blow", "instinct_ms": 18000, "instinct_since_progress_ms": 15010,
+           "idle_ms": 240, "no_progress_ms": 15250}
+    walk = ToolResult(False, "navigation_held_by_instinct", True,
+                      metrics=_terminal_frame(status="failed", reason="navigation_held_by_instinct", navigation=nav))
+    place = ToolResult(False, "place_denied:body_collision", True, metrics={
+        "target": [2, 64, 3], "step_aside": {"moved": False, "navigation_result": walk.to_payload()}})
+    for tool, result in (("move_to", walk), ("place_block", place)):
+        payload = _model_tool_payload(tool, result.to_payload(), trace_ref=tool)
+        assert payload["failure"]["reason"] == "navigation_held_by_instinct"
+        assert nav.items() <= payload["failure"].items()
+
+
 def test_nothing_is_removed_before_the_client_has_described_its_frame():
     reset_client_state_fields()
     frame = _terminal_frame()
@@ -110,9 +172,11 @@ def test_model_payload_of_an_action_omits_the_frame_and_does_not_list_it_as_omit
     result = {"success": True, "reason": "arrived", "canRetry": False, "metrics": _terminal_frame()}
     payload = _model_tool_payload("move_to", result, trace_ref="call-1")
     summary = payload["summary"]
-    assert summary["objective"] == "near:3:64:4:1" and summary["position"] == [1.5, 64.0, 2.5]
+    assert summary["position"] == [1.5, 64.0, 2.5] and summary["reason"] == "goal_reached"
     for ambient in ("heap_used_bytes", "random_looking", "pid", "entities", "entity_count"):
         assert ambient not in summary
+    for plumbing in ("objective", "action_id", "status", "elapsed_ms", "path_events"):
+        assert plumbing not in summary
     assert payload["projection"]["omittedFields"] == []
     assert len(json.dumps(payload)) < 900
 
@@ -122,18 +186,7 @@ def test_state_read_shows_a_whole_inventory():
     result = {"success": True, "reason": "state_read", "metrics": {"pos": [1, 64, 2], "inventory_counts": counts}}
     summary = _model_tool_payload("read_state", result, trace_ref="call-2")["summary"]
     assert summary["inventory_counts"] == counts
-    assert summary["inventory_counts_counts_complete"] is True
-
-
-def test_delegate_rejection_keeps_schema_error_past_generic_text_limit():
-    registry = ToolRegistry()
-    register_reflex_tools(registry, ReflexManager(SimpleNamespace()))
-    tool = registry.get("delegate_work")
-    error = "invalid plan at work.steps[2]: Additional properties are not allowed (" + "unexpected_field_" * 30 + ")"
-    raw = ToolResult(False, "invalid_plan", True, metrics={"error": error}).to_payload()
-    shown = _model_tool_payload(tool.name, raw, trace_ref="bad-plan", projector=tool.projector)
-    assert shown["summary"]["error"] == error
-    assert "metrics.error" not in shown["projection"]["omittedFields"]
+    assert summary["inventory_counts_complete"] is True
 
 
 def test_crafting_workspace_failure_keeps_all_unusable_tables_visible():
@@ -201,7 +254,7 @@ def _project_failed_craft(slots, variants, *, count=1):
 
 
 def test_full_inventory_chest_craft_shows_output_no_space():
-    # Villa run 2026-10-16: materials are present, but all 36 slots are full.
+    # Materials are present, but all 36 slots are full.
     slots = [InventorySlot(slot=0, item="minecraft:oak_planks", count=64, empty=False)]
     slots += [InventorySlot(slot=index, item="minecraft:cobblestone", count=64, empty=False)
               for index in range(1, 36)]
@@ -209,6 +262,7 @@ def test_full_inventory_chest_craft_shows_output_no_space():
     assert payload["summary"]["variant_failures"] == [
         {"variant_index": 0, "reason": "output_no_space", "requires_table": True},
     ]
+    assert "no slot" in json.dumps(payload)
     assert len(json.dumps(payload)) < 1500
 
 
@@ -246,6 +300,27 @@ def test_craft_projector_leaves_success_projection_unchanged():
     )
 
 
+def test_a_reflex_fact_carries_its_tree_bounded_as_read_reflex_shows_it():
+    small = {"activity_id": "a", "status": "completed",
+             "tree": {"goal": "g", "work": {"kind": "call", "tool": "mine_block_collect"}}}
+    assert reflex_fact_for_agent(small) is small
+    steps = [{"kind": "call", "tool": "mine_block_collect",
+              "_runtime": {"status": "done", "result": {"blocks": ["stone"] * 400}}} for _ in range(40)]
+    big = {"activity_id": "a", "status": "blocked", "tree": {"goal": "g", "work": {
+        "kind": "sequence", "steps": steps,
+        "_runtime": {"status": "blocked", "blocked": {"reason": "no_path"}}}}}
+    whole = len(json.dumps(big))
+    assert whole > REFLEX_TREE_CHARS * 5
+
+    shown = reflex_fact_for_agent(big)
+
+    assert shown["tree_complete"] is False and shown["status"] == "blocked"
+    assert shown["tree"]["work"]["_runtime"]["blocked"] == {"reason": "no_path"}
+    assert shown["tree"]["work"]["steps"]["count"] == 40
+    assert len(json.dumps(shown)) < REFLEX_TREE_CHARS
+    assert len(json.dumps(big)) == whole  # the fact the runtime keeps is not changed
+
+
 def test_one_oversized_item_is_cut_the_same_way_every_time():
     item = {"role": "user", "content": "REFLEX_RESULT: " + "x" * (MAX_ITEM_CHARS * 3)}
     first, removed = bound_item(item)
@@ -255,53 +330,6 @@ def test_one_oversized_item_is_cut_the_same_way_every_time():
     assert "characters omitted" in first["content"]
     small = {"type": "function_call_output", "call_id": "c", "output": "ok"}
     assert bound_item(small) == (small, 0)
-
-
-def _manager_with_finished_plan(raw_results: dict[str, dict]) -> tuple[ReflexManager, ReflexActivity, list]:
-    stored: list = []
-
-    def shown_plan_result(tool_name, result, trace_ref):
-        stored.append((tool_name, trace_ref))
-        payload = _model_tool_payload(tool_name, result, trace_ref=trace_ref,
-                                      observation_handle=f"observation:{trace_ref}")
-        return payload
-
-    manager = ReflexManager.__new__(ReflexManager)
-    manager.runtime = SimpleNamespace(shown_plan_result=shown_plan_result)
-    steps = [{"kind": "call", "id": node_id, "tool": "craft_item", "arguments": {"item": node_id},
-              "_runtime": {"status": "done", "updated_at": 1.0, "result": result}}
-             for node_id, result in raw_results.items()]
-    tree = {"language": "minebot-work/0.2", "goal": "tools", "timeout_s": 60,
-            "work": {"kind": "sequence", "intent": "craft", "steps": steps, "_runtime": {"status": "done"}}}
-    activity = ReflexActivity("activity-1", {"work": {}}, status="completed",
-                              result=WorkRunResult("completed", tree, {}, {}))
-    return manager, activity, stored
-
-
-def test_plan_tree_shows_each_call_like_a_direct_call_and_keeps_the_original():
-    raw = {"success": True, "reason": "completed", "canRetry": False,
-           "metrics": {"crafted_count": 1, "item": "wooden_pickaxe",
-                       "workspace": {"place": {"metrics": _terminal_frame()}},
-                       "craft_attempts": [{"metrics": {"craft": _terminal_frame()}}]}}
-    manager, activity, stored = _manager_with_finished_plan({"table": raw, "pickaxe": raw})
-    shown = manager._shown_tree(activity)
-    assert len(json.dumps(shown)) < 4_000 < len(json.dumps(activity.result.tree))
-    first = shown["work"]["steps"][0]["_runtime"]["result"]
-    assert first["success"] is True and first["summary"]["crafted_count"] == 1
-    assert first["observationHandle"] == "observation:plan-table"
-    assert "entities" in json.dumps(activity.result.tree)  # executor's tree still has the originals
-    manager._shown_tree(activity)
-    assert stored == [("craft_item", "plan-table"), ("craft_item", "plan-pickaxe")]  # projected once
-
-
-def test_blocked_node_does_not_repeat_its_result():
-    raw = {"success": False, "reason": "unplannable", "canRetry": False, "metrics": {"item": "stone_pickaxe"}}
-    manager, activity, _ = _manager_with_finished_plan({"tool": raw})
-    node = activity.result.tree["work"]["steps"][0]["_runtime"]
-    node.update(status="blocked", blocked={"reason": "unplannable", "result": raw})
-    shown = manager._shown_tree(activity)["work"]["steps"][0]["_runtime"]
-    assert shown["blocked"] == {"reason": "unplannable"}
-    assert shown["result"]["reason"] == "unplannable"
 
 
 def test_read_reflex_shows_the_tree_it_was_asked_for():
@@ -314,12 +342,6 @@ def test_long_text_is_bounded_wherever_it_sits_and_stays_behind_the_handle():
     result = {"success": True, "reason": "skill_created", "metrics": {"name": "n", "body": "y" * 900}}
     summary = _model_tool_payload("create_skill", result, trace_ref="call-4")["summary"]
     assert summary == {"name": "n"}
-
-
-def test_background_receipt_does_not_read_as_a_finished_call():
-    call = BackgroundCall("call-5", "collect_resource", {"item": "oak_log"}, task=None)
-    payload = _model_tool_payload("collect_resource", call.receipt(), trace_ref="call-5")
-    assert payload["reason"] == "running_in_background" and payload["complete"] is False
 
 
 def test_a_large_metric_is_passed_over_without_being_sanitized(monkeypatch):
@@ -335,3 +357,67 @@ def test_a_large_metric_is_passed_over_without_being_sanitized(monkeypatch):
     assert all("scan" not in value for value in seen if isinstance(value, dict))
     assert not runner_module._encoded_surely_exceeds({"a": [1, 2, 3], "b": "x" * 100}, 8000)
     assert runner_module._encoded_surely_exceeds("x" * 9000, 8000)
+
+
+def test_program_wake_shows_results_and_argument_changes_instead_of_repeating_the_script():
+    from copy import deepcopy
+    from minebot.brain.plain_facts import fact_message
+
+    intent = "mine all eight blocks for supplies"
+    bindings = []
+    for i in range(8):
+        args = {"pos": [i, 0, 2], "count": 10}
+        bindings.append({"requested": args, "effective": {**args, "intent": f"{intent} (program line 3)"}})
+    bindings[2]["effective"]["count"] = 8
+    bindings[4]["effective"]["intent"] = "an explicit change"
+    air = {"line": 3, "tool": "mine_block_collect", "ok": False, "reason": "nothing_to_break"}
+    fact = {"program_id": "p3", "kind": "body_program", "intent": intent, "argument_bindings": bindings,
+            "requested_arguments": bindings[-1]["requested"], "effective_arguments": bindings[-1]["effective"],
+            "goal_verdict": "unprovable", "end": {"inventory_change": {"raw_gold": 8}},
+            "program": {"program_id": "p3", "effective_arguments": bindings[-1]["requested"],
+                        "steps": [{**air, "ok": True, "reason": "collected"}, *[air] * 6,
+                                  {**air, "target_cell": [7, 0, 2], "handle": "observation:p3"}]}}
+    original = deepcopy(fact)
+    shown = reflex_fact_for_agent(fact)
+    words = fact_message("REFLEX_RESULT", shown)
+    assert fact == original
+    assert words.count(intent) == 1 and "argument_bindings" not in words and "program line" not in words
+    assert "an explicit change" in words and "effective.count: 8" in words and "requested.count: 10" in words
+    assert "goal_verdict: unprovable" in words and "end.inventory_change.raw_gold: 8" in words
+    assert "nothing_to_break" in words and "observation:p3" in words and "collected" in words
+    assert shown["program"]["steps"][1] == {**air, "times": 6}
+    assert shown["program"]["steps"][-1] == fact["program"]["steps"][-1]
+    assert reflex_fact_for_agent(shown) == shown
+
+
+def test_neighbouring_program_steps_with_distinct_evidence_and_repeated_reports_stay_distinct():
+    step = {"line": 8, "tool": "place_block", "ok": True, "reason": "placed"}
+    steps = [{**step, "worksite": [0, 65, 2]}, step, {**step, "line": 9}, step]
+    fact = {"kind": "body_program", "program_id": "p", "program": {
+        "program_id": "p", "steps": steps, "reports": [{"line": 9, "said": 3}] * 5}}
+    assert reflex_fact_for_agent(fact) == fact
+
+
+def test_large_negative_coordinate_warning_uses_the_original_fraction():
+    from minebot.app.body_program import ProgramRun
+    run = ProgramRun("p", "", "", truncated_ints=[(2, -1318.999999998)])
+    [warning] = run.summary()["int_toward_zero"]
+    assert "int(-1318.999999998) is -1318" in warning and "(-1319)" in warning
+    assert "facts.block_pos" in warning and "block_pos(point)" in warning
+
+
+@pytest.mark.parametrize("tool, reason, detail, expected", [
+    ("smelt_item", "smelt_input_not_available", dict(input_item="porkchop", input_count=4, available_count=2),
+     dict(input_item="porkchop", input_count=4, available_count=2)),
+    ("smelt_item", "smelt_fuel_not_available", dict(fuel_item="coal", fuel_count=2, available_count=0),
+     dict(fuel_item="coal", fuel_count=2, available_count=0)),
+    ("use_on_block", "no_support", dict(cell=[1, 64, 3], neighbours_by_face={"down": "air"}),
+     dict(unsupported_cell=[1, 64, 3], neighbours_by_face={"down": "air"})),
+])
+def test_short_report_keeps_observed_cause_after_wire_deduplication(tool, reason, detail, expected):
+    from minebot.app.body_program import Result
+    from minebot.app.projection import failure_facts
+
+    result = Result.from_payload(tool, dict(success=False, reason=reason, summary=detail))
+    for actual in (result.report()["failure"], failure_facts(detail)):
+        assert expected.items() <= actual.items()

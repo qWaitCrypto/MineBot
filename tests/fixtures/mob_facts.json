@@ -1,0 +1,140 @@
+{
+  "_comment": "Copied from Mobs.java (the Java mechanism table) at normal difficulty: change it with Mobs. The fact a creature of each kind carries; tests/unit/conftest.py fills a fixture's missing fields from it.",
+  "perched_dragon_area_within": 14.0,
+  "mobs": {
+    "zombie": {
+      "strikes_within": 2.02,
+      "strike_every_s": 1.0
+    },
+    "husk": {
+      "strikes_within": 2.02,
+      "strike_every_s": 1.0
+    },
+    "drowned": {
+      "strikes_within": 2.02,
+      "strike_every_s": 1.0
+    },
+    "zombie_villager": {
+      "strikes_within": 2.02,
+      "strike_every_s": 1.0
+    },
+    "piglin": {
+      "strikes_within": 2.02,
+      "strike_every_s": 1.0
+    },
+    "zombified_piglin": {
+      "strikes_within": 2.02,
+      "strike_every_s": 1.0
+    },
+    "skeleton": {
+      "shoots": {
+        "range": 15.0,
+        "every_s": 2.0,
+        "needs_sight": true,
+        "hurt": 4.0,
+        "volley": 1
+      }
+    },
+    "stray": {
+      "shoots": {
+        "range": 15.0,
+        "every_s": 2.0,
+        "needs_sight": true,
+        "hurt": 4.0,
+        "volley": 1
+      }
+    },
+    "bogged": {
+      "shoots": {
+        "range": 15.0,
+        "every_s": 3.5,
+        "needs_sight": true,
+        "hurt": 4.0,
+        "volley": 1
+      }
+    },
+    "wither_skeleton": {
+      "strikes_within": 2.09,
+      "strike_every_s": 1.0
+    },
+    "creeper": {
+      "blast": {
+        "swells_within": 3.0,
+        "stops_beyond": 7.0,
+        "fuse_left_s": 1.5,
+        "power": 3.0,
+        "hurts_within": 6.0,
+        "needs_sight": true
+      }
+    },
+    "spider": {
+      "strikes_within": 2.59,
+      "strike_every_s": 1.0
+    },
+    "cave_spider": {
+      "strikes_within": 2.09,
+      "strike_every_s": 1.0
+    },
+    "enderman": {
+      "strikes_within": 2.02,
+      "strike_every_s": 1.0
+    },
+    "magma_cube": {
+      "strikes_within": 3.07,
+      "strike_every_s": 0.5
+    },
+    "slime": {
+      "strikes_within": 3.07,
+      "strike_every_s": 0.5
+    },
+    "witch": {
+      "shoots": {
+        "range": 10.0,
+        "every_s": 3.0,
+        "needs_sight": true,
+        "hurt": 6.0,
+        "volley": 1
+      }
+    },
+    "pillager": {
+      "shoots": {
+        "range": 8.0,
+        "every_s": 2.25,
+        "needs_sight": true,
+        "hurt": 4.0,
+        "volley": 1
+      }
+    },
+    "blaze": {
+      "shoots": {
+        "range": 48.0,
+        "every_s": 8.0,
+        "needs_sight": true,
+        "hurt": 5.0,
+        "volley": 3
+      },
+      "moves_at": 4.6,
+      "flies": true
+    },
+    "ghast": {
+      "shoots": {
+        "range": 64.0,
+        "every_s": 3.0,
+        "needs_sight": true,
+        "hurt": 6.0,
+        "volley": 1
+      },
+      "moves_at": 14.0,
+      "flies": true
+    },
+    "ender_dragon": {
+      "shoots": {
+        "range": 64.0,
+        "every_s": 0.25,
+        "needs_sight": true,
+        "hurt": 6.0,
+        "volley": 1
+      }
+    }
+  }
+}

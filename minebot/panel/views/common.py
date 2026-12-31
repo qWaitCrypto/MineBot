@@ -53,7 +53,7 @@ class Frame:
     control: str | None = None  # None: read-only; otherwise the control state label
     connection: dict[str, Any] | None = None  # launcher's view of the server connection, when it has one
     tweens: Any = None  # minebot.panel.motion.Tweens on a live panel; None draws values as they are
-    identity: dict[str, Any] | None = None  # launcher facts for the title: server, version, disposable
+    identity: dict[str, Any] | None = None  # launcher facts for the title: server, version
     flash: tuple[str, str] | None = None  # (tone, text)
 
     def __post_init__(self) -> None:
@@ -158,23 +158,18 @@ def _status_badge(frame: Frame) -> list[tuple[str, Any]]:
 
 
 def _identity(frame: Frame, width: int) -> list[tuple[str, Any]]:
-    """The left title segment, shortened to fit: the version goes first, then the server;
-    whether the bot may change the world stays visible the whole session."""
+    """The left title segment, shortened to fit: the version goes first, then the server."""
     bot = [("MINEBOT", theme.BRIGHT), ("  ·  ", theme.MUTED), (frame.state.bot or "—", theme.layer("operator", bold=True))]
     identity = frame.identity
     if identity is None:
         return bot + ([("  ·  ", theme.MUTED), ("由意图到世界", theme.layer("baritone", bold=True))] if width >= 160 else [])
-    world: list[tuple[str, Any]] = []
-    if identity.get("disposable") is not None:
-        world = [("  ·  ", theme.MUTED),
-                 ("世界:可改动", theme.WARN) if identity["disposable"] else ("世界:保护", theme.OK)]
     server = [(f"@{identity['server']}", theme.layer("operator"))] if identity.get("server") else []
     version = [("  ·  ", theme.MUTED), (str(identity["version"]), theme.MUTED)] if identity.get("version") else []
     budget = width // 2 - 2
-    for candidate in (bot + server + version + world, bot + server + world, bot + world):
+    for candidate in (bot + server + version, bot + server):
         if sum(_cells(text) for text, _ in candidate) <= budget:
             return candidate
-    return bot + world
+    return bot
 
 
 def draw_chrome(canvas: Canvas, frame: Frame) -> tuple[int, int, int, int]:

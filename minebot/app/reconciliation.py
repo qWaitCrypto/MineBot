@@ -101,7 +101,9 @@ def enqueue_startup_reconciliation(
     fresh_events = [] if event_pump is None else event_pump.read_events()
     events = _merge_events(carried_events, fresh_events)
     state = body.get_state()
-    inventory_counts = {} if state.missing else _inventory_counts(body)
+    # Unread (the client has not received the bag yet) is not empty: no count is said.
+    inventory_read = not state.missing and state.inventory_complete is not False
+    inventory_counts = _inventory_counts(body) if inventory_read else {}
     task = workspace.current_task
     checkpoint = (
         None
@@ -139,7 +141,8 @@ def enqueue_startup_reconciliation(
         "body_owner_before_interrupt": None if event_pump is None else event_pump.initial_owner,
         "body_owner_after_interrupt": owner_after_interrupt,
         "state": _state_payload(state),
-        "inventory_counts": inventory_counts,
+        "inventory_counts": inventory_counts if inventory_read else None,
+        "inventory_complete": inventory_read,
         "events": [_event_payload(event) for event in events],
         "event_count": len(events),
         "material_event_count": len(material_events),
@@ -219,7 +222,7 @@ def _decision(
     material_events: list[Event],
     has_orphaned_work: bool,
 ) -> ReconcileDecision:
-    if state.missing or state.health <= 0:
+    if state.missing or (state.health is not None and state.health <= 0):
         return ReconcileDecision.RECOVER
     if task is not None and terminal.get("satisfied") is True:
         return ReconcileDecision.COMPLETE

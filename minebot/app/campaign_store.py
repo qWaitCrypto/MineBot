@@ -1,13 +1,4 @@
-"""Durable-seam store for F4 campaigns and stance grants.
-
-brain-cognitive-framework.md §7. An independent domain module by
-construction: it does not extend the `runtime_state.py` monolith, which is
-how H2's target shape advances without a rewrite.
-
-The skeleton ships in-memory implementations behind protocols. A persistent
-implementation lands with activation, when it is known whether campaigns
-share the runtime SQLite connection or get their own file.
-"""
+"""Campaign and stance records with in-memory implementations of the store protocols."""
 
 from __future__ import annotations
 

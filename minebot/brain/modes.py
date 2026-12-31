@@ -1,6 +1,6 @@
-"""Phase-1 relationship/situational runtime.
+"""Relationship and situation tracking.
 
-Framework-agnostic stance reducer for Agent Phase 1. It owns the relationship
+The stance reducer is independent of the Agent framework. It owns the relationship
 and situational axes and emits a per-turn RuntimeProfile for context, policy,
 and runner binding. Tools report facts; they do not mutate this state directly.
 """
@@ -237,11 +237,13 @@ class ModeRuntime:
 
 def signalize_body_state(state: BodyState) -> list[AgentSignal]:
     signals: list[AgentSignal] = []
-    if state.missing or state.health <= 0:
+    if state.stale:
+        return signals  # an old sample proves nothing about the Body now
+    if state.missing or (state.health is not None and state.health <= 0):
         signals.append(AgentSignal.death_detected(health=state.health, missing=state.missing))
-    elif state.health <= 6:
+    elif state.health is not None and state.health <= 6:
         signals.append(AgentSignal.survival_metric_red("low_health", health=state.health))
-    elif state.food <= 6:
+    elif state.food is not None and state.food <= 6:
         signals.append(AgentSignal.survival_metric_red("low_food", food=state.food))
     elif state.oxygen is not None and state.oxygen <= 80:
         signals.append(AgentSignal.survival_metric_red("low_oxygen", oxygen=state.oxygen))
@@ -332,17 +334,19 @@ def _profile_axes(
 
 def _context_frame(situational: SituationalState) -> str:
     if situational == "survival":
-        return (
-            "Survival issue active; preserve the resource goal. Do not initiate combat as a food strategy; "
-            "continue the resource chain only when safe, otherwise yield a typed blocker."
-        )
+        # Each frame names the situation and nothing more; what to do about
+        # it is the Agent's own strategy. A line that also told the Agent not
+        # to fight for food and to yield otherwise was repeated by the Agent,
+        # again and again, as its reason to stay sealed at almost no health.
+        # What to do about hunger is the Agent's own strategy.
+        return "Survival issue active."
     if situational == "engage":
-        return "Hostile nearby or under attack; consider read_nearby_entities(hostile_only=true) + engage_entity or disengage/heal."
+        return "Hostile nearby or under attack."
     if situational == "mobility":
-        return "Mobility/reachability issue; use fresh position, route, and candidate facts."
+        return "Mobility/reachability issue."
     if situational == "death":
-        return "Death/recovery context; recount inventory and resume at the resource goal level."
-    return "Normal autonomous resource collection."
+        return "Death/recovery context."
+    return "Normal."
 
 
 def mobility_reason_from_tool_results(results: Any) -> str | None:
@@ -370,7 +374,6 @@ def mobility_reason_from_tool_results(results: Any) -> str | None:
                 "mobility_",
                 "stuck",
                 "lost_position",
-                "resource_dry_egress",
                 "resource_navigation_",
             )
         ):

@@ -13,6 +13,9 @@ from minebot.app.runtime_state import CheckpointDisposition, RuntimeScope, Runti
 from minebot.app.tasks import TaskWorkspace
 from tests.unit.test_autonomy import continuation
 
+# The barriers release when both threads have started; this only bounds a hang.
+GUARD_S = 60
+
 
 def seed(store, scope, *, budget=3):
     workspace = TaskWorkspace(store, scope)
@@ -84,7 +87,7 @@ def test_two_store_connections_cannot_spend_the_last_epoch_twice(tmp_path):
         barrier = threading.Barrier(2)
 
         def reserve(pair):
-            barrier.wait(timeout=5)
+            barrier.wait(timeout=GUARD_S)
             return pair[1].reserve(f"race-{pair[0]}")
 
         with ThreadPoolExecutor(max_workers=2) as executor:
@@ -188,7 +191,7 @@ def test_two_connections_cannot_bind_different_admissions_to_one_lease(tmp_path)
 
             def bind(pair):
                 index, store = pair
-                barrier.wait(timeout=5)
+                barrier.wait(timeout=GUARD_S)
                 try:
                     store.bind_work_intent_admission(scope, intent_id=leased.intent_id,
                         expected_revision=leased.revision, lease_owner="holder",
@@ -378,7 +381,7 @@ def test_initial_model_recovery_keeps_unleased_work_after_an_outgoing_checkpoint
             parts.runtime.body.x += 1
             return ToolResult(True, "arrived", False)
 
-        parts.registry.register(make_tool("work", work, mutating=True))
+        parts.registry.register(make_tool("work", work, mutating=False))
 
         async def runner(_agent, input_text, *, context, **_kwargs):
             inputs.append(input_text)
@@ -522,7 +525,7 @@ def test_work_keeps_running_after_the_continuation_budget_is_spent(tmp_path):
             return execute
 
         for name in ("prepare", "blocked"):
-            parts.registry.register(make_tool(name, work(name), mutating=True))
+            parts.registry.register(make_tool(name, work(name), mutating=False))
 
         async def runner(_agent, input_text, *, context, **_kwargs):
             inputs.append(input_text)

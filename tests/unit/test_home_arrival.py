@@ -6,7 +6,8 @@ import pytest
 from minebot.app import reflex_question as rq
 from minebot.app.body_loop import BodyLoop
 from minebot.app.direct_call_supervision import CallSupervisor
-from minebot.app.life_profile import LifeProfileError, normalize_profile
+from minebot.app.life_profile import LifeProfileError, LifeStore
+from minebot.app.runtime_state import RuntimeScope
 
 HOME = [39, 72, 164]
 
@@ -25,7 +26,7 @@ def _open(x, y, z, floor="oak_planks"):
 
 
 def test_a_home_cell_with_a_plank_at_head_height_is_not_offered():
-    # Villa run 2026-10-16: oak_planks at [39,73,164]; go_home failed 163 times.
+    # oak_planks at [39,73,164]; go_home failed again and again.
     cells = [_cell(39, 72, 164, "air", "CLEAR"), _cell(39, 73, 164, "oak_planks", "SOLID"),
              _cell(39, 71, 164, "oak_planks", "SOLID")]
     arrival = rq.home_arrival([HOME], cells)
@@ -61,13 +62,15 @@ def test_without_a_read_the_old_home_position_is_still_offered():
     assert rq.idle_options(_facts({"pos": HOME}))["go_home"] == f"Walk to the home position {rq._position(HOME)}."
 
 
-def test_profile_accepts_arrival_positions_and_limits_them():
-    profile = normalize_profile({"home": {"pos": HOME, "arrival_positions": [[41, 72, 166]]}})
+def test_a_place_accepts_arrival_cells_and_limits_them(tmp_path):
+    store = LifeStore(tmp_path, RuntimeScope("s", "w", "Bot"))
+    profile = store.update({"places": [{"at": HOME, "role": "home", "arrivals": [[41, 72, 166]]}]},
+                           expected_revision=0, reason="a door")["profile"]
     assert profile["home"]["arrival_positions"] == [[41, 72, 166]]
     with pytest.raises(LifeProfileError):
-        normalize_profile({"home": {"pos": HOME, "arrival_positions": [HOME] * 5}})
+        store.update({"places": [{"at": HOME, "arrivals": [HOME] * 5}]}, expected_revision=1, reason="r")
     with pytest.raises(LifeProfileError):
-        normalize_profile({"home": {"pos": HOME, "arrival_positions": [[1, 2]]}})
+        store.update({"places": [{"at": HOME, "arrivals": [[1, 2]]}]}, expected_revision=1, reason="r")
 
 
 class _Lane:
@@ -85,7 +88,7 @@ def _loop(cells):
 
     runtime = SimpleNamespace(body=SimpleNamespace(perceive=perceive), _read_lane=_Lane(),
                               trace=SimpleNamespace(emit=lambda *a, **k: None),
-                              notify_reflex_fact=told.append)
+                              post_wake=told.append)
     loop = BodyLoop.__new__(BodyLoop)
     loop.runtime = runtime
     loop._home_blocked_notice = None
@@ -106,7 +109,7 @@ def test_the_agent_is_told_once_while_the_home_stays_blocked_and_again_when_it_c
 
     asyncio.run(frame())
     asyncio.run(frame())
-    assert len(told) == 1 and told[0]["status"] == "home_blocked"
+    assert len(told) == 1 and told[0]["kind"] == "home_blocked" and "oak_planks" in told[0]["fact"]
     assert reads[0] == [[39, 72, 164], [39, 73, 164], [39, 71, 164]]
     state["cells"] = _open(39, 72, 164)  # the Agent took the plank out
     assert asyncio.run(frame())[0]["standable"] is True
@@ -125,27 +128,26 @@ def _withholding_loop():
     events = []
     loop = BodyLoop.__new__(BodyLoop)
     loop.runtime = SimpleNamespace(trace=SimpleNamespace(emit=lambda *a, **k: events.append((a, k))))
-    loop._last_idle_failure = None
+    loop._same_failures, loop._ends = [], 0
     return loop, events
 
 
 def _failed_walk(loop, facts, reason="baritone_stopped_without_result"):
     action = BodyLoop._default_action("go_home", {"facts": facts})
-    loop._last_idle_failure = ({"choice": "go_home", "action": action, "before": dict(facts), "reason": reason}
-                               if reason not in rq._STOPPED_FROM_OUTSIDE else None)
+    loop.note_attempt(action, facts, {"success": False, "reason": reason})
 
 
 TUNNEL = dict(position=[171.5, 64.0, 165.5], inventory={"cobblestone": 3}, selected_item="stone_pickaxe")
 
 
-def test_a_walk_home_that_just_failed_is_not_offered_again_while_nothing_changed():
+def test_a_walk_home_that_just_failed_can_still_be_attempted():
     loop, events = _withholding_loop()
     facts = _facts({"pos": [171, 70, 166]}, **TUNNEL)
     _failed_walk(loop, facts)
     options = loop._without_failed_repeat(facts, rq.idle_options(facts))
-    assert "go_home" not in options and "stay" in options
+    assert "go_home" in options and "stay" in options
     loop._without_failed_repeat(facts, rq.idle_options(facts))
-    assert [a[0] for a, _ in events] == ["idle_option_withheld"]
+    assert not events
 
 
 def test_it_comes_back_when_the_body_moves_or_the_target_changes():

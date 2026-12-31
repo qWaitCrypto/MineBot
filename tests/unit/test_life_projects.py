@@ -1,5 +1,6 @@
-"""G5: the Agent's own projects, walked by the reflex layer as idle life."""
+"""Exercise the Agent's projects while the Body is idle."""
 import asyncio
+from time import time
 from types import SimpleNamespace
 
 from minebot.app import reflex_question as rq
@@ -7,66 +8,67 @@ from minebot.app.body_control import BodyControl
 from minebot.app.life_profile import LifeStore
 from minebot.app.reflex_tools import ReflexManager
 from minebot.app.runtime_state import RuntimeScope
+from minebot.app.work_record import InterruptionCause, WorkRecordStore
+from tests.unit.test_body_program_manager import _registry
 
+# Its program makes one Body step (the registry's "step" tool of test_body_program_manager).
 PROJECT = {"id": "wheat-field", "intent": "wheat_seeds 0 in the inventory", "status": "active",
-           "area": "wheat field",
-           "work": {"kind": "call", "id": "farm", "tool": "farm_area", "intent": "wheat_seeds 0 in the inventory",
-                    "arguments": {"from": [150, 69, 160], "to": [156, 69, 166]}}}
+           "area": "wheat field", "program": {"code": "step(x=1)", "timeout_s": 60}}
 
 
 def test_active_projects_are_idle_options_also_while_the_agent_thinks():
     profile = {"routine": "Tend my field by day.",
                "projects": [PROJECT, {**PROJECT, "id": "fence", "status": "paused"}]}
     options = rq.idle_options({"position": [0, 64, 0], "life_profile": profile})
-    assert "project_wheat-field" in options and "project_fence" not in options
-    assert "wheat_seeds 0 in the inventory" in options["project_wheat-field"]
-    assert list(options).index("project_wheat-field") < list(options).index("stay")
-    # The ladder runs while the Agent thinks (plan-ladder-20261028.md §7.8).
+    assert "need_wheat-field" in options and "need_fence" not in options
+    assert "wheat_seeds 0 in the inventory" in options["need_wheat-field"]
+    # A need is on offer, so the Body works on one rather than staying.
+    assert "stay" not in options
+    # The ladder runs while the Agent thinks.
     thinking = rq.idle_options({"position": [0, 64, 0], "life_profile": profile, "agent_thinking": True})
-    assert "project_wheat-field" in thinking and "call_agent" not in thinking
+    assert "need_wheat-field" in thinking and "call_agent" not in thinking
 
 
 def test_ladder_items_are_offered_by_the_four_conditions_in_the_agents_order():
-    walk = {"kind": "call", "tool": "fake", "intent": "x"}
-    profile = {"projects": [
-        {"id": "smelt", "intent": "Smelt 24 raw_iron.", "status": "active", "work": walk,
+    walk = {"code": "fake()", "timeout_s": 60}
+    profile = {"projects": [{**item, "owner": "body"} for item in (
+        {"id": "smelt", "intent": "Smelt 24 raw_iron.", "status": "active", "program": walk,
          "when": "it is daytime and coal is in the inventory."},
-        {"id": "mine-iron", "intent": "Collect 24 raw_iron", "status": "active", "work": walk},
+        {"id": "mine-iron", "intent": "Collect 24 raw_iron", "status": "active", "program": walk},
         {"id": "portal", "intent": "Build a nether portal.", "status": "active", "when": "it is day"},
-        {"id": "hunt", "intent": "Hunt cows.", "status": "active", "work": walk},
-        {"id": "farm", "intent": "Farm.", "status": "active", "work": walk},
-    ]}
-    states = {"hunt": "set_aside", "farm": "running", "smelt": "waiting"}
+        {"id": "hunt", "intent": "Hunt cows.", "status": "active", "program": walk},
+        {"id": "farm", "intent": "Farm.", "status": "active", "program": walk},
+    )]}
+    states = {"hunt": "failed", "farm": "running", "smelt": "offerable"}
     options = rq.ladder_options({"ladder_states": states}, profile)
     assert options == {
-        "project_smelt": "Leave what I am doing and work on my project “smelt”: Smelt 24 raw_iron. "
+        "need_smelt": "Leave what I am doing and work on my project “smelt”: Smelt 24 raw_iron. "
                          "It fits when it is daytime and coal is in the inventory.",
-        "project_mine-iron": "Leave what I am doing and work on my project “mine-iron”: Collect 24 raw_iron",
+        "need_mine-iron": "Leave what I am doing and work on my project “mine-iron”: Collect 24 raw_iron",
+        "need_hunt": "Leave what I am doing and work on my project “hunt”: Hunt cows.",
     }
-    assert rq.ladder_options({"ladder_states": states, "ladder_held": True}, profile) == {}
+    # The Body's own items are not withheld by the Agent's hold.
+    assert rq.ladder_options({"ladder_states": states, "ladder_held": True}, profile) == options
 
 
-def test_an_item_whose_last_run_changed_nothing_is_not_offered_while_the_body_is_as_it_was():
-    # T7 2026-10-29: a standing wood item completed with nothing changed 98
-    # times in four minutes (s7-later-20261029.md §8.14).
-    end = {"outcome": "completed", "start_position": [24.3, 48.0, 1.4], "position": [24.6, 48.0, 1.2],
-           "inventory_counts": {"jungle_log": 6, "oak_log": 3}, "inventory_change": {}}
-    here = {"position": [24.5, 48.0, 1.9], "inventory": {"oak_log": 3, "jungle_log": 6, "air": 0}}
-    assert rq.same_item_run_again(end, here)
-    # The Body moved, or its inventory changed: a new attempt.
-    assert not rq.same_item_run_again(end, {**here, "position": [26.0, 48.0, 1.4]})
-    assert not rq.same_item_run_again(end, {**here, "inventory": {"jungle_log": 7, "oak_log": 3}})
-    # The run itself changed something, or did not end by completing.
-    assert not rq.same_item_run_again({**end, "inventory_change": {"jungle_log": 1}}, here)
-    assert not rq.same_item_run_again({**end, "start_position": [20.0, 48.0, 1.0]}, here)
-    assert not rq.same_item_run_again({**end, "outcome": "yielded"}, here)
-    # Missing evidence is never "the same".
-    assert not rq.same_item_run_again({key: v for key, v in end.items() if key != "inventory_change"}, here)
-    assert not rq.same_item_run_again(end, {"position": here["position"]})
-    walk = {"kind": "call", "tool": "fake", "intent": "x"}
-    profile = {"projects": [{"id": "wood", "intent": "Keep 8 logs.", "status": "active", "work": walk},
-                            {"id": "coal", "intent": "Mine coal.", "status": "active", "work": walk}]}
-    assert list(rq.ladder_options({"ladder_same_run": ["wood"]}, profile)) == ["project_coal"]
+def test_item_whose_measured_or_checked_goal_already_holds_is_not_offered():
+    items = [{**PROJECT, "id": "iron", "measure": {"count": "iron_ingot", "target": 24}},
+             {**PROJECT, "id": "coal", "measure": {"count": "coal", "target": 8}}]
+    profile = {"projects": items}
+    assert rq.ladder_options({"inventory": {"iron_ingot": 35, "coal": 8}}, profile) == {}
+    assert list(rq.ladder_options({"inventory": {"iron_ingot": 23, "coal": 7}}, profile)) == [
+        "need_iron", "need_coal"]
+
+
+def test_dusk_choice_says_how_far_the_owned_bed_is_and_when_sleep_opens():
+    facts = {"pos": [0.5, 64.5, 0.5], "dimension": "minecraft:overworld", "time": 12540,
+             "own_beds": [{"pos": [3, 64, 4], "block": "red_bed"}, {"pos": [60, 64, 60], "block": "blue_bed"}]}
+    assert rq.life_surroundings(facts)["bed"] == (
+        "Your nearest recorded bed is 5.0 blocks away at [3, 64, 4]. The bed accepts sleep by the clock in 2 ticks.")
+    assert "sleep window" in rq.owned_bed_sentence({**facts, "time": 12542})
+    nether_bed = rq.owned_bed_sentence({**facts, "dimension": "minecraft:the_nether"})
+    assert nether_bed.startswith("Your nearest recorded bed is 5.0 blocks away")
+    assert "sleep by the clock" not in nether_bed
 
 
 def test_project_frame_adds_life_facts_and_putting_it_down():
@@ -94,12 +96,20 @@ class Decision:
 
 def manager_with(tmp_path, run_tool):
     trace, woken, holders = Trace(), [], []
-    registry = SimpleNamespace(get=lambda name: SimpleNamespace(sidecar=SimpleNamespace(timeout_s=None)))
     runtime = SimpleNamespace(
         body_control=BodyControl(), decision_client=Decision(), trace=trace, responses_kernel=None,
-        last_known_body_state={}, registry=registry, weld_context=None, notify_reflex_fact=woken.append,
+        last_known_body_state={}, registry=_registry(), weld_context=None, notify_reflex_fact=woken.append,
         life_store=LifeStore(tmp_path, RuntimeScope("s", "w", "LifeBot")),
     )
+
+    runtime.work_records = WorkRecordStore(trace.emit)
+    runtime.body = SimpleNamespace(get_reflex_facts=lambda: {
+        **runtime.last_known_body_state, "sampled_at_ms": time() * 1000})
+
+    async def read(getter):
+        return getter()
+
+    runtime._read_lane = SimpleNamespace(run=read)
 
     async def wrapped(tool, callback, *args, **kwargs):
         holders.append((kwargs.get("claim_holder"), kwargs.get("supervision_context", {}).get("is_life_project")))
@@ -109,7 +119,7 @@ def manager_with(tmp_path, run_tool):
     return ReflexManager(runtime), runtime, woken, holders
 
 
-def test_a_finished_project_is_recorded_and_wakes_the_agent(tmp_path):
+def test_a_finished_project_without_a_measure_is_recorded_as_ran_unproven(tmp_path):
     async def scenario():
         async def run_tool(tool, callback, *args, **kwargs):
             return {"success": True, "reason": "done", "metrics": {}}
@@ -126,14 +136,73 @@ def test_a_finished_project_is_recorded_and_wakes_the_agent(tmp_path):
 
     runtime, woken, holders = asyncio.run(scenario())
     assert holders == [("life", True)]
-    assert woken[0]["kind"] == "life_project" and woken[0]["status"] == "completed"
-    assert runtime.life_store.project_results("wheat-field")[-1]["outcome"] == "completed"
+    # Decision's run of an item with no measure or until: a notice, not a failure that wakes the Agent.
+    assert woken[0]["kind"] == "life_project" and woken[0]["status"] == "ran_unproven" and not woken[0]["wake"]
+    row = runtime.life_store.project_results("wheat-field")[-1]
+    assert row["execution_result"] == "completed" and row["goal_result"] == "ran_unproven"
+    assert row["outcome"] == "ran_unproven" and "failure" not in row
     assert runtime.body_control.snapshot().holder == "none"
+
+
+def test_program_argument_validation_is_reported_once_per_written_item(tmp_path):
+    from tests.unit.test_body_program import REGISTRY
+
+    async def scenario():
+        async def run_tool(*args, **kwargs):
+            raise AssertionError("invalid arguments must fail before dispatch")
+
+        manager, runtime, woken, holders = manager_with(tmp_path, run_tool)
+        runtime.registry = REGISTRY
+        store = runtime.life_store
+        manager.bind_loop(asyncio.get_running_loop())
+        project = {"id": "dig", "intent": "dig stone", "program": {"code": "dig('stone', unknown=0)"}}
+        store.update_project("upsert", project, expected_revision=0, reason="add")
+        project = store.profile()["projects"][0]
+        first = manager.start_project(project)
+        assert first is None
+        assert store.project_state(project)["state"] == "invalid_program"
+        assert manager.start_project(project) is None
+        assert not holders and len(store.project_results("dig")) == 1
+        assert len(woken) == 1 and "unknown" in woken[0]["ended"]["reason"]
+        store.update_project("upsert", {"id": "dig", "program": {"code": "report('revised')"}},
+                             expected_revision=1, reason="rewrite")
+        assert store.project_state(project)["state"] == "offerable"
+        await manager.close()
+
+    asyncio.run(scenario())
+
+
+def test_ending_a_program_does_not_complete_an_unmet_measured_goal(tmp_path):
+    async def scenario():
+        async def run_tool(*args, **kwargs):
+            return {"success": True, "reason": "done", "metrics": {}}
+
+        manager, runtime, _, _ = manager_with(tmp_path, run_tool)
+        store = runtime.life_store
+        project = {**PROJECT, "measure": {"count": "wheat", "target": 4}}
+        store.update_project("upsert", {k: v for k, v in project.items() if k != "area"},
+                             expected_revision=0, reason="add")
+        runtime.last_known_body_state = {"inventory": {"wheat": 3}}
+        manager.bind_loop(asyncio.get_running_loop())
+        project = store.profile()["projects"][0]
+        first = manager.start_project(project)
+        await manager._activities[first].task
+        end = store.project_results(project["id"])[-1]
+        assert end["outcome"] == "not_completed" and end["goal_verdict"] == "false"
+        assert store.project_state(project)["state"] == "offerable"
+        assert end["goal_facts"]["gap"] == 1
+        runtime.last_known_body_state = {"inventory": {"wheat": 4}}
+        second = manager.start_project(project)
+        await manager._activities[second].task
+        assert store.project_results(project["id"])[-1]["outcome"] == "completed"
+        await manager.close()
+
+    asyncio.run(scenario())
 
 
 def test_a_walking_ladder_item_keeps_the_body_busy(tmp_path):
     # A resting Agent's heartbeat waits while the Body walks a ladder item:
-    # the reflex layer has it, and its end is a notice (s7-later-20261029.md §8 D2).
+    # the reflex layer has it, and its end is a notice.
     async def scenario():
         release = asyncio.Event()
 
@@ -150,6 +219,9 @@ def test_a_walking_ladder_item_keeps_the_body_busy(tmp_path):
             if manager.body_busy():
                 break
         walking = manager.body_busy()
+        timeline = manager.body_timeline()
+        assert timeline["idle_since"] is None and timeline["busy_since"] is not None
+        assert timeline["runs"] == 1
         release.set()
         for _ in range(50):
             await asyncio.sleep(0.01)
@@ -187,55 +259,12 @@ def test_a_project_put_down_is_recorded_without_waking_the_agent(tmp_path):
 
     runtime, woken = asyncio.run(scenario())
     assert runtime.life_store.project_results("wheat-field")[-1]["outcome"] == "put_down"
-    # A notice the Agent reads on its next turn, not a wake (plan-ladder §7.4).
+    # A notice the Agent reads on its next turn, not a wake.
     assert [(fact["status"], fact["wake"]) for fact in woken] == [("put_down", False)]
 
 
-def test_the_agents_plan_takes_the_body_from_a_running_project(tmp_path):
-    async def scenario():
-        release = asyncio.Event()
-        stops = []
-
-        async def run_tool(tool, callback, *args, **kwargs):
-            if kwargs.get("claim_holder") == "life":
-                await release.wait()
-            return {"success": True, "reason": "done", "metrics": {}}
-
-        manager, runtime, woken, holders = manager_with(tmp_path, run_tool)
-
-        async def cancel(reason, **kwargs):
-            stops.append(reason)
-            runtime.body_control.settle()
-            return {"settled": True}
-
-        runtime.cancel_active_execution_with_facts = cancel
-        manager.bind_loop(asyncio.get_running_loop())
-        manager.start_project(PROJECT)
-        await asyncio.sleep(0.05)
-        assert manager.life_project_running() == "wheat-field"
-        plan = {"language": "minebot-work/0.2", "goal": "x", "timeout_s": 4,
-                "work": {"kind": "call", "intent": "stone 1 in the inventory", "id": "one", "tool": "fake",
-                         "arguments": {}}}
-        accepted = manager.delegate({"plan": plan})
-        for _ in range(100):
-            await asyncio.sleep(0.01)
-            if accepted["success"] and manager.read(accepted["metrics"]["activity_id"])["metrics"]["status"] == "completed":
-                break
-        status = manager.read(accepted["metrics"]["activity_id"])["metrics"]["status"]
-        await manager.close()
-        return runtime, stops, status, holders, woken
-
-    runtime, stops, status, holders, woken = asyncio.run(scenario())
-    assert stops == ["agent_plan_arrived"]
-    assert status == "completed" and holders[-1] == ("agent_plan", None)
-    # It gave the Body to the Agent: it waits on the ladder, not set aside.
-    assert runtime.life_store.project_results("wheat-field")[-1]["outcome"] == "yielded"
-    # Preempted by the Agent itself: no project fact; the plan's own fact only.
-    assert [fact.get("kind") for fact in woken] == [None]
-
-
 def test_idle_life_starts_a_project_before_the_agent_has_ever_spoken(tmp_path):
-    # life-stage c2: Decision chose the project 237 times, but the manager had
+    # Decision chose the project 237 times, but the manager had
     # no loop yet because no Agent turn had run, and nothing ever started.
     from minebot.app.body_loop import BodyLoop
 
@@ -257,7 +286,7 @@ def test_idle_life_starts_a_project_before_the_agent_has_ever_spoken(tmp_path):
 
     holders, woken = asyncio.run(scenario())
     assert holders == [("life", True)]
-    assert woken and woken[0]["status"] == "completed"
+    assert woken and woken[0]["facts"]["execution_result"] == "completed"
 
 
 def test_a_running_project_stops_when_the_agent_starts_thinking(tmp_path):
@@ -280,7 +309,7 @@ def test_a_running_project_stops_when_the_agent_starts_thinking(tmp_path):
         manager.bind_loop(asyncio.get_running_loop())
         manager.start_project(PROJECT)
         await asyncio.sleep(0.05)
-        assert manager.yield_life("agent_thinking") is True
+        assert manager.yield_life("agent_thinking", cause=InterruptionCause.AGENT_PROGRAM_ARRIVAL) is True
         await asyncio.sleep(0.05)
         await manager.close()
         return runtime, stops, woken
@@ -290,3 +319,54 @@ def test_a_running_project_stops_when_the_agent_starts_thinking(tmp_path):
     assert runtime.life_store.project_results("wheat-field")[-1] == {
         **runtime.life_store.project_results("wheat-field")[-1], "outcome": "yielded", "reason": "agent_thinking"}
     assert woken == []
+
+
+def test_the_agents_program_running_is_a_run_going_on(tmp_path):
+    # The idle loop asks no frame while a run goes on, the Agent's program as a life project's.
+    async def scenario():
+        release = asyncio.Event()
+
+        async def run_tool(tool, callback, *args, **kwargs):
+            await release.wait()
+            return {"success": True, "reason": "done", "metrics": {}}
+
+        manager, runtime, woken, holders = manager_with(tmp_path, run_tool)
+        manager.bind_loop(asyncio.get_running_loop())
+        receipt = manager.agent_program("step(x=1)", "stone 1 in the inventory", timeout_s=4)
+        await asyncio.sleep(0.05)
+        during = manager.project_running()
+        release.set()
+        for _ in range(100):
+            await asyncio.sleep(0.01)
+            if manager.project_running() is None:
+                break
+        after = manager.project_running()
+        await manager.close()
+        return receipt, during, after
+
+    receipt, during, after = asyncio.run(scenario())
+    assert during == receipt["metrics"]["activity_id"]
+    assert after is None
+
+
+def test_a_project_whose_only_step_failed_ends_not_completed_with_that_steps_reason(tmp_path):
+    """Ladder items with no measure whose one use_on_block failed still ended completed / ran_unproven."""
+    async def scenario():
+        async def run_tool(tool, callback, *args, **kwargs):
+            return {"success": False, "reason": "bucket_obstructed", "metrics": {}}
+
+        manager, runtime, woken, _holders = manager_with(tmp_path, run_tool)
+        manager.bind_loop(asyncio.get_running_loop())
+        assert manager.start_project(PROJECT) is not None
+        for _ in range(50):
+            await asyncio.sleep(0.01)
+            if woken:
+                break
+        await manager.close()
+        return runtime, woken
+
+    runtime, woken = asyncio.run(scenario())
+    assert woken[0]["status"] != "ran_unproven"
+    row = runtime.life_store.project_results("wheat-field")[-1]
+    assert row["goal_result"] == "not_completed" and row["outcome"] != "ran_unproven"
+    assert "bucket_obstructed" in row["reason"]

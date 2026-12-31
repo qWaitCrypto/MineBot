@@ -6,11 +6,13 @@ from unittest.mock import patch
 
 import pytest
 
-from minebot.app import reflex_question as rq
+from minebot.app import commit_next, reflex_question as rq
+from minebot.app.body_control import BodyControl
 from minebot.app.body_loop import BodyLoop
+from minebot.app.wake_channel import DECIDE, attention
 from minebot.app.execution_snapshot import ExecutionSnapshots
-from minebot.app.work_runtime import WorkPlanExecutor
 from minebot.game.real_client_body import RealClientBody
+from tests.unit.frame_answers import answer, answering
 
 
 def runtime():
@@ -91,20 +93,21 @@ def test_direct_interruptions_reach_the_actual_result_question_and_agent_handoff
             return {"settled": True}
         owner.cancel_active_execution_with_facts = stop
         owner.notify_reflex_fact = notifications.append
+        owner.post_wake = notifications.append
         loop = BodyLoop(owner)
         record = {"call_id": "mine", "tool": "collect_resource", "params": {"item": "logs", "count": 4},
                   "supervision_context": {"intent": "Have four logs"}, "questions": 0,
                   "history": [], "history_total": 0, "started_at": 0, "timeout_s": None,
                   "result": {"success": False, "reason": "preempted", "canRetry": True}}
         execution = {"tool": "collect_resource", "facts": {"position": [1, 60, 2], "inventory": {}}}
-        action = ("go_to_surface", {})
-        async def protection(choice, action, *args, **kwargs):
+        action = ("use_on_block", {"item": "water_bucket", "pos": [1, 60, 2]})
+        async def protection(chosen, *args, **kwargs):
             loop._set_state("survival", "decision")
-            return choice, action, {"success": True, "reason": "surface_reached"}, "surface"
+            return chosen, {"success": True, "reason": "used"}, "put_out_fire"
         loop._execute_protection = protection
         async def facts():
-            return {"health": 20, "food": 20, "oxygen": 270, "head_in_liquid": False,
-                    "inventory": {}, "position": [1, 65, 2]}
+            return {"health": 20, "food": 20, "oxygen": 300, "on_fire": False,
+                    "inventory": {"bucket": 1}, "position": [1, 65, 2]}
         loop._read_idle_facts = facts
         async def judge(call_id, tool, params, execution, idle_s, **kwargs):
             request = loop._question(call_id, tool, params, execution, idle_s=idle_s,
@@ -114,24 +117,26 @@ def test_direct_interruptions_reach_the_actual_result_question_and_agent_handoff
             requests.append(request)
             assert loop.loop_state == "survival"
             return "resume" if len(requests) < 7 else "call_agent"
-        loop.judge = judge
+        loop.judge = answering(judge)
         for _ in range(7):
             loop.current = record
             record["cancel_requested"] = record["settling"] = False
-            await loop._run_default_action(record, execution, "surface", action)
+            await loop._run_default_action(record, execution, answer("put_out_fire", action=action))
         assert len(stops) == 7 and all(s["invalidate_generation"] is False for s in stops)
         # Six times back to the work, each told to the Agent as it happened; the
         # seventh ends with the handoff.
-        resumed = [n for n in notifications if n.get("kind") == "protection"]
-        notifications = [n for n in notifications if n.get("kind") != "protection"]
-        assert len(resumed) == 6 and len(notifications) == 1
+        # Each of the seven takes is told as protection takes the Body.
+        took = [n for n in notifications if n.get("kind") == "body_taken_by_protection"]
+        resumed = [n for n in notifications if n.get("kind") == "work_resumed_after_protection"]
+        notifications = [n for n in notifications if n.get("status") == "default_action_completed"]
+        assert len(took) == 7 and len(resumed) == 6 and len(notifications) == 1
         assert record["history_total"] == 7 and len(record["history"]) == 5
         # The interruption history goes to the Agent with the handoff; the
         # result question carries how protection ended and the protection facts.
         for request in requests:
-            assert set(request["state"]) <= {"finished_call", *rq.PROTECTION_FACTS}
-            assert "under water" not in request["state"]["body"]
-            assert set(request["questions"]) == {"q"}
+            # The fire is out: the frame says no harmful place, and asks the one act question.
+            assert "place" not in request["state"]
+            assert set(request["questions"]) == {"act"}
         assert len(notifications[0]["history"]) == 5
         assert notifications[0]["history_earlier"] == 2
         assert len([e for e in events if e["event"] == "call_supervision_default_finished"]) == 7
@@ -154,7 +159,7 @@ def test_protective_timeout_still_records_the_already_settled_original_attempt()
             await asyncio.sleep(10)
         loop._execute_protection = protection
         await loop._protect_work(record, {"tool": "collect_resource", "facts": {
-            "position": [1, 60, 2], "inventory": {}}}, "surface", ("go_to_surface", {}))
+            "position": [1, 60, 2], "inventory": {}}}, answer("surface", action=("go_to_surface", {})))
         handoff = owner.direct_call_handoffs["mine"]["facts"]
         assert len(handoff["history"]) == record["history_total"] == 1
         assert handoff["history"][0]["result"]["reason"] == "preempted"
@@ -169,6 +174,7 @@ def test_interruption_preserves_late_original_terminal_and_redirected_protective
         owner.registry = SimpleNamespace(get=lambda name: SimpleNamespace(name=name))
         notifications, requests, calls = [], [], []
         owner.notify_reflex_fact = notifications.append
+        owner.post_wake = notifications.append
         async def stop(*args, **kwargs):
             return {"settled": True}
         owner.cancel_active_execution_with_facts = stop
@@ -181,7 +187,7 @@ def test_interruption_preserves_late_original_terminal_and_redirected_protective
             calls.append(tool.name)
             record["result"] = {"success": False, "reason": "preempted", "canRetry": True}
             if len(calls) == 2:
-                loop._protective_redirect = ("move_away", ("move_to", {"pos": [1, 65, 2]}))
+                loop._protective_redirect = answer("move_away", action=("move_to", {"pos": [1, 65, 2]}))
             return {"success": len(calls) == 3,
                     "reason": "arrived" if len(calls) == 3 else "swim_up_blocked"}
         owner.run_tool = run_tool
@@ -192,47 +198,19 @@ def test_interruption_preserves_late_original_terminal_and_redirected_protective
             history = kwargs["decision_context"]["interrupted_history"]
             requests.append(copy.deepcopy(history))
             return "repeat" if len(requests) == 1 else "call_agent"
-        loop.judge = judge
+        loop.judge = answering(judge)
         await loop._run_default_action(record, {"tool": "collect_resource", "facts": {
-            "position": [1, 60, 2], "inventory": {}}}, "surface", ("go_to_surface", {}))
+            "position": [1, 60, 2], "inventory": {}}}, answer("surface", action=("go_to_surface", {})))
         assert calls == ["go_to_surface", "go_to_surface", "move_to"]
         assert all(h[0]["result"]["reason"] == "preempted" for h in requests)
+        [took] = [n for n in notifications if n.get("kind") == "body_taken_by_protection"]
+        assert took["fact"]["call"] == "go_to_surface()" and took["fact"]["work"].startswith("collect_resource(")
+        notifications = [n for n in notifications if n is not took]
         default = notifications[0]["default_action"]
         assert default["tool"] == "move_to" and default["result"]["reason"] == "arrived"
         stored = notifications[0]["history"][0]["result"]["metrics"]["direct_call_handoff"]
         assert stored["facts"]["default_action"]["tool"] == "move_to"
         assert stored["facts"]["default_action"]["result"]["reason"] == "arrived"
-    asyncio.run(run())
-
-
-def test_plan_reentry_inherits_history_even_when_projection_removed_metrics():
-    async def run():
-        plan = {"language": "minebot-work/0.2", "goal": "Have four logs", "intent": "Have four logs",
-                "timeout_s": 60, "work": {"kind": "call", "id": "mine", "tool": "collect_resource",
-                "intent": "Have four logs", "arguments": {"item": "logs", "count": 4}}}
-        contexts = []
-        async def call(tool, args, *, call_id, timeout_s):
-            contexts.append(executor.call_context(call_id))
-            choice = "repeat" if len(contexts) < 3 else "call_agent"
-            return {"success": False, "reason": "preempted", "canRetry": True,
-                    "_supervision_handoff": {"facts": {"decision": {"choice": choice},
-                    "reason": "decision_default_tool", "default_action": {"tool": "go_to_surface",
-                    "result": {"success": True, "reason": "surface_reached"}},
-                    "history": [{"body": {"position": [1, 60, 2], "inventory": {}},
-                                 "previous": "must not be recursively copied"}]}}}
-        async def state():
-            return {"inventory_counts": {}, "pos": [1, 60, 2]}
-        executor = WorkPlanExecutor(plan, call=call, state=state)
-        outcome = await executor.run()
-        assert outcome.status == "needs_agent"
-        assert "history" not in contexts[0]
-        assert len(contexts[1]["history"]) == 1 and len(contexts[2]["history"]) == 2
-        for entry in contexts[2]["history"]:
-            assert entry["body"]["position"] == [1, 60, 2]
-            facts = entry["result"]["metrics"]["direct_call_handoff"]["facts"]
-            assert "history" not in facts
-            assert facts["default_action"]["tool"] == "go_to_surface"
-        assert "go_to_surface()" in rq.attempt_lines(executor._call_histories["mine"])[0]
     asyncio.run(run())
 
 
@@ -253,7 +231,7 @@ def test_going_back_after_protection_tells_the_agent_while_the_work_goes_on():
         owner, _ = runtime()
         owner.registry = SimpleNamespace(get=lambda name: SimpleNamespace(name=name))
         notifications = []
-        owner.notify_reflex_fact = notifications.append
+        owner.post_wake = notifications.append
         async def stop(*args, **kwargs):
             return {"settled": True}
         owner.cancel_active_execution_with_facts = stop
@@ -271,14 +249,116 @@ def test_going_back_after_protection_tells_the_agent_while_the_work_goes_on():
         loop._read_idle_facts = facts
         async def judge(*args, **kwargs):
             return "resume"
-        loop.judge = judge
+        loop.judge = answering(judge)
         await loop._run_default_action(record, {"tool": "collect_resource", "facts": {
-            "position": [1, 60, 2], "inventory": {}}}, "surface", ("go_to_surface", {}))
+            "position": [1, 60, 2], "inventory": {}}}, answer("surface", action=("go_to_surface", {})))
         assert record["resume_original"] is True
-        [fact] = notifications
-        assert fact["status"] == "work_resumed_after_protection" and fact["kind"] == "protection"
-        assert fact["work"] == 'collect_resource(item="logs", count=4)'
-        assert fact["default_action"]["tool"] == "go_to_surface"
-        assert fact["interruptions_of_this_work"][0]["body"]["position"] == [1, 60, 2]
-        assert fact["activity_id"] != "mine"
+        took, resumed = notifications
+        assert took["kind"] == "body_taken_by_protection" and took["fact"]["call"] == "go_to_surface()"
+        assert resumed["kind"] == "work_resumed_after_protection" and attention(resumed["kind"]) == DECIDE
+        said = resumed["fact"]["said"]
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("result_frame", [False, True])
+@pytest.mark.parametrize("evidence", [False, True])
+def test_decision_default_asks_admission_before_stopping_work(result_frame, evidence):
+    async def run():
+        owner, events = runtime()
+        owner.body_control = control = BodyControl()
+        claim = commit_next.commit_claim(control, "test", "work", holder="life")
+        held = control.claim("work", holder="life", commit=claim)
+        loop = BodyLoop(owner)
+        record = {"call_id": "work", "tool": "move_to", "params": {}, "claim_id": "work",
+                  "cancel_requested": False, "supervision_context": {"is_reflex_action": result_frame}}
+        loop.current = record
+        stops, acts = [], []
+
+        async def stop(reason, **kwargs):
+            stops.append(reason)
+            return {"settled": True}
+
+        async def act(chosen, *_):
+            acts.append(chosen.bound_act)
+            return chosen, {"success": True}, "default"
+
+        async def stay_after_default(*args, **kwargs):
+            return "stay"
+
+        owner.cancel_active_execution_with_facts = stop
+        loop._execute_protection = act
+        loop._after_default_action = stay_after_default
+        execution = {"tool": "move_to", "facts": {"food_item": "bread"}}
+        action = loop._default_action("eat", execution)
+        chosen = answer("eat", branch="p" if evidence else "q", action=action)
+        if result_frame:
+            await loop._protect_result(record, execution, chosen)
+        else:
+            await loop._run_default_action(record, execution, chosen)
+
+        refusals = [row for row in events if row["event"] == "decision_default_refused"]
+        if evidence:
+            assert stops == ["direct_call:decision_default_tool"]
+            assert acts == [action]
+            assert refusals == []
+        else:
+            assert stops == acts == []
+            assert record["cancel_requested"] is False and control.snapshot() == held
+            assert refusals == [{"event": "decision_default_refused", "tool_call_id": "work", "choice": "eat",
+                                 "newcomer": "body_work", "held": "body_work"}]
+
+
+    asyncio.run(run())
+
+
+def test_bend176_protection_keeps_water_location_and_separates_consumables():
+    from minebot.app.reflex_tools import ReflexActivity
+
+    async def run():
+        owner, _ = runtime()
+        owner.registry = SimpleNamespace(get=lambda name: SimpleNamespace(name=name))
+        notifications = []
+        owner.post_wake = notifications.append
+        loop = BodyLoop(owner)
+        record = {"call_id": "cast", "tool": "use_on_block", "params": {"item": "water_bucket"},
+                  "supervision_context": {"intent": "Cool lava"}, "questions": 0,
+                  "cancel_requested": False, "timeout_s": None}
+        loop.current = record
+        start = {"lava_bucket": 1, "water_bucket": 1, "cooked_beef": 2}
+        paused = {"bucket": 1, "water_bucket": 1, "cooked_beef": 2}
+        end = {"bucket": 2, "cooked_beef": 1}
+        owner.last_known_body_state = {"inventory_counts": start}
+
+        async def stop(*args, **kwargs):
+            owner.last_known_body_state = {"inventory_counts": paused}
+            return {"settled": True}
+
+        async def run_tool(tool, *args, **kwargs):
+            record["result"] = {"success": False, "reason": "preempted", "canRetry": True}
+            owner.last_known_body_state = {"inventory_counts": end}
+            return {"success": True, "reason": "water_poured", "metrics": {"block_contact": {
+                "after": {"block": "water", "source": True, "pos": [130, 181, 122]}}}}
+
+        async def facts():
+            return {"health": 20, "food": 20, "oxygen": 300, "position": [130, 181, 122]}
+
+        async def judge(*args, **kwargs):
+            return "resume"
+
+        owner.cancel_active_execution_with_facts = stop
+        owner.run_tool = run_tool
+        loop._read_idle_facts, loop.judge = facts, answering(judge)
+        await loop._run_default_action(record, {"tool": "use_on_block", "facts": {
+            "position": [128, 182, 127], "inventory": start}},
+            answer("put_out_fire", action=("__reflex_put_out_fire", {})))
+        handoff = owner.direct_call_handoffs["cast"]["facts"]
+        assert handoff["protection_change"] == {"bucket": 1, "water_bucket": -1, "cooked_beef": -1}
+        note = notifications[-1]["fact"]["said"]
+        assert "water_bucket -1" in note and "[130, 181, 122]" in note
+        work = ReflexActivity("cast", {})
+        offset = work.borrowed
+        work.exclude_inventory(handoff["protection_change"])
+        assert work.owned_change(start, end) == {"bucket": 1, "lava_bucket": -1}
+        assert work.owned_change(paused, end, offset) == {}
+
     asyncio.run(run())

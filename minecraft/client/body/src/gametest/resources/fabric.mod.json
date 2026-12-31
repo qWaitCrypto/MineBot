@@ -8,7 +8,8 @@
     "fabric-client-gametest": [
       "dev.minebot.client.body.gametest.BodyTruthClientGameTest",
       "dev.minebot.client.body.gametest.BodyClientGameTest",
-      "dev.minebot.client.body.gametest.EnderEyeClientGameTest"
+      "dev.minebot.client.body.gametest.EnderEyeClientGameTest",
+      "dev.minebot.client.body.gametest.ConfinedWorkClientGameTest"
     ]
   },
   "mixins": ["body-truth.mixins.json"],

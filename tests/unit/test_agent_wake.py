@@ -1,5 +1,7 @@
 """Wake telemetry describes admitted turns without changing scheduling."""
 import asyncio
+
+from minebot.app.responses_kernel import ResponsesResult
 from types import SimpleNamespace
 
 import pytest
@@ -54,6 +56,9 @@ def test_session_emits_one_wake_per_actual_turn_and_none_for_idle_or_cancel():
     (WorkIntentKind.REFLEX_FACT, {"fact": {"status": "handoff_requested", "reason": "decision_step_done"}},
      "call_result"),
     (WorkIntentKind.REFLEX_FACT, {"fact": {"kind": "ladder_low"}}, "ladder_low"),
+    (WorkIntentKind.REFLEX_FACT, {"fact": {"kind": "last_call_started", "wake": True}}, "last_call_started"),
+    (WorkIntentKind.REFLEX_FACT, {"fact": {"kind": "same_failure_repeated", "reason": "no_line_of_sight",
+                                           "wake": True}}, "same_failure_repeated"),
     (WorkIntentKind.REFLEX_FACT, {"fact": {"kind": "ladder_low", "reason": "none_started"}},
      "ladder_low:none_started"),
     (WorkIntentKind.TASK_CONTINUE, {}, "task_continue"),
@@ -91,45 +96,6 @@ def test_recovery_preparation_does_not_emit_an_extra_model_wake():
         session.close()
 
 
-@pytest.mark.parametrize("lock", [False, True])
-def test_native_fact_successor_emits_once_and_active_kernel_does_not_wake(lock):
-    async def scenario():
-        class Kernel:
-            is_running = False
-            has_facts = False
-
-            def notify_fact(self, fact):
-                self.has_facts = True
-
-        runtime = object.__new__(AgentRuntime)
-        kernel = Kernel()
-        runtime.responses_kernel = kernel
-        runtime.native_responses = True
-        runtime.agent_context = SimpleNamespace(goal_text="live")
-        runtime.trace = Trace()
-        runtime._reflex_wakeup_task = None
-        if lock:
-            runtime._responses_turn_lock = asyncio.Lock()
-        calls = []
-
-        async def run_responses(*_args, **_kwargs):
-            calls.append(_kwargs["wake"])
-            kernel.has_facts = False
-
-        runtime._run_responses_turn = run_responses
-        runtime.notify_reflex_fact({"kind": "life", "status": "home_blocked"})
-        runtime.notify_reflex_fact({"status": "completed"})
-        await runtime._reflex_wakeup_task
-        assert len(calls) == 1
-        assert calls[0]["reason"] == "life"
-        kernel.is_running = True
-        runtime.notify_reflex_fact({"status": "completed"})
-        await asyncio.sleep(0)
-        assert len(calls) == 1
-
-    asyncio.run(scenario())
-
-
 def test_native_runtime_emits_at_kernel_start_but_not_for_preparation_abort():
     from minebot.app.runner import AgentTurnOutcome
     from minebot.brain.lifecycle import LifecycleState
@@ -143,6 +109,7 @@ def test_native_runtime_emits_at_kernel_start_but_not_for_preparation_abort():
         runtime.weld_context = SimpleNamespace()
         runtime.tool_facts = {}
         runtime.max_turns = 5
+        runtime.recall = None  # the turn-start recall has nothing to ask here
         prepared = object()
 
         async def read(callback, signals):
@@ -154,12 +121,15 @@ def test_native_runtime_emits_at_kernel_start_but_not_for_preparation_abort():
 
         async def run(*args, **kwargs):
             calls.append(args)
-            return None
+            return ResponsesResult("", None)
 
-        runtime.responses_kernel = SimpleNamespace(has_facts=True, resume=lambda: None, run=run)
+        runtime.responses_kernel = SimpleNamespace(resume=lambda: None, run=run)
         metadata = {"reason": "decision_handback", "detail": {"status": "handoff_requested"}}
         await runtime._run_responses_turn([], body_actions_allowed=True, wake=metadata)
-        assert [r for r in runtime.trace.rows if r["event"] == "agent_wake"] == [{"event": "agent_wake", **metadata}]
+        [wake] = [r for r in runtime.trace.rows if r['event'] == 'agent_wake']
+        [end] = [r for r in runtime.trace.rows if r['event'] == 'turn_completed']
+        assert end['turn_id']
+        assert wake == {'event': 'agent_wake', **metadata, 'turn_id': end['turn_id'], 'caused_by': []}
         prepared = AgentTurnOutcome("waiting", LifecycleState.ACTIVE, None)
         await runtime._run_responses_turn([], body_actions_allowed=True, wake=metadata)
         assert len(calls) == 1

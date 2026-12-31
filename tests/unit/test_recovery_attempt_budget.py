@@ -1,4 +1,5 @@
 from contextlib import closing
+import asyncio
 import sqlite3
 import threading
 from datetime import UTC, datetime, timedelta
@@ -159,6 +160,68 @@ def test_expired_lease_denies_new_work_but_accepts_its_owned_terminal_result(tmp
                 queue.confirm_recovery(first)
         finally:
             queue.close()
+
+
+def test_renewed_owned_intent_is_not_swept_back_into_the_queue(tmp_path):
+    path = tmp_path / "state.sqlite3"
+    scope = RuntimeScope("server", "world", "Bot")
+    with closing(RuntimeStateStore(path)) as store:
+        queue = PersistentWorkIntentQueue(store, scope)
+        try:
+            intent = admitted(queue, label="long-turn")
+            with sqlite3.connect(path) as connection:
+                connection.execute("UPDATE work_intents SET lease_expires_at = ? WHERE intent_id = ?",
+                    ("2000-01-01T00:00:00.000+00:00", intent.intent_id))
+            queue.renew(intent, lease_seconds=60)
+            assert queue.lease_next() is None
+            queue.complete(intent)
+        finally:
+            queue.close()
+
+
+def test_long_reflex_turn_cannot_sweep_and_redeliver_its_own_fact(tmp_path, monkeypatch):
+    from minebot.app.session import AgentSession, SessionStep
+    from minebot.brain.lifecycle import LifecycleState
+
+    instant = datetime(2026, 10, 13, tzinfo=UTC)
+    monkeypatch.setattr("minebot.app.runtime_state._utc_now", lambda: instant.isoformat(timespec="milliseconds"))
+    monkeypatch.setattr("minebot.app.runtime_state._utc_after",
+                        lambda seconds: (instant + timedelta(seconds=seconds)).isoformat(timespec="milliseconds"))
+    monkeypatch.setattr("minebot.app.session.WORK_LEASE_RENEW_INTERVAL_S", 0.001)
+
+    async def scenario(queue):
+        nonlocal instant
+        session = AgentSession(lambda goal: None, work_queue=queue)
+        pending = queue.enqueue(WorkIntentKind.REFLEX_FACT, source="reflex_activity", dedupe_key="fact",
+                                payload={"fact": {"activity_id": "first", "status": "first_fact"}})
+        renewed = asyncio.Event()
+        renew = queue.renew
+
+        def observed_renewal(intent):
+            renew(intent)
+            renewed.set()
+
+        monkeypatch.setattr(queue, "renew", observed_renewal)
+
+        async def turn(intent, *, admission_version):
+            nonlocal instant
+            assert intent.intent_id == pending.intent_id
+            instant += timedelta(seconds=20)
+            await asyncio.wait_for(renewed.wait(), timeout=1)
+            instant += timedelta(seconds=45)
+            queue.enqueue(WorkIntentKind.REFLEX_FACT, source="reflex_activity", dedupe_key="next-fact",
+                          payload={"fact": {"activity_id": "second", "status": "second_fact"}})
+            heard = session._take_arrived_facts()
+            assert len(heard) == 1 and "second_fact" in heard[0]
+            return SessionStep("completed_turn", LifecycleState.IDLE, "done")
+
+        monkeypatch.setattr(session, "_execute_intent", turn)
+        assert (await session.step()).status == "completed_turn"
+        assert queue.get_by_dedupe("fact").state.value == "completed"
+
+    with closing(RuntimeStateStore(tmp_path / "state.sqlite3")) as store:
+        with closing(PersistentWorkIntentQueue(store, RuntimeScope("server", "world", "Bot"))) as queue:
+            asyncio.run(scenario(queue))
 
 
 def test_two_connections_cannot_reserve_the_same_last_recovery_slot(tmp_path):

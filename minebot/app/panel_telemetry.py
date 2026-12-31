@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -33,7 +34,7 @@ class PanelTelemetry:
         self._last_digest: str | None = None
         self._last_emit = 0.0
         self._last_inventory: dict[str, Any] | None = None
-        self._edits_seen: set[tuple[str, int]] = set()
+        self._edits_seen: OrderedDict[tuple[str, int], None] = OrderedDict()
 
     def scoped(self, callback: Callable[..., Any], call_id: str | None) -> Callable[..., Any]:
         """Run ``callback`` with native progress for ``call_id`` routed to the trace."""
@@ -74,7 +75,9 @@ class PanelTelemetry:
             with self._lock:
                 if key in self._edits_seen:
                     continue
-                self._edits_seen.add(key)
+                self._edits_seen[key] = None
+                while len(self._edits_seen) > 2048:
+                    self._edits_seen.popitem(last=False)
             self._emit("world_edit", tool_call_id=call_id, action_id=action_id or None, **edit)
         frame = project_progress(payload)
         inventory = frame.pop("inventory_counts", None)

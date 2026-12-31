@@ -1,7 +1,6 @@
 {
   "scope": "New/old identical-input equivalence, not original raw fact replay",
-  "source": "reflex-stage-20261012d",
-  "old_commit": "ab602a2",
+  "source": "Recorded tool arguments, observations and baseline questions for equal-input compiler checks.",
   "clock_s": 9000.0,
   "cases": [
     {

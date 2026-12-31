@@ -19,12 +19,9 @@ from minebot.app.session import AgentSession, DEFAULT_RUNAWAY_STEP_LIMIT, Sessio
 from minebot.app.resource_runtime import ResourceRuntimeConfig, build_resource_agent_runtime, inventory_count
 from minebot.brain.lifecycle import LifecycleState
 from minebot.contract import Body
-from minebot.game import RconClient, Region, ScarpetBody
+from minebot.game import RconClient, ScarpetBody
 from minebot.game.errors import RconError
 from minebot.game.rcon import RconConfig
-
-
-DEFAULT_REGION = Region("local-agent-console", (-32, 0, -32), (32, 128, 32))
 
 
 def command(rcon: RconClient, command_text: str, delay: float = 0.05) -> str:
@@ -85,7 +82,7 @@ async def run_goal(body: Body, goal_text: str, *, max_turns: int, sdk_max_turns:
             body=body,
             goal_text=goal,
             model_provider=provider,
-            config=ResourceRuntimeConfig(natural_region=DEFAULT_REGION),
+            config=ResourceRuntimeConfig(),
             agent_name="MineBotConsole",
             language=language,
         )

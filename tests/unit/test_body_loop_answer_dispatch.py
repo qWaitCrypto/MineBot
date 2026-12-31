@@ -6,6 +6,10 @@ from types import SimpleNamespace
 import pytest
 
 from minebot.app.body_loop import BodyLoop
+from tests.unit.frame_answers import answering
+
+# Waits on an effect (a frame asked, a monitor ended) end when it happens; this only bounds a hang.
+GUARD_S = 10.0
 
 
 def setup_loop():
@@ -38,7 +42,8 @@ def setup_loop():
     ('eat', 'consume_item', {'item': 'apple'}),
     ('move_away', 'move_away', {'danger_pos': [11.0, 64.0, 0.0]}),
 ])
-def test_running_action_uses_the_full_asked_frame_even_when_native_target_changes(choice, tool, expected):
+@pytest.mark.parametrize("replace_entities", [False, True])
+def test_running_action_keeps_unaffected_bindings_and_never_retargets(choice, tool, expected, replace_entities):
     async def run():
         loop, native, record, events = setup_loop()
         finish = asyncio.Event()
@@ -49,20 +54,33 @@ def test_running_action_uses_the_full_asked_frame_even_when_native_target_change
         async def judge(call_id, target, params, frame, idle_s, **kwargs):
             assert choice in kwargs['options']
             assert frame['facts']['life_profile']['home']['pos'] == [0, 64, 0]
-            # An updated native sample does not retarget the earlier answer.
-            native['facts']['nearby_entities'] = [
-                {'type': 'player', 'name': 'Other', 'id': 'player-2', 'pos': [90, 64, 0]}]
+            # A sparse sample leaves the observed targets intact. An explicit
+            # replacement invalidates only actions bound to the vanished entities.
+            if replace_entities:
+                native['facts']['nearby_entities'] = [
+                    {'type': 'player', 'name': 'Other', 'id': 'player-2', 'pos': [90, 64, 0]}]
             return choice
 
         async def handoff(*args, **kwargs):
             record['cancel_requested'] = True
 
-        loop.judge = judge
+        def observe(event, **data):
+            events.append((event, data))
+            if event == 'call_supervision_answer_discarded':
+                finish.set()
+
+        loop.runtime.trace.emit = observe
+        loop.judge = answering(judge)
         loop._handoff = handoff
         try:
             await asyncio.wait_for(loop._monitor(record, SimpleNamespace(name='follow_entity'),
-                                                record['params'], wake, worker), .5)
-            selected, action = loop._protective_redirect
+                                                record['params'], wake, worker), GUARD_S)
+            if replace_entities and choice == 'move_away':
+                assert not record['cancel_requested'] and loop._protective_redirect is None
+                assert any(event == 'call_supervision_answer_discarded' and data['reason'] == 'binding_changed'
+                           and data['choice'] == choice for event, data in events)
+                return
+            selected, action = loop._protective_redirect.choice, loop._protective_redirect.bound_act
             assert selected == choice and action[0] == tool
             assert all(action[1][key] == value for key, value in expected.items())
             assert not any(event == 'call_supervision_default_unknown' for event, _ in events)
@@ -88,11 +106,11 @@ def test_tool_terminal_discards_a_running_stop_answer_without_handoff():
         async def handoff(*args, **kwargs):
             handoffs.append(True)
 
-        loop.judge = judge
+        loop.judge = answering(judge)
         loop._handoff = handoff
         try:
             await asyncio.wait_for(loop._monitor(record, SimpleNamespace(name='follow_entity'),
-                                                record['params'], wake, worker), .5)
+                                                record['params'], wake, worker), GUARD_S)
             assert handoffs == [] and record['cancel_requested'] is False
             assert any(event == 'call_supervision_answer_discarded' for event, _ in events)
         finally:
@@ -116,11 +134,11 @@ def test_tool_terminal_cancels_pending_running_question_without_waiting_for_serv
             finally:
                 cancelled.set()
 
-        loop.judge = judge
+        loop.judge = answering(judge)
         job = asyncio.create_task(loop._monitor(record, SimpleNamespace(name='follow_entity'),
                                                 record['params'], wake, worker))
         try:
-            await asyncio.wait_for(entered.wait(), .5)
+            await asyncio.wait_for(entered.wait(), GUARD_S)
             finish.set()
             await asyncio.wait_for(job, .2)
             assert cancelled.is_set()

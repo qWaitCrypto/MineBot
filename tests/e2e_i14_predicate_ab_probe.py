@@ -1,18 +1,10 @@
 #!/usr/bin/env python3
-"""Read-only A/B falsification for the I14 navigation_lava_unsafe change.
+"""Compare two lava avoidance predicates on the same cells without editing the world.
 
-For every cell in a volume around the frontier where run ag-20260723-060009
-stalled, evaluate the OLD predicate (lava_near_pos(feet) || is_lava_at(head))
-and the NEW I14 predicate (adds: any LIQUID feet/head with lava in the
-head-layer neighborhood -> unsafe).  Report only DISAGREEMENTS and classify
-each by whether the rejected cell is genuine lava or water.
-
-If every disagreement is genuine lava, I14 did not over-tighten this terrain
-and the stall is a routing/recovery gap, not the predicate.  If NEW rejects
-water cells the OLD predicate allowed, I14 pruned necessary swim edges.
-
-This is a bounded read-only probe; it mutates nothing and is not a gate run.
-"""
+The baseline checks nearby lava at foot level and lava at head level.
+The stricter predicate also checks for lava around the head when either
+cell contains liquid. Classify disagreements by fluid so a rejected water
+cell can be checked as a possible swim route."""
 
 from __future__ import annotations
 

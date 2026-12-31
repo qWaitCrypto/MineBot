@@ -1,6 +1,7 @@
 """Terminal arbitration/cancellation through the Body's lifecycle, not model acceptance."""
 import asyncio
 import copy
+import json
 import time
 from types import SimpleNamespace
 
@@ -8,7 +9,8 @@ from minebot.app.body_loop import BodyLoop
 from minebot.app import reflex_question as rq
 from minebot.app.decision_client import DecisionAnswer
 from minebot.contract import Event
-from minebot.game.governance import GovernancePolicy
+from minebot.game.own_blocks import OwnBlocks
+from tests.unit.frame_answers import answering
 
 
 def owner():
@@ -47,10 +49,7 @@ def test_direct_plan_and_protective_terminals_use_one_consumer():
             return 'next_step' if kwargs['purpose'] != 'default_result_frame' else 'resume'
 
         loop._serve_terminal_question = serve
-        loop.judge = judge
-        # These are result facts, so the existing result slot prevents idle
-        # work throughout dispatch. No second Body claim or state lock exists.
-        loop._result_pending['direct'] = {}
+        loop.judge = answering(judge)
         record = {'call_id': 'direct', 'tool': 'move_to', 'params': {}, 'questions': 0,
                   'supervision_context': {'intent': 'Reach the point'}}
         protective = {**record, 'call_id': 'suspended'}
@@ -62,7 +61,7 @@ def test_direct_plan_and_protective_terminals_use_one_consumer():
                 decision_context={'tool_result': {'success': True}, 'body_state': {}},
             )),
             asyncio.create_task(loop._after_default_action(
-                protective, ('go_to_surface', {}), {'success': True}, 'surface')),
+                protective, ('go_to_surface', {}), {'success': True}, 'surface', episode=True)),
         ]
         try:
             await asyncio.wait_for(entered.wait(), 1)
@@ -82,7 +81,7 @@ def test_direct_plan_and_protective_terminals_use_one_consumer():
     asyncio.run(run())
 
 
-def test_original_deadline_cancels_inflight_terminal_and_releases_result_slot():
+def test_original_deadline_cancels_inflight_terminal():
     async def run():
         loop, _, _ = owner()
         cancelled = asyncio.Event()
@@ -93,18 +92,17 @@ def test_original_deadline_cancels_inflight_terminal_and_releases_result_slot():
             finally:
                 cancelled.set()
 
-        loop.judge = judge
+        loop.judge = answering(judge)
         started = time.monotonic()
         record = {'call_id': 'original', 'tool': 'move_to', 'params': {},
                   'started_at': started, 'timeout_s': .05, 'questions': 0,
                   'supervision_context': {'intent': 'Reach the point'}}
         try:
             result = await asyncio.wait_for(loop._after_default_action(
-                record, ('go_to_surface', {}), {'success': True}, 'surface'), .5)
+                record, ('go_to_surface', {}), {'success': True}, 'surface', episode=True), .5)
             assert result == 'unknown'
             await asyncio.wait_for(cancelled.wait(), .2)
             assert time.monotonic() - started < .4
-            assert not loop._result_pending
         finally:
             await loop.stop()
     asyncio.run(run())
@@ -128,7 +126,7 @@ def test_death_during_terminal_request_is_consumed_without_waiting_for_decision(
 
         runtime.cancel_active_execution_with_facts = stop_body
         runtime.notify_body_lifecycle_event = notifications.append
-        loop.judge = judge
+        loop.judge = answering(judge)
         job = asyncio.create_task(loop.decide_plan_result(
             call_id='original', tool=SimpleNamespace(name='move_to'), params={},
             plan_context={'intent': 'Reach the point'},
@@ -153,8 +151,10 @@ def test_plan_frame_after_decision_uses_a_bed_reports_the_use_and_drops_the_expl
     async def run():
         loop, runtime, _ = owner()
         dimension = "minecraft:the_end"
-        policy = runtime.governance_policy = GovernancePolicy(dimension=lambda: dimension)
-        policy.record_bot_placement((0, 68, 0), "white_bed", "place", "Bot")
+        own_blocks = runtime.own_blocks = OwnBlocks(dimension=lambda: dimension)
+        loop.current_life_profile = lambda: {"rules": [{"when": "placed", "then": "consider use",
+                                                        "offer": "use_owned_bed"}]}
+        own_blocks.record_bot_placement((0, 68, 0), "white_bed", "place", "Bot")
         facts = {"dimension": dimension, "position": [0.5, 68, 1.5], "health": 20,
                  "entities": [{"type": "ender_dragon", "hostile": True, "dist": 5}]}
         # The historical receipt also populated the life-local fallback.
@@ -169,6 +169,8 @@ def test_plan_frame_after_decision_uses_a_bed_reports_the_use_and_drops_the_expl
         requests, compiled = [], []
 
         async def ask(request, **kwargs):
+            if request["state"].get("agent_intent") != "Place a bed":
+                return DecisionAnswer("stay", {"answers": {"q": {"choice": "stay"}}}, .001, 0)
             requests.append(copy.deepcopy(request))
             choice = "use_bed_0_68_0" if len(requests) == 1 else "next_step"
             return DecisionAnswer(choice, {"answers": {"q": {"choice": choice}}}, .001, len(requests))
@@ -195,7 +197,8 @@ def test_plan_frame_after_decision_uses_a_bed_reports_the_use_and_drops_the_expl
             options = {**rq.end_bed_options(current), "next_step": "Continue the plan", "call_agent": "Ask the Agent"}
             question = {"state": rq.frame_state(goal="", intent="Place a bed", tool="place_block",
                                                 params=params, facts=current, running=False, result=placed),
-                        "questions": rq.frame_questions(options)}
+                        "questions": {"q": {"type": "choice", "instructions": "Choose how the plan goes on.",
+                                              "criteria": options}}}
             compiled.append(copy.deepcopy(question))
             return question
 
@@ -215,29 +218,17 @@ def test_plan_frame_after_decision_uses_a_bed_reports_the_use_and_drops_the_expl
             first, after = requests
             assert "use_bed_0_68_0" in first["questions"]["q"]["criteria"]
             assert "use_bed_0_68_0" not in after["questions"]["q"]["criteria"]
-            assert not policy.bot_placements
+            assert not own_blocks.bot_placements
             assert "use_on_block(" in after["state"]["finished_call"]
             assert "has ended normally" in after["state"]["finished_call"]
             assert "place_block(" in after["state"]["original_call_result"]
             # Decorating the outgoing frame must not rewrite the plan's saved question.
             assert "place_block(" in compiled[-1]["state"]["finished_call"]
             # Idle frames carry no old result as news.
-            assert "finished_call" not in loop._idle_question(facts, {"stay": "Stay"})["state"]
+            assert "finished_call" not in json.dumps(loop._idle_frame(facts, {"stay": "Stay"}).request)
         finally:
             await loop.stop()
     asyncio.run(run())
-
-
-def test_running_work_reflex_and_life_frames_keep_the_latest_finished_result():
-    loop, _, _ = owner()
-    loop.observe_call_result("use_on_block", {"pos": [0, 68, 0]},
-                             {"success": False, "reason": "targeted_use_unverified"})
-    for context in ({"intent": "Travel"}, {"is_reflex_action": True}, {"is_life_action": True}):
-        request = loop._question("move", SimpleNamespace(name="move_to"), {}, {"facts": {}},
-                                 idle_s=0, purpose="running_frame", supervision_context=context,
-                                 options={"keep_going": "Continue", "call_agent": "Ask the Agent"})
-        assert "use_on_block(" in request["state"]["finished_call"]
-        assert "targeted_use_unverified" in request["state"]["finished_call"]
 
 
 def test_receiving_an_older_worker_result_does_not_overwrite_a_later_completion():

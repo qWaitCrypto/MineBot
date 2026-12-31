@@ -1,9 +1,10 @@
-"""Pro plan P7: protection chosen while a result is judged really runs."""
+"""Protection can act while a result is under review."""
 import asyncio
 import time
 from types import SimpleNamespace
 
 from minebot.app.body_loop import BodyLoop
+from tests.unit.frame_answers import answering
 
 ZOMBIE = {"id": "z1", "name": "Zombie", "hostile": True, "dist": 4.0, "pos": [14.0, 64.0, 10.0]}
 AT_TERMINAL = {"position": [10.5, 64.0, 10.5], "start_position": [0.5, 64.0, 0.5],
@@ -46,13 +47,13 @@ def _loop(body_now, answers, *, timeout_s=None):
         calls["asked"].append((purpose, dict(options or {}), dict(execution["facts"])))
         return answers.pop(0)
 
-    async def protect(choice, action, record=None, *, call_id=None):
-        calls["protections"].append((choice, action))
+    async def protect(chosen, record=None, *, call_id=None):
+        calls["protections"].append((chosen.choice, chosen.bound_act))
         outcome = {"success": True, "reason": "moved_away"}
-        record["protective_result"], record["protective_action"] = outcome, (choice, action)
-        return choice, action, outcome, "reflex-default-1"
+        record["protective_result"], record["protective_action"] = outcome, (chosen.choice, chosen.bound_act)
+        return chosen, outcome, "reflex-default-1"
 
-    loop._judge_terminal_frame = judge
+    loop._judge_terminal_frame = answering(judge)
     loop._execute_protection = protect
     record = {"call_id": "direct", "tool": "move_to", "params": {"pos": [10, 64, 10]}, "questions": 0,
               "unknown_answers": 0, "started_at": time.monotonic(),
@@ -80,7 +81,7 @@ def test_protection_chosen_in_a_result_question_runs_and_the_same_result_is_judg
     assert [name for name, _ in calls["protections"]] == ["move_away"]
     tool, arguments = calls["protections"][0][1]
     assert tool == "move_away" and arguments["danger_pos"] == ZOMBIE["pos"]
-    assert calls["stops"][0][1] == {"cancel_reflex": False, "invalidate_generation": False}
+    assert calls["stops"][0][1] == {"cancel_reflex": False, "invalidate_generation": False, "claim_id": None}
     assert [purpose for purpose, _, _ in calls["asked"]] == ["result_frame", "result_frame"]
     # Judged again, not run again: one history entry, the call's own result kept.
     assert choice == "step_done" and record["history_total"] == 1
@@ -110,59 +111,46 @@ def test_a_failed_read_leaves_the_call_facts_not_the_cached_state():
     assert "move_away" not in calls["asked"][0][1]
 
 
-# -- plan calls ---------------------------------------------------------------
+def test_a_protection_that_failed_on_an_unchanged_body_is_not_offered_again_in_the_same_question():
+    # An empty bucket aimed at seagrass (a water source the bucket cannot
+    # take) changed nothing; asked again, the result question offered the
+    # same scoop and it was chosen and failed again and again.
+    water = {**AT_TERMINAL, "inventory": {"bucket": 1, "oak_log": 4}, "selected_item": "bucket",
+             "water_source_in_reach": [11, 63, 11]}
+    loop, record, calls = _loop(water, [])
 
-from minebot.app.work_runtime import WorkPlanExecutor  # noqa: E402
+    async def judge(call_id, tool, params, execution, idle_s, *, purpose, options=None, **kwargs):
+        calls["asked"].append((purpose, dict(options or {}), dict(execution["facts"])))
+        return "scoop_water" if "scoop_water" in (options or {}) and len(calls["asked"]) < 10 else "next_step"
 
-PLAN = {"language": "minebot-work/0.2", "goal": "get logs", "timeout_s": 60,
-        "work": {"kind": "call", "id": "logs", "tool": "collect_resource",
-                 "intent": "Have four oak logs", "arguments": {"name": "oak_log", "count": 4}}}
+    async def run_tool(tool, execute, default_tool, params, weld, *, tool_call_id, claim_holder, supervision_context):
+        calls["protections"].append((supervision_context["reflex_action_choice"], (tool.name, params)))
+        ended = {"success": False, "reason": "nothing_changed"}
+        loop.note_attempt((tool.name, dict(params)), water, ended)  # as the Body gateway does for every call
+        return ended
 
-
-def _plan(answers):
-    loop, _, calls = _loop({**AT_TERMINAL, "nearby_entities": [ZOMBIE]}, answers)
-    questions = []
-    judge = loop._judge_terminal_frame
-
-    async def recording(*args, **kwargs):
-        questions.append(kwargs.get("question"))
-        return await judge(*args, **kwargs)
-
-    loop._judge_terminal_frame = recording
-    runs = []
-
-    async def call(name, arguments, *, call_id, timeout_s):
-        runs.append(call_id)
-        return {"success": True, "reason": "collected"}
-
-    async def state():
-        return dict(AT_TERMINAL)  # the plan's own read carries no entities
-
-    executor = WorkPlanExecutor(PLAN, call=call, state=state, result_judge=loop.decide_plan_result)
-    return loop, executor, calls, questions, runs
+    loop._judge_terminal_frame = answering(judge)
+    del loop._execute_protection  # the real one, around the Body's run_tool
+    loop.runtime.run_tool = run_tool
+    choice = asyncio.run(loop._decide_result(record, SimpleNamespace(name="move_to"), record["params"], RESULT))
+    assert [name for name, _ in calls["protections"]] == ["scoop_water"]
+    assert "scoop_water" in calls["asked"][0][1] and "scoop_water" not in calls["asked"][1][1]
+    assert choice == "step_done"
 
 
-def test_a_plan_result_question_asks_about_danger_on_a_fresh_read_and_protection_runs():
-    loop, executor, calls, questions, runs = _plan(["move_away", "next_step"])
-    outcome = asyncio.run(executor.run())
-    assert outcome.status == "completed" and runs == ["logs"]  # judged again, not collected again
-    first = questions[0]["questions"]
-    assert "d" in first and "move_away" in first["p"]["criteria"]
-    assert [name for name, _ in calls["protections"]] == ["move_away"]
-    assert calls["stops"][0][1] == {"cancel_reflex": False, "invalidate_generation": False}
-    assert [purpose for purpose, _, _ in calls["asked"]] == ["plan_result_frame", "plan_result_frame"]
-
-
-def test_a_plan_handed_back_after_protection_says_what_was_done():
-    loop, executor, calls, questions, runs = _plan(["move_away", "call_agent"])
-    outcome = asyncio.run(executor.run())
-    assert outcome.status == "needs_agent"
-    facts = executor.records["logs"].needs_agent["facts"]
-    assert facts["protection"]["tool"] == "move_away" and facts["protection"]["then"] == "judge_again"
-
-
-def test_without_a_body_loop_the_plan_does_not_offer_protection_it_cannot_run():
-    executor = WorkPlanExecutor(PLAN, call=None)
-    options = executor._call_options(PLAN["work"], facts={**AT_TERMINAL, "nearby_entities": [ZOMBIE]},
-                                     result={"success": True})
-    assert "move_away" not in options
+def test_a_protection_stopped_from_outside_or_on_a_changed_body_is_offered_again():
+    water = {**AT_TERMINAL, "inventory": {"bucket": 1, "oak_log": 4}, "selected_item": "bucket",
+             "water_source_in_reach": [11, 63, 11]}
+    loop = _loop(water, [])[0]
+    action = ("__reflex_use_item", {"item": "bucket", "look_at": [11.5, 63.4, 11.5]})
+    offered = {"scoop_water": "Fill the bucket.", "next_step": "Go on."}
+    loop._latest_facts = water
+    for ended in ({"success": False, "reason": "preempted"}, {"success": True, "reason": "interaction_applied"}):
+        loop.note_attempt(action, water, ended)
+        assert "scoop_water" in loop._without_failed_repeat(water, dict(offered), frame="result")
+    loop.note_attempt(action, water, {"success": False, "reason": "nothing_changed"})
+    assert "scoop_water" not in loop._without_failed_repeat(water, dict(offered), frame="result")
+    moved = {**water, "position": [12.5, 64.0, 10.5]}
+    assert "scoop_water" in loop._without_failed_repeat(moved, dict(offered), frame="result")
+    hurt = {**water, "health": 14}
+    assert "scoop_water" in loop._without_failed_repeat(hurt, dict(offered), frame="result")

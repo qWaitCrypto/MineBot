@@ -2,8 +2,8 @@
 
 A provider's cache hit can only be as long as the repeated prefix. Without this
 record a low hit rate could be our request changing early or the provider not
-caching a prefix we repeated, and the villa run of 2026-10-16 (21.8% hits,
-exactly the tools and instructions every time) could not tell which.
+caching a prefix we repeated, and a long run with a low hit rate (exactly
+the tools and instructions every time) could not tell which.
 """
 
 from __future__ import annotations

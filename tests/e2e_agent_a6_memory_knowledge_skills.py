@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real-model A6 gate for scoped Memory, Wiki knowledge, and Skills."""
+"""Exercise scoped memory, wiki knowledge and skills with a live model."""
 
 from __future__ import annotations
 
@@ -22,13 +22,11 @@ from minebot.app.skills import SkillCatalog, SkillWorkspace  # noqa: E402
 from minebot.app.tasks import TaskWorkspace  # noqa: E402
 from minebot.app.wiki import WikiKnowledge  # noqa: E402
 from minebot.contract import BodyState, PerceptionResult, Result  # noqa: E402
-from minebot.contract import Region  # noqa: E402
 
 
 SKIP_EXIT_CODE = 77
 SUBJECT_KEY = "gate:a6-live-route"
 LEARNED_SKILL_NAME = "verify-east-ridge-memory"
-REGION = Region("a6-live-gate", (-64, -64, -64), (64, 320, 64))
 
 
 class ReadOnlyBody:
@@ -82,7 +80,6 @@ def _build_runtime(store, scope, provider, *, goal_text, trace):
         goal_text=goal_text,
         model_provider=provider,
         config=Phase1RuntimeConfig(
-            natural_region=REGION,
             task_workspace=tasks,
             observation_archive=archive,
             memory_workspace=memory,

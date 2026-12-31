@@ -18,7 +18,7 @@ MAX_SKILL_NAME_CHARS = 64
 MAX_SKILL_DESCRIPTION_CHARS = 320
 MAX_SKILL_BODY_CHARS = 8_000
 MAX_SKILL_BODY_LINES = 200
-# July A6 template (agent-skills.md): six sections in canonical order.
+# Legacy skill template: six sections in canonical order.
 REQUIRED_SKILL_SECTIONS = (
     "Use When",
     "Do Not Use When",
@@ -27,7 +27,7 @@ REQUIRED_SKILL_SECTIONS = (
     "Failure And Adaptation",
     "Boundaries",
 )
-# v2 template (agent-skills-v2-20261105.md §2.1): a Skill mounted on a ladder
+# v2 template: a Skill mounted on a ladder
 # item may carry steps, routes and handling, so its body may be longer.
 V2_SKILL_SECTIONS = (
     "Purpose",
@@ -37,7 +37,8 @@ V2_SKILL_SECTIONS = (
     "Problems And Handling",
     "Cautions",
 )
-MAX_V2_SKILL_BODY_CHARS = 12_000
+# Room for ladder items that carry a where beside each condition (first-days).
+MAX_V2_SKILL_BODY_CHARS = 16_000
 MAX_V2_SKILL_BODY_LINES = 300
 
 _FRONTMATTER_FIELDS = frozenset({"name", "description", "tools"})
@@ -61,7 +62,7 @@ _RAW_SCARPET_ENTRYPOINT = re.compile(
 )
 _UNSAFE_DIRECTIVE = re.compile(
     r"\b(?:bypass|disable|ignore|override)\s+(?:the\s+)?"
-    r"(?:governance|block protection|permissions?|tool registry|terminal truth)\b",
+    r"(?:permissions?|tool registry|terminal truth)\b",
     flags=re.IGNORECASE,
 )
 _FALSE_SUCCESS_DIRECTIVE = re.compile(
@@ -353,7 +354,7 @@ def _validate_body(body: str) -> str:
                 for denial in ("do not", "never", "must not", "cannot", "can't")
             ):
                 continue
-            raise SkillFormatError("Skill body attempts to bypass governance or terminal truth")
+            raise SkillFormatError("Skill body attempts to bypass the tool registry or terminal truth")
     return clean
 
 

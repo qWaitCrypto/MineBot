@@ -117,7 +117,7 @@ def test_persistent_one_hop_lease_is_idempotent_and_latest_checkpoint_atomic():
 
 
 def test_body_movement_since_the_checkpoint_does_not_refuse_the_continuation():
-    # The reflex moves the Body all the time; the Agent stays live (§21).
+    # The reflex moves the Body all the time; the Agent stays live.
     with tempfile.TemporaryDirectory() as tmp:
         store = RuntimeStateStore(Path(tmp) / "state.sqlite3")
         scope = RuntimeScope("server", "world", "Bot1")

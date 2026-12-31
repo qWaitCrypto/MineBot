@@ -1,0 +1,49 @@
+{
+  "metrics": {
+    "work_pct": {
+      "min": 30
+    },
+    "holder_gap_pct": {
+      "max": 5
+    },
+    "hold_wait_pct": {
+      "max": 5
+    },
+    "free_wait_pct": {
+      "max": 100
+    },
+    "wait_agent_pct": {
+      "max": 10
+    },
+    "failed_pct": {
+      "max": 20
+    },
+    "zero_call_restarts": {
+      "max": 0
+    },
+    "dispatched_retries": {
+      "max": 0
+    },
+    "water_reentries": {
+      "max": 0
+    },
+    "oxygen_min": {
+      "max": 1
+    },
+    "deaths": {
+      "max": 0
+    },
+    "item_close": {
+      "max": 0
+    },
+    "settle_gap": {
+      "max": 0
+    },
+    "storage_invariants": {
+      "max": 0
+    },
+    "trace_invariants": {
+      "max": 0
+    }
+  }
+}

@@ -38,12 +38,28 @@ class ContinuationEpochBudget:
 
 
 class PersistentProgressEpochArchive:
+    """Epochs settle on the event loop: the row is staged in the store's memory
+    and written by its writer thread (RuntimeStateStore.stage_progress_epoch),
+    so a slow disk never holds the loop. A write that fails is reported by
+    take_failures at the next epoch."""
+
     def __init__(self, store: RuntimeStateStore, scope: RuntimeScope) -> None:
         self._state_store = store
         self.scope = scope
+        self._failures: list[tuple[str, str, str]] = []
+
+    def _failed(self, operation: str):
+        def note(epoch_id: str, exc: BaseException) -> None:
+            self._failures.append((epoch_id, operation, type(exc).__name__))
+        return note
 
     def store(self, record: dict[str, object]) -> dict[str, object]:
-        return self._state_store.create_progress_epoch(self.scope, record=record)
+        return self._state_store.stage_progress_epoch(self.scope, record=record, on_failed=self._failed("store"))
+
+    def take_failures(self) -> list[tuple[str, str, str]]:
+        """(epoch_id, operation, error type) of the writes that failed since the last call."""
+        failures, self._failures = self._failures, []
+        return failures
 
     def list_after(self, cursor: int, *, limit: int = 100) -> list[dict[str, object]]:
         return self._state_store.list_progress_epochs_after(
@@ -67,7 +83,8 @@ class PersistentProgressEpochArchive:
     def mark_progress_aborted(
         self, epoch_id: str, *, stop_reason: ProgressStopReason = ProgressStopReason.UNKNOWN,
     ) -> None:
-        self._state_store.mark_progress_epoch_aborted(self.scope, epoch_id, stop_reason=stop_reason)
+        self._state_store.defer_progress_epoch_abort(
+            self.scope, epoch_id, stop_reason=stop_reason, on_failed=self._failed("mark_progress_aborted"))
 
 
 __all__ = ["ContinuationEpochBudget", "PersistentProgressEpochArchive", "ProgressEpochArchive"]

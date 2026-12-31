@@ -1,0 +1,284 @@
+{
+ "mentions": {
+  "minebot/app/act_frame.py": {
+   "fire": 1,
+   "lava": 5
+  },
+  "minebot/app/body_capability_tools.py": {
+   "fire": 2
+  },
+  "minebot/app/body_events.py": {
+   "fire": 1,
+   "lava": 1
+  },
+  "minebot/app/body_loop.py": {
+   "creeper": 6,
+   "fire": 5,
+   "lava": 2
+  },
+  "minebot/app/body_program.py": {
+   "fire": 2,
+   "lava": 2
+  },
+  "minebot/app/client_body_tools.py": {
+   "breath": 3,
+   "lava": 1
+  },
+  "minebot/app/construction_facts.py": {
+   "lava": 1
+  },
+  "minebot/app/direct_call_supervision.py": {
+   "fire": 3,
+   "lava": 1
+  },
+  "minebot/app/execution_snapshot.py": {
+   "fire": 1,
+   "lava": 1
+  },
+  "minebot/app/fact_view.py": {
+   "fire": 1,
+   "lava": 2
+  },
+  "minebot/app/life_profile.py": {
+   "blaze": 1,
+   "creeper": 1,
+   "drowned": 1,
+   "enderman": 2,
+   "ghast": 1,
+   "guardian": 1,
+   "hoglin": 1,
+   "phantom": 1,
+   "piglin": 1,
+   "pillager": 1,
+   "shulker": 1,
+   "skeleton": 1,
+   "slime": 1,
+   "spider": 1,
+   "witch": 1,
+   "zombie": 2
+  },
+  "minebot/app/phase1_runtime.py": {
+   "fire": 2,
+   "lava": 2
+  },
+  "minebot/app/posture.py": {
+   "creeper": 1
+  },
+  "minebot/app/real_server_session.py": {
+   "wither_rose": 1,
+   "zombie": 2
+  },
+  "minebot/app/reflex_question.py": {
+   "creeper": 10,
+   "end_crystal": 12,
+   "ender_dragon": 11,
+   "enderman": 4,
+   "fire": 12,
+   "lava": 7,
+   "magma_cube": 1,
+   "piglin": 1,
+   "spider": 2
+  },
+  "minebot/app/runner.py": {
+   "campfire": 1,
+   "fire": 4,
+   "lava": 2
+  },
+  "minebot/app/standing_orders.py": {
+   "fire": 1
+  },
+  "minebot/app/work_record.py": {
+   "fire": 1,
+   "lava": 1
+  },
+  "minebot/app/world_record.py": {
+   "lava": 2
+  },
+  "minebot/body/block_work.py": {
+   "lava": 3
+  },
+  "minebot/body/combat.py": {
+   "creeper": 1
+  },
+  "minebot/body/furnace.py": {
+   "cactus": 1
+  },
+  "minebot/body/inventory.py": {
+   "powder_snow": 1
+  },
+  "minebot/body/navigation.py": {
+   "area_effect_cloud": 1,
+   "cactus": 1,
+   "campfire": 1,
+   "cloud": 3,
+   "fire": 2,
+   "lava": 2,
+   "magma_block": 1,
+   "powder_snow": 1,
+   "soul_fire": 1,
+   "sweet_berry_bush": 1,
+   "wither_rose": 1
+  },
+  "minebot/body/objective_navigation.py": {
+   "fire": 1,
+   "lava": 1
+  },
+  "minebot/body/use.py": {
+   "fire": 13,
+   "lava": 1
+  },
+  "minebot/brain/composition.py": {
+   "powder_snow": 1
+  },
+  "minebot/brain/context_compiler.py": {
+   "end_crystal": 4,
+   "fire": 1
+  },
+  "minebot/brain/obsidian.py": {
+   "lava": 9
+  },
+  "minebot/brain/registry.py": {
+   "fire": 1
+  },
+  "minebot/contract/effects.py": {
+   "wither": 2
+  },
+  "minebot/contract/food.py": {
+   "spider": 1,
+   "sweet_berry_bush": 1,
+   "zombie": 1
+  },
+  "minebot/contract/messages.py": {
+   "fire": 4
+  },
+  "minebot/contract/places.py": {
+   "cactus": 1,
+   "campfire": 1,
+   "fire": 1,
+   "lava": 1,
+   "magma_block": 1,
+   "powder_snow": 1,
+   "soul_fire": 1,
+   "sweet_berry_bush": 1,
+   "wither_rose": 1
+  },
+  "minebot/game/action_reconciliation.py": {
+   "fire": 3
+  },
+  "minebot/game/real_client_body.py": {
+   "breath": 1,
+   "fire": 2,
+   "lava": 2
+  },
+  "minebot/spatial_sense.py": {
+   "lava": 4
+  },
+  "minecraft/client/body/src/main/java/dev/minebot/client/body/AirProgress.java": {
+   "breath": 1
+  },
+  "minecraft/client/body/src/main/java/dev/minebot/client/body/LookCapture.java": {
+   "blaze": 1
+  },
+  "minecraft/client/body/src/main/java/dev/minebot/client/body/MeleeOrder.java": {
+   "creeper": 5
+  },
+  "minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java": {
+   "area_effect_cloud": 5,
+   "breath": 7,
+   "cloud": 16,
+   "ender_dragon": 26,
+   "enderman": 2,
+   "fire": 4,
+   "lava": 60,
+   "wither": 1
+  },
+  "minecraft/client/body/src/main/java/dev/minebot/client/body/SpatialSense.java": {
+   "lava": 2
+  },
+  "minecraft/client/body/src/main/java/dev/minebot/client/body/SurfaceSwimProgress.java": {
+   "lava": 2
+  },
+  "minecraft/client/body/src/main/java/dev/minebot/client/body/WaterNavigation.java": {
+   "breath": 6,
+   "lava": 15
+  },
+  "minecraft/client/body/src/main/java/dev/minebot/client/body/mixin/ObserverMouseMixin.java": {
+   "blaze": 2
+  }
+ },
+ "sites": {
+  "minebot/app/act_frame.py": {
+   "fire": 1,
+   "lava": 3
+  },
+  "minebot/app/body_loop.py": {
+   "fire": 2,
+   "lava": 1
+  },
+  "minebot/app/client_body_tools.py": {
+   "breath": 1
+  },
+  "minebot/app/direct_call_supervision.py": {
+   "fire": 2,
+   "lava": 1
+  },
+  "minebot/app/phase1_runtime.py": {
+   "lava": 1
+  },
+  "minebot/app/reflex_question.py": {
+   "creeper": 3,
+   "end_crystal": 5,
+   "ender_dragon": 4,
+   "enderman": 2,
+   "fire": 3,
+   "lava": 2
+  },
+  "minebot/app/runner.py": {
+   "fire": 1,
+   "lava": 1
+  },
+  "minebot/app/world_record.py": {
+   "lava": 1
+  },
+  "minebot/body/block_work.py": {
+   "lava": 1
+  },
+  "minebot/body/combat.py": {
+   "creeper": 1
+  },
+  "minebot/body/navigation.py": {
+   "area_effect_cloud": 1
+  },
+  "minebot/body/use.py": {
+   "fire": 6
+  },
+  "minebot/brain/context_compiler.py": {
+   "end_crystal": 1
+  },
+  "minebot/game/action_reconciliation.py": {
+   "fire": 1
+  },
+  "minebot/spatial_sense.py": {
+   "lava": 1
+  },
+  "minecraft/client/body/src/main/java/dev/minebot/client/body/MeleeOrder.java": {
+   "creeper": 2
+  },
+  "minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java": {
+   "area_effect_cloud": 1,
+   "breath": 3,
+   "cloud": 2,
+   "ender_dragon": 10,
+   "enderman": 1,
+   "fire": 1,
+   "lava": 22
+  },
+  "minecraft/client/body/src/main/java/dev/minebot/client/body/SpatialSense.java": {
+   "lava": 1
+  },
+  "minecraft/client/body/src/main/java/dev/minebot/client/body/WaterNavigation.java": {
+   "breath": 1,
+   "lava": 1
+  }
+ }
+}

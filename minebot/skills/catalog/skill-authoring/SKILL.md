@@ -23,16 +23,15 @@ uncertain hypothesis, or knowledge better stored as Memory or read from Wiki.
 
 ## Method
 
-1. Inspect the catalog and read related Skills before drafting a change.
-2. Identify the repeated evidence and state what generalizes beyond one task.
-3. Choose create, update, merge into an existing Skill, or retire. Built-ins are
-   immutable; fork one under a distinct name when adaptation is warranted.
-4. Write concise selection guidance, negative triggers, a bounded method,
-   authoritative success evidence, adaptations, and explicit boundaries.
-5. Reference only shared registered tools. Skills advise tool use; they never
-   alter the shared tool pool or own execution.
-6. Commit with evidence handles and a concrete change reason, then read the
-   stored revision and digest to verify what became durable.
+Recurring evidence and related catalog entries help distinguish a reusable
+method from a local observation. A draft can explain when the method pays off,
+which results confirm it, and how a change in facts affects its use. A merge
+preserves the useful differences between related methods. Built-ins are
+immutable and can be adapted under a distinct name.
+
+A durable change carries evidence handles and a concrete reason. The stored
+revision and digest identify the resulting text. Registered tools are the
+available capabilities, and a Skill contributes guidance about them.
 
 ## Evidence Of Success
 
@@ -48,6 +47,5 @@ write Memory instead or make no durable change.
 
 ## Boundaries
 
-Skills cannot execute code, issue server commands, grant permissions, hide
-tools, control the Body, own continuation, bypass governance, or replace live
-world truth.
+Skills cannot execute code, issue server commands, hide tools, control the
+Body, own continuation, or replace live world truth.

@@ -11,6 +11,7 @@ import sys
 from agents import SQLiteSession
 import pytest
 
+from minebot.app.conversation import conversation_db_path
 from minebot.app.life_profile import LifeStore, life_file_path, rebind_life_files
 from minebot.app.runtime_state import (
     CheckpointDisposition, MemoryKind, MemorySource, PlacementEdit,
@@ -19,7 +20,7 @@ from minebot.app.runtime_state import (
 
 
 OLD = RuntimeScope("server", "real-client:minecraft:overworld", "HouseBot")
-NEW = replace(OLD, world_id="house-continuity-20261017")
+NEW = replace(OLD, world_id="house-continuity-restored")
 OTHER = replace(OLD, bot_id="OtherBot")
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -214,7 +215,7 @@ def test_foreign_key_violation_rolls_back_everything(populated):
     # reject the move even though every original scope row was valid.
     store._connection.execute("CREATE TABLE bad_reference (owner TEXT REFERENCES runtime_scopes(scope_key))")
     store._connection.execute("CREATE TRIGGER break_rebind AFTER INSERT ON runtime_scopes "
-                              "WHEN new.world_id = 'house-continuity-20261017' BEGIN "
+                              "WHEN new.world_id = 'house-continuity-restored' BEGIN "
                               "INSERT INTO bad_reference VALUES ('missing'); END")
     before = snapshot(store)
     with pytest.raises(RuntimeStateError, match="foreign_key_check failed"):
@@ -333,3 +334,25 @@ def test_cli_runs_when_a_stopped_session_left_its_lock_file(cli_state):
     assert result.returncode == 0, result.stderr
     with closing(RuntimeStateStore(db)) as store:
         assert store.has_scope(NEW) and not store.has_scope(OLD)
+
+
+def test_cli_moves_the_conversation_in_its_own_file(cli_state):
+    db, life_dir, _ = cli_state
+    conversation = conversation_db_path(db)
+    with closing(SQLiteSession(OLD.conversation_session_id, conversation)):
+        pass
+    with closing(sqlite3.connect(conversation)) as connection, connection:
+        connection.execute("INSERT INTO agent_sessions(session_id) VALUES (?)", (OLD.conversation_session_id,))
+        connection.execute("INSERT INTO agent_messages(session_id, message_data) VALUES (?, ?)",
+                           (OLD.conversation_session_id, json.dumps({"role": "user", "content": "home"})))
+    planned = json.loads(cli(db, life_dir).stdout)
+    assert planned["conversation"] == {"agent_sessions": 1, "agent_messages": 1}
+    result = cli(db, life_dir, "--confirm")
+    assert result.returncode == 0, result.stderr
+    with closing(sqlite3.connect(conversation)) as connection:
+        assert connection.execute("SELECT session_id FROM agent_messages").fetchall() == [
+            (NEW.conversation_session_id,)]
+    backups = list(db.parent.glob(f"{conversation.name}.before-rebind-*"))
+    with closing(sqlite3.connect(backups[0])) as backup:
+        assert backup.execute("SELECT session_id FROM agent_messages").fetchall() == [
+            (OLD.conversation_session_id,)]

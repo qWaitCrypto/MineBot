@@ -1,6 +1,6 @@
-"""Fan-out recall over MineBot's concrete knowledge stores (F3).
+"""Fan-out recall over MineBot's concrete knowledge stores.
 
-brain-cognitive-framework.md §6. Each adapter translates one existing store's
+Each adapter translates one existing store's
 query surface into bounded `RecallItem`s; `FanOutRecall` composes whichever
 adapters are wired. Nothing here changes the stores or the agent-visible tool
 schemas — the existing memory/archive/skill/wiki tools keep their exact
@@ -48,34 +48,34 @@ class MemoryRecallSource:
         return self._items(self._workspace.search({"query": text, "limit": limit}))  # type: ignore[attr-defined]
 
     def search_query(self, query: RecallQuery) -> tuple[RecallItem, ...]:
-        """Search text and, when local, include nearby spatial facts.
+        """Two lanes: what lies near the Body, and what the words match anywhere.
 
-        A danger memory often says ``lava damage here`` while the active goal
-        says ``collect iron``.  A text-only query would lose that fact, so a
-        spatial query gets a second empty-text lane and de-duplicates handles.
+        A danger memory often says "lava damage here" while the words of the
+        moment say "dig_down" or "collect iron", so the place lane takes no
+        words. A lesson about a tool holds wherever it was written, and most
+        Agent notes have no point at all, so the words lane takes no place.
         """
-        params: dict[str, object] = {"query": query.text, "limit": query.bounded_per_kind_limit()}
+        limit = query.bounded_per_kind_limit()
+        lanes: list[dict[str, object]] = []
         if query.center is not None:
-            params["center"] = query.center
-            params["radius"] = 32.0 if query.radius is None else query.radius
-        if query.dimension:
-            params["dimension"] = query.dimension
-        payload = self._workspace.search(params)  # type: ignore[attr-defined]
-        text_items = list(self._items(payload))
-        if query.center is not None:
-            nearby = self._workspace.search(  # type: ignore[attr-defined]
-                {**params, "query": "", "limit": query.bounded_per_kind_limit()}
-            )
-            items = list(self._items(nearby))
-            seen = {item.handle for item in items}
-            for item in text_items:
+            nearby: dict[str, object] = {
+                "query": "",
+                "center": query.center,
+                "radius": 32.0 if query.radius is None else query.radius,
+                "limit": limit,
+            }
+            if query.dimension:
+                nearby["dimension"] = query.dimension
+            lanes.append(nearby)
+        if query.text.strip():
+            lanes.append({"query": query.text, "limit": limit})
+        items: list[RecallItem] = []
+        seen: set[str] = set()
+        for params in lanes:
+            for item in self._items(self._workspace.search(params)):  # type: ignore[attr-defined]
                 if item.handle not in seen:
                     items.append(item)
                     seen.add(item.handle)
-                if len(items) >= query.bounded_per_kind_limit():
-                    break
-        else:
-            items = text_items
         return tuple(items)
 
     def _items(self, payload: object) -> tuple[RecallItem, ...]:
@@ -95,6 +95,8 @@ class MemoryRecallSource:
                         "excerpt": shorten(str(row.get("excerpt") or ""), limit=300),
                         "point": row.get("point"),
                         "dimension": row.get("dimension"),
+                        "occurrences": row.get("occurrences"),
+                        "updated_at": row.get("updated_at"),
                     },
                     provenance=str(row.get("source") or "memory"),
                     score=float(row.get("retrieval_score") or 0.0),
@@ -238,11 +240,18 @@ class FanOutRecall:
     def kinds(self) -> frozenset[RecallKind]:
         return frozenset(self._sources)
 
+    def search_kind(self, kind: RecallKind, query: RecallQuery) -> tuple[RecallItem, ...]:
+        """One wired source alone, so a caller can time each source by itself."""
+        source = self._sources[kind]
+        query_search = getattr(source, "search_query", None)
+        if callable(query_search):
+            return tuple(query_search(query))
+        return tuple(source.search(query.text, limit=query.bounded_per_kind_limit()))
+
     def recall(self, query: RecallQuery) -> RecallResult:
         groups: list[tuple[RecallItem, ...]] = []
         unavailable: list[str] = []
         errors: list[str] = []
-        per_kind = query.bounded_per_kind_limit()
 
         for kind in sorted(query.kinds, key=lambda item: item.value):
             source = self._sources.get(kind)
@@ -250,11 +259,7 @@ class FanOutRecall:
                 unavailable.append(kind.value)
                 continue
             try:
-                query_search = getattr(source, "search_query", None)
-                if callable(query_search):
-                    groups.append(query_search(query))
-                else:
-                    groups.append(source.search(query.text, limit=per_kind))
+                groups.append(self.search_kind(kind, query))
             except Exception as exc:
                 unavailable.append(kind.value)
                 errors.append(f"{kind.value}: {type(exc).__name__}")

@@ -11,9 +11,9 @@ from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 BODY = ROOT / "minecraft/client/body"
-SOURCE = BODY / "build/upstream-baritone"
 REVISION = "016cc210434894f371baf0c327ac94907d12dcd3"
-VERSION = "1.18.0+minebot.4"
+VERSION = "1.18.0+minebot.10"
+SOURCE = BODY / f"build/upstream-baritone-{VERSION}"
 PATCH = BODY / "baritone-patches/0001-preserve-descend-preparation.patch"
 OUTPUT = BODY / f"build/baritone/baritone-fabric-{VERSION}.jar"
 
@@ -41,14 +41,14 @@ def main():
     init = SOURCE.parent / "baritone-version.gradle"
     init.write_text("""gradle.allprojects { p ->
     p.afterEvaluate {
-        p.version = '1.18.0+minebot.4'
-        p.tasks.withType(Jar).configureEach { archiveVersion.set('1.18.0+minebot.4') }
+        p.version = '@VERSION@'
+        p.tasks.withType(Jar).configureEach { archiveVersion.set('@VERSION@') }
         p.tasks.matching { it.name == 'processResources' }.configureEach {
-            inputs.property('minebotPatchVersion', '1.18.0+minebot.4')
+            inputs.property('minebotPatchVersion', '@VERSION@')
         }
     }
 }
-""")
+""".replace("@VERSION@", VERSION))
     env = dict(os.environ)
     # JVM downloads do not automatically honor HTTP_PROXY, unlike Python/git.
     proxy = urlsplit(env.get("HTTPS_PROXY") or env.get("https_proxy") or "")

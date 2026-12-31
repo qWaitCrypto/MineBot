@@ -1,10 +1,13 @@
 ---
 name: hostile-survival
-description: Read this when the world is not peaceful (easy or harder) - before the first dusk, and again after any death. How this Body survives nights, mobs and deaths, what our tools really do in danger, and the deaths earlier runs suffered. Mount it on the ladder item that keeps the Body alive at night.
+description: Mob reach, exposure, beds, healing, posture and recovery. Includes cover, sleep, tunnel and rest templates.
 tools:
+  - read_block
+  - read_nearby_entities
+  - collect_resource
   - read_state
   - observe_environment
-  - shelter_in_place
+  - place_block
   - go_to_bed
   - place_bed_and_sleep
   - equip_item
@@ -12,6 +15,9 @@ tools:
   - engage_entity
   - move_away
   - pillar_up
+  - dig_down
+  - dig_up
+  - go_to_surface
   - store_items
   - take_items
   - pickup_items
@@ -21,210 +27,150 @@ tools:
 
 ## Purpose
 
-Stay alive and keep your progress in a world where mobs spawn. You already
-know Minecraft. This skill tells you what earlier runs of this same Body got
-wrong, and how our tools and the reflex layer behave when danger comes. On easy
-from zero, earlier runs died 4 times in one night (track S, 2026-10-19), 3
-times in 6 minutes at a dusk switched from peaceful, and 6 times in one night
-of M2. Nearly every death had the same shape. The Body was outside at night,
-or went out hungry. It had the wrong item in hand, faced a group instead of one
-mob, and Decision kept choosing move_away while the mobs kept reaching it.
-
-You decide strategy. Decision (the reflex layer) picks one concrete action
-each second from the options in its frame. It sees your plan, your rules and
-the facts, but it does not read this skill. So survival comes from where you
-put the Body, and what it has, before the danger arrives.
+Assess what can actually reach the Body and the cost of acting or waiting.
 
 ## Done When
 
-- Each night ends with the Body alive. Either it slept in a placed bed, or it
-  waited in a sealed cell or a sealed home.
-- After a death, the Body is back at work. It has armour on, a weapon in hand,
-  and a respawn point that still exists. You know what was lost and what was
-  recovered.
-- Survival is not "no mob near". A night spent outside with no attack was
-  luck. It does not count.
+Check the effect you intended against the new position, threats and health.
 
 ## Approach
 
-1. **Know the clock.** You are told when the sun sets: a `dusk` BODY_EVENT
-   with the time and the seconds left before night. `read_state` reports
-   `time_of_day` and a day / dusk / night sentence at any time. Do not guess
-   dawn from the mobs you see: an earlier Agent did, and walked out into the
-   dark. Dusk starts at 12000; night on the surface runs about 13000 to
-   23000. When the sunset notice comes, stop building outside and carry out
-   your night item.
-2. **Before the first dusk**, have at least:
-   - a sealable place, either a small home with a door or enough blocks for
-     `shelter_in_place` (it seals the current cell and checks every wall and
-     the roof);
-   - a sword or axe;
-   - food;
-   - if you can, a bed (3 wool from sheep, 3 planks).
-   No bed after day one? It is the next day's first job: search wider for
-   sheep (`search_for_entity`), or craft wool from 4 string each.
-3. **Write the night into your ladder**, and do not leave it to Decision. Give
-   the item a clear "when", such as "when dusk comes and the Body is not in
-   its home or a sealed cell". Make the item go home, sleep in the bed
-   (`go_to_bed`), or seal in (`shelter_in_place`). Mount this skill on that
-   item. Its condition must also check that the Body is not already inside.
-   Otherwise it fires "completed, nothing changed" again and again, which
-   happened 18 times in one run.
-4. **Sleep in a bed you leave standing.** `go_to_bed` finds a placed bed,
-   sleeps, and sets the respawn point there. `place_bed_and_sleep` places a
-   carried bed, sleeps, and **breaks it again**. Once that bed is gone, the
-   next death wakes you at the world spawn. For a home, place the bed once and
-   use `go_to_bed` every night after that.
-5. **Equip before trouble, not during it.** Wear the best armour
-   (`equip_item`) and keep the weapon in the main hand when you go out at
-   dusk. If a pickaxe is in hand while you dig, switch before leaving the
-   mine. `engage_entity` now draws the best melee weapon from the bag. Armour
-   lying in the bag, though, protects nothing: one Body died in full iron with
-   its sword in the bag.
-6. **Eat early.** At food 6 or below the Body cannot sprint. Then `move_away`
-   cannot outrun a creeper, a zombie or a spider. A creeper killed the Body
-   when it went out at food 5 to hunt. Eat when food drops near 14, and
-   always before a night trip or a fight.
-7. **Store what you cannot afford to lose.** Death drops everything; the
-   server has no keepInventory. Before a risky trip (a night out, a lava
-   area, the Nether), put spare diamonds, iron, obsidian and the spare bucket
-   in a chest at home with `store_items`. A lava death with no chest cost
-   one run about 2.5 hours.
+### The clock and where mobs spawn
+- A `dusk` BODY_EVENT gives the time until night. Programs read
+  `facts.time % 24000`. Sunset starts at tick 12000. The nominal night
+  (13000–23000) takes 8 minutes 20 seconds at 20 ticks per second. The
+  Body's night phase runs to 23460. Sleep and spawning have separate windows.
+- Common Overworld hostiles can spawn where block light is 0 and sky light
+  is low enough. Caves can spawn them at any hour. Torches remove spawnable
+  spots within their light. Walls change who can already reach the Body.
+  The clock does not clear a cave.
+- In daylight zombies and skeletons burn (unless shaded or helmeted) and
+  spiders leave a player alone unless hit; creepers stay as they are.
+  Phantoms come to a player under open sky at night who has not slept for
+  three nights or more; move_away does not lose them.
 
-### Health, food and fights in numbers
-Measured on this Body (zombie benchmark, 2026-11-10) and vanilla easy:
-- Health regrows only while food is 18 or more. In easy run-13 the Body went
-  down a mine at 8 health with no food; two zombie fights later it died in
-  full iron with a diamond pickaxe.
-- A zombie's blow: about 2.5 health bare, about 1 through full iron. A
-  creeper beside the Body can take over half its health even on easy.
-- `engage_entity` with an iron sword kills a zombie in 4 swings, swings from
-  3 blocks, and goes on with the next hostile in sight within 6 blocks (never
-  a creeper). One zombie cost 0 health, two at once 1 to 2.5.
-- `move_away` runs until the nearest hostile is well out of reach (zombie
-  about 10 blocks); zombies cannot keep up, spiders can.
-- Fight one or two zombies or spiders at 10 health or more. Three or more, a
-  creeper inside 6 blocks, a skeleton out of reach, or under 10 health with
-  no food: seal in, or run toward home.
-- Ready before a trip from home, below y 40 or past dusk: health 14+, 5+
-  food in the bag, owned armour worn (the `Wearing` line, not the inventory
-  count), a sword, 32+ blocks. Not ready: getting ready is the item's first step.
+### Beds and the respawn point
+- Sleep advances the clock when the server's sleeping-player requirement
+  is met. It works at night or in a thunderstorm, subject to nearby monsters.
+  A bed in the Nether or End explodes when used.
+- `go_to_bed` accepts bed_intent values `approach`, `set_spawn` and `sleep`.
+  Daytime sleep returns `bed_not_night`. `place_bed_and_sleep` recovers the
+  bed afterward, so its respawn point no longer works.
+- A held wait keeps every other item off the Body. A free wait lends it
+  to other work. The clock and the actual line of fire change independently.
 
-### Rules to write before the first night
-Rules are how you act within one second; you think in tens of seconds.
-Write them with `update_life` (`rules`) on the first day, and keep them
-across deaths. A rule with a `call` becomes an option Decision can take at
-once. Rules that fit this Body (adapt the words to your world):
+### Equipment and food
+- `Wearing` shows the armour in use. `engage_entity` draws a melee weapon
+  from the bag. See `mob-fights` for damage, blows and drops.
+- At food 6 or below the Body cannot sprint. Natural healing needs food
+  18 or more. It normally restores 1 HP per 4 seconds and is faster at
+  food 20 with saturation. At food 0 hunger takes health.
+
+### Rules
+
+`update_life` rules give Decision options. Use `where` for measured conditions.
+`facts.exposure_here` includes estimated routes and shots. Check its
+`sources` against sight lines and recent damage. `facts.hurt_here` covers
+the ground itself. Conditions can change between planning and acting.
+
+### Posture
+
+`update_life` changes the fields you supply. A null field restores its default.
 
 ```json
-[
-  {"when": "it is dusk or night, the Body is outside a sealed place, and a skeleton is shooting it or two or more hostiles are near",
-   "then": "seal in where the Body stands",
-   "call": {"tool": "shelter_in_place", "arguments": {"action": "seal"}}},
-  {"when": "the Body is out in the open, not sealed in, and a zombie or a spider is within 4 blocks",
-   "then": "fight it with the sword: it is as fast as the Body",
-   "call": {"tool": "engage_entity", "arguments": {"target": "nearest_hostile"}}},
-  {"when": "the Body woke at the world spawn at night and a hostile is within 16 blocks",
-   "then": "dig down out of reach and wait for day",
-   "call": {"tool": "dig_down", "arguments": {"target_y": 92}}},
-  {"when": "the Body is sealing itself in or digging down or up to get away from mobs, and no mob is in the cell or the shaft with it",
-   "then": "keep sealing or digging until it is done"}
-]
+{"safe_within_s": 10, "safe_max_damage": 0, "better_by_s": 1, "health_time_price_s": 4, "step_damage_cap": 2, "reask_sooner_by_s": 1, "melee_order": "creeper_last", "meet_threats": "defend"}
 ```
 
-- `nearest_hostile` stands for the nearest hostile mob in the frame.
-- `dig_down` needs an absolute `target_y`. Use the world spawn's y minus 3;
-  the first respawn notice tells you where the spawn is.
-- Write each condition as a situation in words (out in the open, sealed in,
-  under water, a mob inside the cell), not as numbers. Decision does not
-  compare numbers: a rule saying "health 8 of 20 or more" was chosen at 2
-  health, and rules written for the surface were chosen while it drowned.
-- The last rule has no `call`. Without it the hand left the Agent's own
-  seal or dig to flee mobs still 19 and 27 blocks away.
-- Do not write "back away when health is low" for every mob. In run-1 of
-  easy (2026-11-06), that rule made Decision step 2 to 5 blocks back from a
-  skeleton 16 blocks away, about 25 times. It stayed in the skeleton's line
-  of fire, from health 15 to 0, with an iron sword in hand and 139
-  cobblestone in the bag. Against a skeleton, distance does not help;
-  a wall does.
+- `safe_within_s` and `safe_max_damage` describe tolerated exposure.
+  An individual move may override them with `until: {within_s, max_damage}`.
+- `better_by_s` measures time gained by retreat. `reask_sooner_by_s`
+  measures a change in time to contact. `health_time_price_s` prices a
+  health point in walking seconds. `step_damage_cap` limits a single cell.
+- `melee_order` selects unnamed targets. `meet_threats` expresses a
+  preference for `defend`, `keep_away` or `fight`. Direct combat calls
+  work with all three. With `creeper_last`, `engage_entity` targeting
+  `nearest_hostile` can choose a creeper when no other hostile is near.
+  With `nearest`, distance decides. A project stance can persist after the work ends.
 
 ## Routes
 
-### A. Home first (preferred)
-Build a small sealed home near where you work: walls, roof, a door, torches
-inside, the bed, a chest and a crafting table. Set it as home in your life
-profile, on a cell the Body can stand on. A crafting table placed on the
-home cell made `home` report "blocked: feet on a crafting table". Each dusk,
-the night item walks home and sleeps. This is the route track S survived
-with, from the night it had a bed.
+`shelter_in_place(action="seal")` can spend blocks, dig down or move to dry
+ground. Automatic seals reserve obsidian and metal or gem blocks.
+`action="look_out"` opens a temporary port in an owned wall. A closed wall
+breaks sight while enemies can remain just outside. A move can dig through it.
 
-### B. Sealed cell where you stand (when home is far)
-`shelter_in_place` with `action: seal` uses blocks from the bag; carry 16 or
-more cobblestone or dirt. `look_out` opens one head-height port and reports
-the hostiles and their distances, then closes the port again. Wait until
-`read_state` says day, then `look_out` before you open up. Creepers wait
-outside at dawn. Write your stance in the same turn as the seal: in easy
-run-5 a cell with no stance yet was left 11 s after sealing to chase a skeleton.
-Seal before mobs arrive: 15 of 54 seals and digs in easy runs 3 to 5 failed
-on their own. A failed seal says why: `shelter_unsealable` lists
-`blocked_cells` (a mob standing in one is named) and `open_cells`;
-`not_enough_blocks` gives `blocks_held` and `blocks_needed`. Step into a 1x2
-spot with rock around it, or carry more blocks, and seal again.
+### Cover
+`dig_down` two or three blocks, then `place_block` above your head to
+seal out walkers. The shaft can open into a cave.
+`pillar_up(blocks=3)` climbs three levels and leaves line of sight to
+archers. Allowed materials can be mixed. To choose them, pass
+`scaffold_blocks=['dirt','cobblestone']`. Sand needs support underneath.
+To exit a hole, allow the walk to dig through.
 
-### C. Underground through the night
-Keep mining, but seal the tunnel behind you with a block. Do not come up
-during the night. Light the area you work in, because mobs spawn in dark
-caves at any hour.
+A closed hole stays closed only while nothing walks the Body out. To keep the
+Body in it, give the program a scope: `run_body_program` with
+`constraints_delta` (or `apply_constraints`) adding a box around the cell.
+The reflex layer and your ladder keep working inside the box; a move out of it
+is stopped. `until {"next_edge": "day"}` ends it when day comes;
+`timeout_s` is the hard deadline (a night is about 500 s, dusk to day
+about 600 s).
+Inside a scope `collect_resource` gathers only what lies inside the box.
+`mine_block_collect` on a block within reach still runs; the rest of the ore
+vein or trunk it takes along is cut at the box. `dig_down` ending inside the
+box still runs.
 
-### D. Caught outside with no blocks
-`pillar_up` a few blocks (it uses blocks from the bag), or dig two down and
-cover the top. Do not try to run home across open ground at night.
+```json
+{"add": {"cover": {"dimension": "overworld", "min": [x, y, z], "max": [x, y + 1, z],
+  "until": {"next_edge": "day"}, "timeout_s": 780}}}
+```
+
+### Templates
+
+`cover` digs three blocks down in the Body's own shaft and places a carried
+block above its head. To go to a known bed, use
+`go_to_bed(bed_intent='approach')`.
+
+```json
+{"id": "cover", "intent": "the Body stands in its own shaft with a block above its head", "skills": ["hostile-survival"], "measure": {"holds": {"open_sky": false}},
+ "program": {"code": "if not facts.get('position'):\n    report('no position read')\n    return\nif not dig_down(target_y={'below_body': 3}, max_steps=3, intent='the Body stands three blocks below where it was'):\n    return\nreturn place_block(pos=facts.block_pos.above(2), block_type={'carried': 'blocks'}, intent='a block closes the shaft above the head of the Body')"}}
+```
+
+`sleep` uses a recorded bed whose block still stands, or a carried one;
+its measure is day again.
+
+```json
+{"id": "sleep", "intent": "it is day again, the night slept through in a bed", "skills": ["hostile-survival"], "measure": {"holds": {"daylight": "day"}},
+ "program": {"code": "try:\n    bed = read_block(pos={'known_block':'bed','within':64})\nexcept ProgramError:\n    bed = None\nif bed and isinstance(bed.got,dict) and (bed.got.get('data') or {}).get('type','').endswith('bed'):\n    go_to_bed(search_radius=64, bed_intent='sleep', intent='the Body sleeps in its own bed')\n    return\nif facts.get('inventory') is None:\n    report('no inventory read')\n    return\nif any(k == 'bed' or k.endswith('_bed') for k in facts.inventory):\n    place_bed_and_sleep(intent='the Body slept and the bed is back in the inventory')\n    return\nreport('no bed placed within 64 blocks or carried')"}}
+```
+
+`tunnel` digs down up to 20 blocks a run until y 16; a copy with another
+number stops elsewhere. The Body places carried torches as it digs in low
+light (`torches_placed`). Height says nothing of a cave opening.
+
+```json
+{"id": "tunnel", "intent": "the Body stands at y 16 or lower in its own shaft", "skills": ["hostile-survival"], "measure": {"holds": {"y": {"at_most": 16}}},
+ "program": {"code": "if not facts.get('position'):\n    report('no position read')\n    return\ny = int(facts.position.y // 1)\ndig_down(target_y=max(16, y - 20), max_steps=20, intent='the Body stands up to 20 blocks lower in its own shaft')"}}
+```
+
+`rest` waits for health and lends the Body to other work. A roof by itself
+says nothing about exposure. A held wait, after a Body step, keeps other
+ladder work from taking the Body for the duration of the wait: what it buys is
+the Body staying put (in cover, guarding), and a wait for daylight or dusk
+that needs neither is free.
+
+```json
+{"id": "rest", "intent": "the Body rests until its health is full", "skills": ["hostile-survival"], "measure": {"holds": {"health": {"at_least": 20}}},
+ "program": {"code": "if not until(lambda f: f.get('health',0) >= 20, timeout=600, meanwhile='free'):\n    report('health stayed below 20 for 600 s')", "timeout_s": 610}}
+```
 
 ## Problems And Handling
 
-- **A group keeps reaching the Body, and move_away runs again and again.**
-  This was the most common death: M2 death 1 had 34 magma cubes and 35
-  move_aways, and deaths 2 to 6 showed the same pattern. When the frame says
-  moving away "has not helped", running more will not help. Seal in, pillar
-  up, or go through a door and close it. Write a rule for it, for example:
-  "when several hostiles keep reaching the Body, seal in where it stands".
-  Do not write a rule like "move away from every hostile". In the End, such a
-  rule walked the Body off the island.
-- **Creepers.** Decision once judged a creeper at 11 to 14 blocks as "safe".
-  The creeper followed through three move_aways and exploded. Give your
-  night rules a creeper line, for example: "a creeper inside 10 blocks: put
-  a wall or a door between you, or hit it once and step back". A creeper at
-  dawn often waits just outside the door.
-- **Skeletons** shoot from 12 to 16 blocks. Running in a straight line away
-  from one keeps you in its line of fire. Break the line with a wall or a
-  corner instead.
-- **Phantoms** come after several nights without sleep, and `move_away` does
-  not lose them. Sleep in a bed at night.
-- **Respawn loop at the world spawn.** In easy run-1, after the first
-  death, the Body woke at the world spawn at night with no bed and nothing
-  in hand. It died 11 more times, once every 20 s, while the Agent kept
-  calling `collect_resource` for wood. Waking empty-handed at night among
-  mobs: get out of reach first (the dig-down rule above), and gather in the
-  morning.
-- **After a death** (the death notice gives the cause, what was carried, the
-  place and how long until the drops despawn, about 5 minutes):
-  1. Read `read_state`. Check that you are at your bed. If you are at the
-     world spawn, your bed is gone.
-  2. If the drops are near and the danger has passed, go back and
-     `pickup_items` before they despawn. Track S got its pickaxe and sword
-     back this way.
-  3. Put armour back on, and a weapon in hand. Track S died again with its
-     iron chestplate in the bag.
-  4. If the drops are lost, take spares from the home chest (`take_items`)
-     before rebuilding from wood.
-  5. Do not walk back to the same spot at the same hour that killed you.
+A retreat that leaves the attacker in reach has gained little. Walls block
+shots, and knockback can interrupt a creeper fuse. Check remaining exits.
+A pillar changes melee reach while leaving a clear shot for archers.
 
 ## Cautions
 
-- Do not go out at night to fetch food or wool. Plan those for the day. The
-  creeper death at food 5 was exactly this.
-- Do not leave the bed and the chest in the open. A bed you broke, or one a
-  creeper blew up, is not a respawn point.
-- Sleeping works only at night or in a thunderstorm, and not with a monster
-  close by. If `go_to_bed` says it is daytime or the bed is occupied,
-  believe it.
+Below food 18 waiting alone cannot heal. Drops expire after about five
+minutes in loaded chunks. A death notice records the location and inventory.
+`pickup_items` can recover surviving drops, `take_items` retrieves stored spares.

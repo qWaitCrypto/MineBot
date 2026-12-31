@@ -1,10 +1,60 @@
+# Python environments, tests and distributions
 __pycache__/
-*.pyc
+*.py[cod]
+.venv/
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.hypothesis/
+.ruff_cache/
+.coverage
+htmlcov/
 
-# Local knowledge, never committed
-docs/
+# Runtime profiles and credentials
+.env
+.env.*
+*.env
+*.env.*
+!.env.example
+!*.env.example
+chatgpt.json
+servers.toml
+.config/minebot/
+.codex/
+server.properties
+usercache.json
+*.pem
+*.key
+
+# Local sessions, worlds and recordings
+/var/
+/runs/
+/recordings/
+/world/
+/saves/
+/replays/
+*.mca
+*.mcworld
+*.mp4
+*.mkv
+logs/
+*.log
+*.sqlite*
+*.mcpr
+*.mcpr.*
+trace.jsonl*
+model-inputs.jsonl*
+/minecraft/.gradle/
+/minecraft/**/run/
+*.jar
+!minecraft/gradle/wrapper/gradle-wrapper.jar
+
+# Local development notes and tool state
+/docs/
 AGENTS.md
 CLAUDE.md
-ARCHITECTURE.md
 .harnesskit/
-logs/
+.pi/
+.claude/
+.serena/

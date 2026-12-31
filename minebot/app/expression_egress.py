@@ -1,9 +1,7 @@
-"""Chat egress decoration for the F6 expression policy.
+"""Apply the narration cadence policy at the speech sink.
 
-brain-cognitive-framework.md §9. The cadence gate is enforced by wrapping the
-speech sink, deliberately NOT by editing the runner: the spine never grows for
-a faculty (framework §2). The runner keeps calling one opaque callable; this
-module decides whether that call reaches the world.
+The runner calls the same sink for each message. This wrapper decides
+which messages reach the world.
 """
 
 from __future__ import annotations
@@ -24,7 +22,7 @@ def expression_speech_sink(
     trace: TraceEmit | None = None,
     clock: Callable[[], float] = time.monotonic,
 ) -> SpeechSink:
-    """Wrap a speech sink with the F6 narration gate.
+    """Wrap a speech sink with the narration gate.
 
     The default policy is inert (no throttle, consecutive-duplicate
     suppression only), so wrapping changes nothing until an operator supplies

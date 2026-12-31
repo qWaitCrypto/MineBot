@@ -1,19 +1,10 @@
 #!/usr/bin/env python3
-"""Decide whether a genuinely-safe swim lane exists across the golden frontier.
+"""Check for a safe swim lane across a water crossing near lava.
 
-Phase A proved I14 prunes 6 water cells near the lava field.  This probe asks
-the sharper question: is there ANY water crossing lane whose cells are safe by
-the reflex's own criterion (no lava in the feet-centered neighborhood of the
-swimming body's feet AND head), i.e. cells the bot could actually swim without
-the survival reflex preempting?
-
-- If safe lanes exist that I14 prunes  -> I14 over-prunes: fix the predicate.
-- If every water cell bridging the gap is reflex-unsafe -> the barrier is a real
-  lava-flanked crossing: the fix is governed break/place mobility, not the
-  predicate, and I14 only made the failure honest (plan-time no_path).
-
-Read-only, mutates nothing.
-"""
+For each water lane, inspect the neighborhoods of both feet and head
+using the survival reflex's lava check. A safe lane rejected by the
+planner indicates over-pruning. If all lanes expose the swimmer to lava,
+the crossing requires another approach. This probe only reads the world."""
 
 from __future__ import annotations
 

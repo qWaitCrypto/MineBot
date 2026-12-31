@@ -222,6 +222,13 @@ def read_level(path: Path) -> dict:
         return root.get("Data", root.get("data", root))
 
 
+def offline_uuid(bot: str) -> str:
+    """Minecraft's offline profile ID, from Java UUID.nameUUIDFromBytes."""
+    import hashlib
+    import uuid
+    return str(uuid.UUID(bytes=hashlib.md5(f"OfflinePlayer:{bot}".encode()).digest(), version=3))
+
+
 def player_files(server: Path, world: Path, bot: str) -> tuple[Path | None, Path | None]:
     """Select a player's UUID, never combine different players' statistics."""
     uuids = set()
@@ -230,10 +237,7 @@ def player_files(server: Path, world: Path, bot: str) -> tuple[Path | None, Path
         for player in json.loads(cache.read_text()):
             if player.get("name", "").casefold() == bot.casefold():
                 uuids.add(player["uuid"])
-    # Offline servers have a deterministic Java UUID.nameUUIDFromBytes.
-    import hashlib
-    import uuid
-    uuids.add(str(uuid.UUID(bytes=hashlib.md5(f"OfflinePlayer:{bot}".encode()).digest(), version=3)))
+    uuids.add(offline_uuid(bot))
     result = []
     for kind in ("advancements", "stats"):
         files = sorted({f for parent in (world / kind, world / "players" / kind) for f in parent.glob("*.json")})

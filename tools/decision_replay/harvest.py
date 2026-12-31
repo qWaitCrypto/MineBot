@@ -37,8 +37,8 @@ def ordered_source(payload: dict) -> bool:
 def condition_source(payload: dict, event: dict) -> dict | None:
     """Recover the fixed plan-condition constructor, never arbitrary fact maps.
 
-    work_runtime.py:1207-1234 inserts condition/about, body_condition_facts,
-    then evidence_scope. reflex_question.py:899-913 defines the prose-fact
+    Frames recorded from the work-tree executor (since deleted) insert
+    condition/about, body_condition_facts, then evidence_scope. reflex_question.py defines the prose-fact
     order. Only this string-only schema is recoverable from a sorted copy;
     other_objects/unknown_fields or new fields must retain an ordered source.
     """

@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 import asyncio
 import contextlib
 import os
@@ -53,8 +54,9 @@ from minebot.app.runtime_state import (
 from minebot.app.session import AgentSession, SessionCommandKind, SessionStep
 from minebot.app.tasks import TaskWorkspace
 from minebot.app.wiring import AgentRuntimeParts
+from minebot.game.own_blocks import OwnBlocks
 from minebot.brain.lifecycle import LifecycleState
-from minebot.contract import BodyState, InventorySlot, PerceptionResult, Region, Result, ToolResult
+from minebot.contract import BodyState, InventorySlot, PerceptionResult, Result, ToolResult
 from minebot.contract import Event
 
 
@@ -157,6 +159,38 @@ class AgentRealServerEntrypointTests(unittest.TestCase):
 
         self.assertIn("MINEBOT_JAVA_BODY_URL", str(ctx.exception))
 
+    def test_unattended_experiments_opt_out_of_player_questions_explicitly(self):
+        env = {"MINEBOT_BODY_PROVIDER": "real_client", "MINEBOT_REAL_BOT": "Bot1"}
+        self.assertFalse(real_server_config_from_env(env).unattended)
+        self.assertTrue(real_server_config_from_env({**env, "MINEBOT_UNATTENDED": "1"}).unattended)
+
+    def test_the_session_asks_its_launcher_to_start_the_client_again(self):
+        import tempfile
+
+        from minebot.app.real_server_session import client_rejoiner
+        from minebot.shell.control import ControlError, ControlServer
+
+        env = {"MINEBOT_BODY_PROVIDER": "real_client", "MINEBOT_REAL_BOT": "Bot1"}
+        self.assertIsNone(client_rejoiner(real_server_config_from_env(env)))  # no launcher: nobody to ask
+        asked = []
+        with tempfile.TemporaryDirectory(dir="/tmp") as run_dir:
+            server = ControlServer(SimpleNamespace(run_dir=Path(run_dir)), on_rejoin_client=lambda: asked.append(1))
+            server.start()
+            try:
+                config = real_server_config_from_env({**env, "MINEBOT_LAUNCHER_DIR": run_dir})
+                rejoin = client_rejoiner(config)
+                self.assertEqual(rejoin(), "started")
+                self.assertEqual(asked, [1])
+
+                def starting():
+                    raise ControlError("客户端正在启动中")
+
+                server.on_rejoin_client = starting
+                self.assertEqual(rejoin(), "refused: 客户端正在启动中")
+            finally:
+                server.close()
+            self.assertTrue(rejoin().startswith("unreachable: "))
+
     def test_production_entry_import_does_not_load_legacy_body_transports(self):
         result = subprocess.run(
             [
@@ -178,7 +212,7 @@ class AgentRealServerEntrypointTests(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
 
-    def test_config_parses_region_and_log_path_without_exposing_secret(self):
+    def test_config_parses_log_path_without_exposing_secret(self):
         cfg = real_server_config_from_env(
             {
                 "MINEBOT_REAL_RCON_HOST": "example.invalid",
@@ -187,7 +221,6 @@ class AgentRealServerEntrypointTests(unittest.TestCase):
                 "MINEBOT_REAL_BOT": "MineBot",
                 "MINEBOT_REAL_RCON_TIMEOUT": "7",
                 "MINEBOT_JAVA_BODY_URL": "ws://127.0.0.1:8767",
-                "MINEBOT_REAL_NATURAL_REGION": "-1,2,-3,4,5,6",
                 "MINEBOT_REAL_RECOVERY_RESPAWN_POS": "7,80,9",
                 "MINEBOT_AGENT_LOG_PATH": "logs/custom.jsonl",
                 "MINEBOT_AGENT_LANGUAGE": "Chinese",
@@ -199,8 +232,6 @@ class AgentRealServerEntrypointTests(unittest.TestCase):
 
         self.assertEqual(cfg.java_body_url, "ws://127.0.0.1:8767")
         self.assertEqual(cfg.bot_name, "MineBot")
-        self.assertEqual(cfg.natural_region.min_pos, (-1, 2, -3))
-        self.assertEqual(cfg.natural_region.max_pos, (4, 5, 6))
         self.assertEqual(cfg.recovery_respawn_pos, (7, 80, 9))
         self.assertEqual(cfg.log_path, Path("logs/custom.jsonl"))
         self.assertEqual(cfg.language, "Chinese")
@@ -297,7 +328,6 @@ class AgentRealServerEntrypointTests(unittest.TestCase):
                     "MINEBOT_REAL_RCON_PASSWORD": "secret",
                     "MINEBOT_REAL_BOT": "MineBot",
                     "MINEBOT_JAVA_BODY_URL": "ws://127.0.0.1:8767",
-                    "MINEBOT_REAL_NATURAL_REGION": "-1,2,-3,4,5,6",
                     "MINEBOT_REAL_RECOVERY_RESPAWN_POS": "1,2",
                 }
             )
@@ -318,7 +348,7 @@ class AgentRealServerEntrypointTests(unittest.TestCase):
                     name="primary",
                     kind="openai_chat",
                     model="glm-5.2",
-                    base_url="https://maas-openapi.wanjiedata.com/api/v1/chat/completions",
+                    base_url="https://maas-openapi.example/api/v1/chat/completions",
                     api_key_env="ANTHROPIC_AUTH_TOKEN",
                 )
             ],
@@ -340,7 +370,7 @@ class AgentRealServerEntrypointTests(unittest.TestCase):
         self.assertEqual(rows[0]["event"], "provider_manifest")
         self.assertEqual(rows[0]["default_route"], "primary")
         self.assertEqual(rows[0]["language"], "Chinese")
-        self.assertEqual(rows[0]["providers"][0]["base_url_host"], "https://maas-openapi.wanjiedata.com")
+        self.assertEqual(rows[0]["providers"][0]["base_url_host"], "https://maas-openapi.example")
         self.assertEqual(rows[0]["providers"][0]["api_key_env"], "ANTHROPIC_AUTH_TOKEN")
 
     def test_main_exits_before_connecting_when_real_env_missing(self):
@@ -453,6 +483,14 @@ class AgentRealServerEntrypointTests(unittest.TestCase):
         self.assertEqual(target.kind, "acquire")
         self.assertEqual(target.item, "chests")
         self.assertEqual(target.count, 2)
+        self.assertEqual(target.inventory_items, ("chest",))
+
+    def test_free_text_is_not_an_inventory_benchmark_or_promoted_chat_command(self):
+        for goal in ("Make the village square feel welcoming", "build a house",
+                     "get home", "collect 3 stories", "craft a sword and return"):
+            with self.subTest(goal=goal):
+                self.assertIsNone(parse_goal_target(goal))
+                self.assertIsNone(parse_canonical_goal_command(goal, has_active_goal=True))
 
     def test_composite_free_text_goal_has_no_inventory_completion_target(self):
         goal = "collect 3 logs and craft an iron pickaxe"
@@ -547,14 +585,14 @@ class AgentRealServerEntrypointTests(unittest.TestCase):
         self.assertEqual(truth.exit_code, 0)
 
     def test_default_resource_runtime_budget_can_attempt_sixty_four_collection(self):
-        cfg = ResourceRuntimeConfig(natural_region=Region("test", (0, 0, 0), (1, 1, 1)))
+        cfg = ResourceRuntimeConfig()
 
         self.assertGreaterEqual(cfg.budget.max_candidates, 64)
         self.assertGreaterEqual(cfg.budget.max_mutating_calls, 64)
 
     def test_phase1_registry_exposes_formal_manifest_not_resource_only_subset(self):
         body = HarnessBody()
-        registry = build_phase1_registry(body, Phase1RuntimeConfig(natural_region=Region("test", (0, 0, 0), (16, 128, 16))))
+        registry = build_phase1_registry(body, Phase1RuntimeConfig())
 
         self.assertIn("read_state", registry.names())
         self.assertIn("read_inventory", registry.names())
@@ -603,7 +641,7 @@ class AgentRealServerEntrypointTests(unittest.TestCase):
             body=body,
             goal_text="collect 3 diamond",
             model_provider=None,
-            config=Phase1RuntimeConfig(natural_region=Region("test", (0, 0, 0), (16, 128, 16))),
+            config=Phase1RuntimeConfig(),
         )
 
         self.assertIn("collect_resource", parts.registry.names())
@@ -629,7 +667,6 @@ class AgentRealServerEntrypointTests(unittest.TestCase):
             goal_text="inspect the area",
             model_provider=None,
             config=Phase1RuntimeConfig(
-                natural_region=Region("test", (0, 0, 0), (16, 128, 16)),
                 observation_archive=archive,
             ),
         )
@@ -673,7 +710,7 @@ class AgentRealServerEntrypointTests(unittest.TestCase):
                 "minecraft:oak_planks": '[[[[oak_planks, 4, {count:4,id:"minecraft:oak_planks"}]], [[oak_log, oak_wood]], [shapeless]]]'
             },
         )
-        registry = build_phase1_registry(body, Phase1RuntimeConfig(natural_region=Region("test", (0, 0, 0), (16, 128, 16))))
+        registry = build_phase1_registry(body, Phase1RuntimeConfig())
 
         result = registry.get("craft_item").callable({"item": "minecraft:oak_planks", "count": 4})
 
@@ -695,7 +732,7 @@ class AgentRealServerEntrypointTests(unittest.TestCase):
                 "minecraft:oak_planks": '[[[[oak_planks, 4, {count:4,id:"minecraft:oak_planks"}]], [[oak_log, oak_wood]], [shapeless]]]'
             },
         )
-        registry = build_phase1_registry(body, Phase1RuntimeConfig(natural_region=Region("test", (0, 0, 0), (16, 128, 16))))
+        registry = build_phase1_registry(body, Phase1RuntimeConfig())
 
         result = registry.get("craft_item").callable({"item": "minecraft:oak_planks", "count": 4})
 
@@ -710,7 +747,7 @@ class AgentRealServerEntrypointTests(unittest.TestCase):
             inventory_pages=[_inventory_page([_slot(0), _slot(36), _slot(37), _slot(38), _slot(39), _slot(40)])],
             recipe_data={},
         )
-        registry = build_phase1_registry(body, Phase1RuntimeConfig(natural_region=Region("test", (0, 0, 0), (16, 128, 16))))
+        registry = build_phase1_registry(body, Phase1RuntimeConfig())
 
         result = registry.get("equip_item").callable({"item": "minecraft:iron_pickaxe"})
 
@@ -726,7 +763,7 @@ class AgentRealServerEntrypointTests(unittest.TestCase):
             ],
             recipe_data={},
         )
-        registry = build_phase1_registry(body, Phase1RuntimeConfig(natural_region=Region("test", (0, 0, 0), (16, 128, 16))))
+        registry = build_phase1_registry(body, Phase1RuntimeConfig())
 
         result = registry.get("equip_item").callable({"item": "minecraft:iron_pickaxe", "target": "mainhand"})
 
@@ -740,7 +777,7 @@ class AgentRealServerEntrypointTests(unittest.TestCase):
             inventory_pages=[_inventory_page([_slot(0, "minecraft:diamond", 1), _slot(1, "minecraft:coal", 1)])],
             recipe_data={},
         )
-        registry = build_phase1_registry(body, Phase1RuntimeConfig(natural_region=Region("test", (0, 0, 0), (16, 128, 16))))
+        registry = build_phase1_registry(body, Phase1RuntimeConfig())
 
         result = registry.get("smelt_item").callable({"input_item": "minecraft:diamond", "count": 1})
 
@@ -758,7 +795,7 @@ class AgentRealServerEntrypointTests(unittest.TestCase):
                 "iron_ingot": '[[[[iron_ingot, 1, {count:1,id:"minecraft:iron_ingot"}]], [[raw_iron]], [smelting, 200, 0.699999988079]]]'
             },
         )
-        registry = build_phase1_registry(body, Phase1RuntimeConfig(natural_region=Region("test", (0, 0, 0), (16, 128, 16))))
+        registry = build_phase1_registry(body, Phase1RuntimeConfig())
 
         result = registry.get("smelt_item").callable({"input_item": "minecraft:raw_iron", "count": 1})
 
@@ -804,6 +841,40 @@ class AgentRealServerEntrypointTests(unittest.TestCase):
         self.assertEqual(furnace.calls, ["nearest", "temporary"])
         self.assertEqual(result.metrics["nearest_furnace_result"]["reason"], "furnace_no_stand_point")
 
+    def test_phase1_smelt_item_walks_to_the_furnace_it_is_given(self):
+        """With no furnace within 8 blocks and none carried, smelt_item said
+        furnace_not_found and "expand the search radius", which it has no way to:
+        a furnace the Body placed or knows is named by pos and walked to."""
+        body = CraftToolBody(
+            inventory_pages=[_inventory_page([_slot(0, "minecraft:raw_iron", 3), _slot(1, "minecraft:coal", 1),
+                                              _slot(2)])] * 2,
+            recipe_data={
+                "iron_ingot": '[[[[iron_ingot, 1, {count:1,id:"minecraft:iron_ingot"}]], [[raw_iron]], [smelting, 200, 0.699999988079]]]'
+            },
+        )
+
+        class FakeFurnaceTransactions:
+            def __init__(self):
+                self.calls: list[object] = []
+
+            def smelt_at(self, pos, **kwargs):
+                self.calls.append(("at", pos, kwargs["leave"]))
+                return ToolResult(True, "loaded", False, metrics={"furnace_pos": list(pos)})
+
+            def smelt_nearest_furnace(self, **_kwargs):
+                self.calls.append("nearest")
+                return ToolResult(False, "furnace_not_found", True, next_suggestion="move closer or expand the search radius before retrying")
+
+        furnace = FakeFurnaceTransactions()
+        result = _run_smelt_tool(body, furnace, {"input_item": "raw_iron", "count": 3, "pos": [-19, 18, 81]})
+        self.assertTrue(result.success, result.to_payload())
+        self.assertEqual(furnace.calls, [("at", (-19, 18, 81), True)])
+
+        missing = _run_smelt_tool(body, furnace, {"input_item": "raw_iron", "count": 3})
+        self.assertEqual(missing.reason, "furnace_not_found")
+        self.assertIn("pos", missing.next_suggestion)
+        self.assertNotIn("search radius", missing.next_suggestion)
+
     def test_phase1_smelt_item_does_not_fallback_after_nonretryable_nearest_failure(self):
         body = CraftToolBody(
             inventory_pages=[
@@ -841,40 +912,36 @@ class AgentRealServerEntrypointTests(unittest.TestCase):
         self.assertEqual(result.reason, "furnace_access_denied")
         self.assertEqual(furnace.calls, ["nearest"])
 
-    def test_phase1_registry_uses_server_side_navigation_factory(self):
-        from minebot.body.navigation import NavigationTransactions
-
-        body = HarnessBody()
-        cfg = Phase1RuntimeConfig(natural_region=Region("test", (0, 0, 0), (16, 128, 16)))
-        original = NavigationTransactions.server_side
-
-        with patch.object(NavigationTransactions, "server_side", wraps=original) as server_side:
-            build_phase1_registry(body, cfg)
-
-        server_side.assert_called_once()
-
     def test_phase1_registry_wires_navigation_and_combat_to_shared_authority(self):
         from minebot.body.combat import CombatTransactions
         from minebot.body.navigation import NavigationTransactions
 
         body = HarnessBody()
-        cfg = Phase1RuntimeConfig(natural_region=Region("test", (0, 0, 0), (16, 128, 16)))
+        cfg = Phase1RuntimeConfig()
         authority = ProgressAuthority()
 
         original_combat_init = CombatTransactions.__init__
         combat_progress: list[ProgressAuthority] = []
 
-        def capture_combat_init(self, body, *, progress=None):
+        def capture_combat_init(self, body, *, progress=None, **kwargs):
             combat_progress.append(progress)
-            original_combat_init(self, body, progress=progress)
+            original_combat_init(self, body, progress=progress, **kwargs)
+
+        original_navigation_init = NavigationTransactions.__init__
+        navigation_progress: list[ProgressAuthority] = []
+
+        def capture_navigation_init(self, body, *, progress=None):
+            if type(self) is NavigationTransactions:
+                navigation_progress.append(progress)
+            original_navigation_init(self, body, progress=progress)
 
         with (
-            patch.object(NavigationTransactions, "server_side", wraps=NavigationTransactions.server_side) as server_side,
+            patch.object(NavigationTransactions, "__init__", capture_navigation_init),
             patch.object(CombatTransactions, "__init__", capture_combat_init),
         ):
             build_phase1_registry(body, cfg, authority=authority)
 
-        self.assertIs(server_side.call_args.kwargs["progress"], authority)
+        self.assertEqual(navigation_progress, [authority])
         self.assertEqual(combat_progress, [authority])
 
     def test_interactive_loop_terminal_truth_uses_replaced_current_goal(self):
@@ -1215,8 +1282,7 @@ class AgentRealServerEntrypointTests(unittest.TestCase):
         self.assertEqual(session.step_count, 2)
 
     def test_interactive_loop_keeps_the_agent_after_a_failed_turn(self):
-        """A turn's runtime error is one turn, not the end of the Agent
-        (core idea §3; the client-kill test of 2026-10-17 ended the process)."""
+        """A client failure can end one turn while the Agent remains available."""
         session = ReplacedGoalSession(
             steps=[
                 SessionStep("failed", LifecycleState.IDLE, "runtime_error:TimeoutError"),
@@ -1633,7 +1699,7 @@ class AgentRealServerEntrypointTests(unittest.TestCase):
         runtime = type(
             "BodyRuntime",
             (),
-            {"name": BodyProviderName.JAVA, "body": body, "governance": object()},
+            {"name": BodyProviderName.JAVA, "body": body, "own_blocks": OwnBlocks(), "real_client_body": None},
         )()
 
         with (
@@ -1668,6 +1734,7 @@ class AgentRealServerEntrypointTests(unittest.TestCase):
             )
         )
 
+    @patch.dict(os.environ, {"MINEBOT_SKILLS": "general", "MINEBOT_SKILL_TEMPLATES": "off"})
     def test_java_goal_runner_never_constructs_or_connects_rcon(self):
         cfg = real_server_config_from_env(
             {
@@ -1722,7 +1789,7 @@ class AgentRealServerEntrypointTests(unittest.TestCase):
         runtime = type(
             "BodyRuntime",
             (),
-            {"name": BodyProviderName.JAVA, "body": body, "governance": object()},
+            {"name": BodyProviderName.JAVA, "body": body, "own_blocks": OwnBlocks()},
         )()
         truth = TerminalTruth(
             "collect 1 dirt", None, None, False, "waiting", "yielded", 5
@@ -1742,9 +1809,12 @@ class AgentRealServerEntrypointTests(unittest.TestCase):
         self.assertEqual(result, 5)
         manifest = next(event for event in trace_events if event["event"] == "provider_manifest")
         self.assertEqual(manifest["body_provider"], "java")
+        self.assertEqual(manifest["skills_level"], "general")
+        self.assertIs(manifest["skill_templates"], False)
         self.assertFalse(manifest["legacy_rcon_constructed"])
         self.assertFalse(manifest["legacy_scarpet_body_constructed"])
 
+    @patch.dict(os.environ, {"MINEBOT_SKILLS": "general", "MINEBOT_SKILL_TEMPLATES": "off"})
     def test_java_interactive_runner_uses_java_world_and_chat_without_rcon_or_scarpet(self):
         cfg = real_server_config_from_env(
             {
@@ -1811,7 +1881,7 @@ class AgentRealServerEntrypointTests(unittest.TestCase):
         runtime = type(
             "BodyRuntime",
             (),
-            {"name": BodyProviderName.JAVA, "body": body, "governance": object()},
+            {"name": BodyProviderName.JAVA, "body": body, "own_blocks": OwnBlocks()},
         )()
         reconciliation = type(
             "Reconciliation",
@@ -1858,6 +1928,8 @@ class AgentRealServerEntrypointTests(unittest.TestCase):
         self.assertTrue(conversation.closed)
         manifest = next(event for event in trace_events if event["event"] == "provider_manifest")
         self.assertEqual(manifest["body_provider"], "java")
+        self.assertEqual(manifest["skills_level"], "general")
+        self.assertIs(manifest["skill_templates"], False)
         self.assertFalse(manifest["legacy_rcon_constructed"])
         self.assertFalse(manifest["legacy_scarpet_body_constructed"])
         ready = next(event for event in trace_events if event["event"] == "interactive_ready")
@@ -1870,7 +1942,6 @@ class AgentRealServerEntrypointTests(unittest.TestCase):
             after_counts={},
         )
         cfg = Phase1RuntimeConfig(
-            natural_region=Region("test", (0, 0, 0), (16, 128, 16)),
             recovery_gamemode="survival",
         )
         runtime = AgentRuntime(
@@ -1905,7 +1976,6 @@ class AgentRealServerEntrypointTests(unittest.TestCase):
     def test_phase1_recovery_without_last_position_uses_server_safe_spawn(self):
         body = RecoveringInventoryBody(before_counts={}, after_counts={})
         cfg = Phase1RuntimeConfig(
-            natural_region=Region("test", (0, 0, 0), (16, 128, 16)),
             recovery_gamemode="survival",
         )
         runtime = AgentRuntime(
@@ -1927,7 +1997,6 @@ class AgentRealServerEntrypointTests(unittest.TestCase):
     def test_phase1_recovery_ignores_low_oxygen_last_position_for_respawn(self):
         body = RecoveringInventoryBody(before_counts={}, after_counts={})
         cfg = Phase1RuntimeConfig(
-            natural_region=Region("test", (0, 0, 0), (16, 128, 16)),
             recovery_gamemode="survival",
         )
         runtime = AgentRuntime(
@@ -1957,7 +2026,6 @@ class AgentRealServerEntrypointTests(unittest.TestCase):
     def test_phase1_recovery_retries_after_state_transport_error(self):
         body = RecoveringInventoryBody(before_counts={}, after_counts={})
         cfg = Phase1RuntimeConfig(
-            natural_region=Region("test", (0, 0, 0), (16, 128, 16)),
             recovery_gamemode="survival",
         )
         runtime = AgentRuntime(
@@ -1984,7 +2052,6 @@ class AgentRealServerEntrypointTests(unittest.TestCase):
         body.blocks[(2, 81, 0)] = ("air", "CLEAR")
         body.blocks[(2, 79, 0)] = ("stone", "SOLID")
         cfg = Phase1RuntimeConfig(
-            natural_region=Region("test", (0, 0, 0), (16, 128, 16)),
             recovery_gamemode="survival",
         )
         runtime = AgentRuntime(
@@ -2010,7 +2077,6 @@ class AgentRealServerEntrypointTests(unittest.TestCase):
         body.default_spawn_pos = (0.5, 79.766, 0.5)
         body.default_spawn_oxygen = 8
         cfg = Phase1RuntimeConfig(
-            natural_region=Region("test", (0, 0, 0), (16, 128, 16)),
             recovery_gamemode="survival",
         )
         store = RuntimeStateStore(":memory:")
@@ -2088,7 +2154,6 @@ class AgentRealServerEntrypointTests(unittest.TestCase):
     def test_phase1_recovery_rejects_authoritative_position_mismatch(self):
         body = AdjustedSpawnRecoveryBody()
         cfg = Phase1RuntimeConfig(
-            natural_region=Region("test", (0, 0, 0), (16, 128, 16)),
             recovery_respawn_pos=(0, 64, 0),
             recovery_gamemode="survival",
         )

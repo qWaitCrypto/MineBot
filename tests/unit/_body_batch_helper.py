@@ -32,6 +32,7 @@ def batch_block_cells_from_blockat(body, params, *, bot: str = "Bot1") -> Percep
                 "type": pr.data.get("type", "air"),
                 "state": pr.data.get("state", "CLEAR"),
                 "properties": dict(pr.data.get("properties") or {}),
+                **({"block_entity": True} if pr.data.get("block_entity") else {}),
             }
         )
     next_idx = start + len(page)

@@ -17,17 +17,34 @@ class AgentConfigTests(unittest.TestCase):
         default = provider_registry_from_env(env)
         self.assertEqual(default.kernel, "sdk")
         asyncio.run(default.aclose())
-        provider = provider_registry_from_env({**env, "MINEBOT_AGENT_KERNEL": "responses"})
-        self.assertEqual((provider.kernel, provider.responses_transport), ("responses", "http"))
-        client, model, settings, _ = provider.responses_connection_config()
-        self.assertEqual((client.max_retries, model), (2, "gpt-6.1-sol"))
-        self.assertEqual((settings["_context_mode"], settings["_compact_threshold"]), ("summary", 128_000))
-        self.assertNotIn("context_management", settings)
-        self.assertNotIn("prompt_cache_options", settings)
-        self.assertNotIn("extra_body", settings)
-        asyncio.run(provider.aclose())
+        # The Responses kernel is ChatGPT login's alone: an API key asking for it is refused, not run.
+        with self.assertRaisesRegex(AppConfigError, "API key runs only on the SDK kernel"):
+            provider_registry_from_env({**env, "MINEBOT_AGENT_KERNEL": "responses"})
         legacy = provider_registry_from_env({**env, "MINEBOT_AGENT_KERNEL": "sdk"})
         self.assertEqual(legacy.kernel, "sdk")
+        asyncio.run(legacy.aclose())
+
+    def test_context_item_role_follows_the_provider_kind(self):
+        env = {"MINEBOT_LLM_MODEL": "gpt-6.1-sol", "MINEBOT_LLM_API_KEY": "provider-key"}
+        cases = (
+            ({"MINEBOT_LLM_KIND": "openai_responses"}, "developer"),
+            ({"MINEBOT_LLM_KIND": "openai_chat"}, "user"),
+            ({"MINEBOT_LLM_KIND": "anthropic_messages"}, "user"),
+            ({"MINEBOT_LLM_KIND": "openai_responses", "MINEBOT_LLM_CONTEXT_ROLE": "user"}, "user"),
+            ({"MINEBOT_LLM_KIND": "openai_chat", "MINEBOT_LLM_CONTEXT_ROLE": "Developer"}, "developer"),
+        )
+        for extra, role in cases:
+            provider = provider_registry_from_env({**env, **extra})
+            self.assertEqual([provider.context_role_for(name) for name in ("primary", "fast")], [role, role], extra)
+            # The role shapes the input; it is not a request parameter.
+            settings = provider.model_settings_for("primary")
+            self.assertIsNone(settings.extra_body)
+            expected = {"prompt_cache_key": provider.session_id} if extra["MINEBOT_LLM_KIND"] == "openai_responses" else None
+            self.assertEqual(settings.extra_args, expected)
+            asyncio.run(provider.aclose())
+        with self.assertRaises(AppConfigError):
+            provider_registry_from_env({**env, "MINEBOT_LLM_KIND": "openai_responses",
+                                        "MINEBOT_LLM_CONTEXT_ROLE": "system"})
 
     def test_api_can_explicitly_enable_supported_native_compaction(self):
         env = {"MINEBOT_LLM_MODEL": "gpt-6.1-sol", "MINEBOT_LLM_KIND": "openai_responses",
@@ -39,6 +56,19 @@ class AgentConfigTests(unittest.TestCase):
         asyncio.run(provider.aclose())
         with self.assertRaises(AppConfigError):
             provider_registry_from_env({**env, "MINEBOT_RESPONSES_CONTEXT_MODE": "unknown"})
+
+    def test_image_capability_comes_from_configured_route_modalities(self):
+        env = {"MINEBOT_LLM_MODEL": "vendor/model-with-image", "MINEBOT_LLM_API_KEY": "provider-key",
+               "MINEBOT_LLM_MODALITIES": "text,image"}
+        provider = provider_registry_from_env(env)
+        self.assertTrue(provider.capabilities_for("primary").multimodal)
+        self.assertTrue(provider.capabilities_for("fast").multimodal)
+        asyncio.run(provider.aclose())
+        provider = provider_registry_from_env({**env, "MINEBOT_LLM_MODALITIES": "text"})
+        self.assertFalse(provider.capabilities_for("primary").multimodal)
+        asyncio.run(provider.aclose())
+        with self.assertRaises(AppConfigError):
+            provider_registry_from_env({**env, "MINEBOT_LLM_MODALITIES": "text,video"})
 
     def test_provider_config_prefers_minebot_env(self):
         provider = provider_registry_from_env(
@@ -78,7 +108,7 @@ class AgentConfigTests(unittest.TestCase):
                 "MINEBOT_LLM_MODEL": "glm-5.2",
                 "MINEBOT_LLM_API_KEY_ENV": "ANTHROPIC_AUTH_TOKEN",
                 "ANTHROPIC_AUTH_TOKEN": "secret-token-value",
-                "MINEBOT_LLM_BASE_URL": "https://maas-openapi.wanjiedata.com/api/v1/chat/completions",
+                "MINEBOT_LLM_BASE_URL": "https://maas-openapi.example/api/v1/chat/completions",
             }
         )
 
@@ -87,7 +117,7 @@ class AgentConfigTests(unittest.TestCase):
         self.assertEqual(rows[0]["name"], "primary")
         self.assertEqual(rows[0]["kind"], "openai_chat")
         self.assertEqual(rows[0]["model"], "glm-5.2")
-        self.assertEqual(rows[0]["base_url_host"], "https://maas-openapi.wanjiedata.com")
+        self.assertEqual(rows[0]["base_url_host"], "https://maas-openapi.example")
         self.assertEqual(rows[0]["api_key_env"], "ANTHROPIC_AUTH_TOKEN")
         self.assertEqual(rows[0]["model_retry"]["max_retries"], 2)
         self.assertEqual(rows[0]["model_retry"]["client_max_retries"], 0)

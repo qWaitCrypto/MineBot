@@ -25,14 +25,13 @@ from minebot.contract import (
     Action,
     BodyState,
     Event,
-    JsonObject,
     PerceptionResult,
     Result,
 )
 from minebot.game.java_body_adapter import JavaBodyClient
 from minebot.game.chat import sanitize_chat_text
 from minebot.game.errors import BodyProtocolError
-from minebot.game.java_body_protocol import BotEvent, ErrorResponse, Response
+from minebot.game.java_body_protocol import BotEvent, ErrorResponse
 
 _CAPABILITY_GAP = "capability_unavailable"
 _WORLD_READ_SCOPES = frozenset({
@@ -90,7 +89,15 @@ class JavaBody:
 
     # -- reads (wire-native) --------------------------------------------
 
+    def latest_state(self) -> BodyState | None:
+        return getattr(self, "_latest_state", None)
+
     def get_state(self) -> BodyState:
+        state = self._read_state()
+        self._latest_state = state
+        return state
+
+    def _read_state(self) -> BodyState:
         reply = self._read_client.request_response(lambda p: p.body_state(self.bot_name))
         if isinstance(reply, ErrorResponse):
             if reply.code == "body_missing" or reply.payload.get("missing") is True:
@@ -710,20 +717,9 @@ class JavaBody:
                                             allow_ascend=_opt_bool(action.params.get("allow_ascend")),
                                             allow_descend=_opt_bool(action.params.get("allow_descend")),
                                             allow_swim=_opt_bool(action.params.get("allow_swim")),
+                                            aquatic_traversal=_opt_bool(action.params.get("aquatic_traversal")),
                                             max_fall_depth=_opt_int(action.params.get("max_fall_depth")),
-                                            max_water_drop_depth=_opt_int(action.params.get("max_water_drop_depth")),
-                                            allow_break=bool(action.params.get("allow_break", False)),
-                                            break_budget=_opt_int(action.params.get("break_budget")),
-                                            break_context=(
-                                                str(action.params["break_context"])
-                                                if action.params.get("break_context") is not None
-                                                else None
-                                            ),
-                                            denied_mutations=[
-                                                [int(value) for value in pos]
-                                                for pos in (action.params.get("denied_mutations") or ())
-                                                if isinstance(pos, (list, tuple)) and len(pos) == 3
-                                            ])
+                                            max_water_drop_depth=_opt_int(action.params.get("max_water_drop_depth")))
         elif action.name == "collectBlock":
             raw_target = action.params.get("target")
             if not isinstance(raw_target, (list, tuple)) or len(raw_target) != 3:
@@ -742,11 +738,11 @@ class JavaBody:
                 int(action.params["target_y"]),
                 max_steps=_opt_int(action.params.get("max_steps")),
                 max_clear_fall=_opt_int(action.params.get("max_clear_fall")),
+                enter_cavity=action.params.get("enter_cavity") is True,
                 timeout_ticks=_opt_int(action.params.get("timeout_ticks")),
             )
         elif action.name == "ascend":
             outcome = self._client.ascend(
-                max_mutations=_opt_int(action.params.get("max_mutations")),
                 timeout_ticks=_opt_int(action.params.get("timeout_ticks")),
             )
         elif action.name in _ACTION_TERMINALS:

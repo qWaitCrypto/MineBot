@@ -64,7 +64,7 @@ def test_pillar_up_reports_displacement_from_its_column():
     assert result.metrics["position"] == [5, 73, 9]
 
 
-@pytest.mark.parametrize("blocks", [0, 17, True, 1.5])
+@pytest.mark.parametrize("blocks", [0, 49, True, 1.5])
 def test_pillar_up_rejects_unbounded_or_non_integer_counts(blocks):
     tool = _pillar_up_tool(ProtectionTransactions(FakeWork()))
     with pytest.raises(ValueError):
@@ -171,6 +171,7 @@ def test_pillar_up_reports_missing_blocks_before_moving():
     result = _pillar_up_tool(ProtectionTransactions(work)).callable({})
     assert not result.success and result.reason == "not_enough_blocks"
     assert result.metrics["blocks_needed"] == 3 and result.metrics["blocks_held"] == 2
+    assert "dirt" in result.metrics["scaffold_blocks"] and "sand" not in result.metrics["scaffold_blocks"]
     assert work.calls == []
 
 
@@ -194,3 +195,46 @@ def test_pillar_up_dispatches_the_native_pillar_controller_on_the_real_client():
     assert sent[0].name == "pillarUp" and sent[0].params["blocks"] == 3
     assert work.calls == []
     assert result.metrics["blocks_raised"] == 3
+
+
+@pytest.mark.parametrize("placed,foundation,end,reason,rise", [
+    (0, 0, 71, "placement_support_missing", 0),
+    (0, 3, 70, "pillar_budget_below_feet", 0),
+    (3, 1, 72, "pillar_partial_height", 2),
+    (1, 2, 70, "under_water", 0),
+])
+def test_native_pillar_separates_footing_and_float_from_ascent(placed, foundation, end, reason, rise):
+    class Objective:
+        def execute(self, action):
+            return SimpleNamespace(ok=True, accepted=True, complete=False, error=None, data={})
+
+        def await_action_terminal(self, action_id, timeout_s):
+            return SimpleNamespace(name="pillarUpDone", data={
+                "reason": reason, "pillar": {"raised": placed, "foundation": foundation},
+            })
+
+    work = FakeWork(final=end)
+    work.body = SimpleNamespace(get_state=iter([
+        SimpleNamespace(pos=(4.5, 70, 9.5), inventory_counts={"cobblestone": 5}),
+        SimpleNamespace(pos=(4.5, end, 9.5)),
+    ]).__next__)
+    result = _pillar_up_tool(ProtectionTransactions(work, objective_body=Objective())).callable({})
+    assert not result.success and result.reason == reason
+    assert result.metrics["blocks_raised"] == rise
+    assert result.metrics["blocks_placed"] == placed
+    assert result.metrics["foundation_needed"] == foundation
+
+
+def test_only_feet_collision_offers_the_timed_ascent():
+    from minebot.body.block_work import _placement_collision
+    feet = (1.5, 65, 2.5)
+    assert "pillar_up" in _placement_collision(feet, (1, 65, 2), purpose="build").next_suggestion
+    assert "pillar_up" not in _placement_collision(feet, (1, 66, 2), purpose="build").next_suggestion
+
+
+def test_shield_without_target_leaves_incoming_direction_to_the_client():
+    body = ShieldActionBody(entities=[])
+    action = _raise_shield_tool(ProtectionTransactions(SimpleNamespace(body=body)))
+    assert action.callable({"duration_ticks": 15}).success
+    assert body.actions[0].params["duration_ticks"] == 15
+    assert "target_uuid" not in body.actions[0].params

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -13,6 +12,7 @@ from minebot.contract import (
     BodyState,
     ProgressFacts,
 )
+from minebot.contract.progress import MELEE_PARTIAL_REASONS, observed_melee_health
 
 
 @dataclass(frozen=True)
@@ -22,6 +22,10 @@ class ProgressStep:
     fingerprint: str
     success: bool | None = None
     neutral: bool = False
+
+
+def _rose(before: float | None, after: float | None) -> bool:
+    return before is not None and after is not None and after > before
 
 
 def progress_snapshot(state: BodyState) -> BodyState | None:
@@ -57,7 +61,7 @@ def material_progress_evidence(
     if successful_body_action:
         if tuple(round(value, 1) for value in before.pos) != tuple(round(value, 1) for value in after.pos):
             evidence.append("completed_movement")
-        if after.health > before.health or after.food > before.food:
+        if _rose(before.health, after.health) or _rose(before.food, after.food):
             evidence.append("survival_improvement")
         if before.oxygen is not None and after.oxygen is not None and after.oxygen > before.oxygen:
             evidence.append("oxygen_recovered")
@@ -68,30 +72,13 @@ def material_progress_evidence(
 
 def combat_progress_evidence(result: dict[str, object]) -> tuple[str, ...]:
     """Use target-locked terminal observations, not swings or a success label."""
-    metrics = result.get("metrics")
-    if not isinstance(metrics, dict):
+    change = observed_melee_health(result.get("metrics"))
+    if change is None:
         return ()
-    if (
-        metrics.get("event") != "engageDone"
-        or not isinstance(metrics.get("action_id"), str)
-        or not metrics["action_id"]
-        or not isinstance(metrics.get("target_uuid"), str)
-        or not metrics["target_uuid"]
-        or metrics.get("target_id") != metrics["target_uuid"]
-        or metrics.get("persistent_target") is not True
-        or metrics.get("damage_observed") is not True
-    ):
-        return ()
-    initial, final = metrics.get("target_initial_health"), metrics.get("target_health")
-    if any(type(value) not in (int, float) or not math.isfinite(value) for value in (initial, final)):
-        return ()
-    if not initial > final >= 0:
-        return ()
+    _, final = change
     if result.get("success") is True and result.get("reason") == "killed" and final == 0:
         return ("observed_target_defeat",)
-    if result.get("success") is False and result.get("reason") in {
-        "timeout", "disengaged_low_health", "no_path",
-    }:
+    if result.get("success") is False and result.get("reason") in MELEE_PARTIAL_REASONS:
         return ("observed_target_damage",)
     return ()
 
@@ -161,11 +148,11 @@ class ProgressAuthority:
                 continue
 
     def fingerprint(self, state: BodyState) -> str:
-        if state.food is None:
-            raise ValueError("BodyState.food is required for progress fingerprint")
         pos = ",".join(f"{value:.1f}" for value in state.pos)
-        health = f"{state.health:.1f}"
-        return "|".join([pos, health, str(int(state.food)), state.inventory_hash])
+        # An unreported vital reads as "?", never as 0.
+        health = "?" if state.health is None else f"{state.health:.1f}"
+        food = "?" if state.food is None else str(int(state.food))
+        return "|".join([pos, health, food, state.inventory_hash])
 
     def observe_step(self, action_key: tuple[Any, ...], fingerprint: str) -> None:
         capture = self._active_capture()

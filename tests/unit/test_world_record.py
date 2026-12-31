@@ -1,4 +1,4 @@
-"""The Body's own record of its places (vision-and-home-20261028.md §7.7)."""
+"""The Body's own record of its places."""
 import json
 
 from minebot.app import world_record as wr
@@ -9,7 +9,7 @@ from minebot.app.world_record import WorldRecord, observe_tool_result
 from minebot.brain.progress import ProgressAuthority
 from minebot.brain.registry import RegisteredTool, ToolSidecar, WeldContext, execute_tool
 from minebot.contract import ToolResult
-from tests.unit.test_agent_a6_runtime import REGION, RuntimeBody
+from tests.unit.test_agent_a6_runtime import RuntimeBody
 
 NETHER = "minecraft:the_nether"
 OVERWORLD = "minecraft:overworld"
@@ -276,7 +276,7 @@ def test_the_registry_shows_read_results_to_its_observer():
 def test_the_composed_runtime_feeds_tool_results_into_the_life_store_world(tmp_path):
     life = LifeStore(tmp_path, RuntimeScope("server", "world", "Bot1"))
     parts = build_phase1_agent_runtime(body=RuntimeBody(), goal_text="", model_provider=None,
-                                       config=Phase1RuntimeConfig(natural_region=REGION, life_store=life))
+                                       config=Phase1RuntimeConfig(life_store=life))
     parts.runtime.last_known_body_state = {"dimension": "the_nether"}
     weld = parts.runtime.weld_context
     weld.read_result_observer("read_container", {"pos": [1, 64, 2]}, {"success": True, "reason": "container_read", "metrics": {
@@ -287,3 +287,14 @@ def test_the_composed_runtime_feeds_tool_results_into_the_life_store_world(tmp_p
     assert life.world.path == life.path.with_suffix(".world.jsonl")
     assert life.world.place(NETHER, [1, 64, 2])["items"] == {"gold_ingot": 2}
     assert life.world.place(NETHER, [3, 64, 2])["items"] == {"coal": 1}
+
+
+def test_missing_bed_is_not_a_sleep_target_even_if_the_drop_was_lost(tmp_path):
+    world = record(tmp_path)
+    for x, present in ((126, False), (128, True)):
+        pos = [x, 190, 131]
+        observe_tool_result(world, "place_bed_and_sleep", {}, {
+            "success": False, "reason": "bed_not_recovered",
+            "metrics": {"bed_position": pos, "bed_placed": True, "bed_recovered": False,
+                        "bed_present": present, "bed_inventory_after": 0}}, OVERWORLD)
+        assert ("gone" in world.place(OVERWORLD, pos)) is (not present)

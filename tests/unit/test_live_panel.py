@@ -26,7 +26,7 @@ from minebot.panel.views import PAGES, render
 from minebot.panel.views.common import Frame
 
 ATTEMPT_5 = Path(os.environ.get("MINEBOT_ATTEMPT5_TRACE",
-                                "logs/house-decor-20261008-231202/attempt-5-baritone-execution/trace.jsonl"))
+                                "logs/house-replay/trace.jsonl"))
 EDIT = {"index": 0, "pos": [10, 127, -40], "before": "oak_planks", "after": "air", "op": "break",
         "action_kind": "clear", "target": False, "tick": 12}
 
@@ -55,7 +55,8 @@ def native_sample(**overrides):
                      {"type": "sheep", "name": "Sheep", "pos": [40.0, 64.0, 0.0], "dist2": 900.0, "hostile": False}],
         "navigation": {"src": [10, 128, -40], "dest": [10, 119, -40], "movement": "MovementFall", "path_position": 1,
                        "path_movements": 2, "idle_ms": 120, "pending_break": [[10, 127, -40]], "pending_place": [],
-                       "unrelated": 1},
+                       "unrelated": 1, "no_progress_ms": 1620, "instinct_ms": 2000,
+                       "instinct_since_progress_ms": 1500, "last_instinct": "avert_blow"},
         "goal_active": True, "builder_active": False, "pathing": True, "baritone_goal": "GoalBlock{10,119,-40}",
         "path_events": {"CALC_STARTED": 1}, "heap_used_bytes": 1,
     }
@@ -66,10 +67,14 @@ def native_sample(**overrides):
 # ----------------------------------------------------------------- projection and telemetry
 
 def test_projection_keeps_panel_fields_and_drops_the_rest():
-    frame = project_progress(native_sample())
+    frame = project_progress(native_sample(builder_held=True))
+    assert frame["builder_held"] is True
     assert frame["pos"] == [10.54, 128.0, -39.5]
     assert frame["processes"]["goal"] is True and frame["processes"]["builder"] is False
     assert "unrelated" not in frame["navigation"] and frame["navigation"]["movement"] == "MovementFall"
+    nav = frame["navigation"]
+    assert nav["no_progress_ms"] == nav["idle_ms"] + nav["instinct_since_progress_ms"]
+    assert nav["last_instinct"] == "avert_blow" and nav["instinct_ms"] == 2000
     assert frame["entities_near"][0] == {"type": "zombie", "dist": 4.0, "hostile": True, "name": "Zombie",
                                          "pos": [14.0, 128.0, -39.0]}
     assert frame["hotbar"][1] == ["dirt", 41]

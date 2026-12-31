@@ -7,6 +7,7 @@ from math import isfinite
 from time import monotonic
 
 from minebot.contract import Body, PerceptionResult, Position, perception_next_cursor
+from minebot.contract.messages import sample_metadata
 from minebot.game.navigation import GridCell, GridWorld
 
 
@@ -143,6 +144,7 @@ def read_block_facts(
     page_size: int = 64,
     failure_label: str = "read",
     include_standing: bool = False,
+    allow_unloaded: bool = False,
 ) -> dict[Position, PerceptionResult]:
     """Read authoritative ``blockAt`` facts for many positions in one pass.
 
@@ -154,8 +156,8 @@ def read_block_facts(
     ``blockAt``-shaped ``PerceptionResult`` so existing predicates consume it
     unchanged.
 
-    Honesty: raises ``ValueError`` on any incomplete perception (matching
-    ``read_block_cells_tiled``) rather than seeding callers with invented cells.
+    By default an incomplete perception raises ValueError. A partial tally can opt in
+    to explicit UNKNOWN cells from unloaded chunks. Missing positions still fail.
     """
 
     if page_size < 1:
@@ -165,12 +167,17 @@ def read_block_facts(
     requested = {(int(p[0]), int(p[1]), int(p[2])) for p in positions}
     bot_name = getattr(body, "bot_name", "")
     facts: dict[Position, PerceptionResult] = {}
+    capture_size = getattr(body, "max_block_cells_per_snapshot", page_size)
     offset = 0
     while offset < len(cells):
-        request_cells = cells[offset : offset + page_size]
+        request_cells = cells[offset : offset + capture_size]
         start = 0
+        snapshot_id = None
+        unloaded = False
         while start is not None:
             params = {"cells": request_cells, "start": start, "limit": page_size}
+            if snapshot_id is not None:
+                params["snapshot_id"] = snapshot_id
             if include_standing:
                 params["include_standing"] = True
             perception = body.perceive(
@@ -188,26 +195,32 @@ def read_block_facts(
             response_cells = perception.data.get("cells") or []
             if not isinstance(response_cells, list):
                 raise ValueError(f"blockCells {failure_label} returned malformed cells at start={absolute_start}")
-            for cell in perception.data.get("cells") or []:
+            sample = sample_metadata(perception.data)
+            if snapshot_id is not None and sample.get("snapshot_id") != snapshot_id:
+                raise ValueError(f"blockCells {failure_label} changed snapshots at start={absolute_start}")
+            snapshot_id = sample.get("snapshot_id")
+            for cell in response_cells:
                 pos = (int(cell["x"]), int(cell["y"]), int(cell["z"]))
                 if pos not in requested:
                     raise ValueError(
                         f"blockCells {failure_label} returned unexpected cell {list(pos)} at start={absolute_start}"
                     )
+                if cell.get("state") == "UNKNOWN" and cell.get("reason") == "chunk_not_loaded":
+                    unloaded = True
                 facts[pos] = PerceptionResult(
                     bot=bot_name,
                     scope="blockAt",
                     type="perception",
                     ok=True,
                     complete=True,
-                    data=dict(cell),
+                    data={**cell, **sample},
                     uncertainty=[],
                     next=None,
                     error=None,
                 )
             nxt = perception_next_cursor(perception, "next", "nextStart")
             if nxt is None:
-                if not perception.complete:
+                if not perception.complete and not (allow_unloaded and unloaded):
                     raise ValueError(f"blockCells {failure_label} incomplete without next at start={absolute_start}")
                 start = None
             else:

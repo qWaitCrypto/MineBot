@@ -1,0 +1,251 @@
+# Sites found by tools/levers/private_judgments.py that do NOT judge harm. One line each: "key | reason".
+# A key is path::class::name with no line number. Anything the scanner finds that is not listed here and not
+# in private_judgments_baseline.json fails tests/unit/test_private_judgments.py.
+# class a = numeric constant named for danger/reach/radius, b = distance compared to a number or constant, c = per-mob table.
+minecraft/client/body/src/main/java/dev/minebot/client/body/WaterNavigation.java::b::tread:horizontalDistance() vs 0.17 | deadband for correcting lateral drift while treading water
+minecraft/client/body/src/main/java/dev/minebot/client/body/WaterNavigation.java::b::balanceKeys:horizontalDistance() vs .10 | horizontal control deadband while aiming from water
+minecraft/client/body/src/main/java/dev/minebot/client/body/WaterNavigation.java::b::drive:horizontalDistance() vs .17 | aligns the swimmer with the entrance to a vertical shaft
+minebot/app/world_record.py::b::sightings_in:dist vs HERD_RADIUS | groups observations of the same creature type by location
+minebot/app/world_record.py::b::note_sightings:dist vs HERD_RADIUS | merges recent observations of a group at the same place
+minebot/body/use.py::b::UseTransactions._use_on_block.reachable:block_reach vs INTERACTION_RANGE | reach of a player using an item on a block
+minebot/body/use.py::b::UseTransactions._use_on_block:dist vs INTERACTION_RANGE | possible standing positions for using an item on a block
+minebot/brain/obsidian.py::b::in_sight:dist vs MINE_REACH | checks mining reach from a standing position
+minecraft/client/body/src/main/java/dev/minebot/client/body/SpatialSense.java::b::ray:distance vs RAY_RANGE | limits observation to eight sampled columns per compass ray
+minebot/spatial_sense.py::a::SLICE_RADIUS | limits the width of the rendered local observation
+minecraft/client/body/src/main/java/dev/minebot/client/body/WaterNavigation.java::b::reached:horizontalDistanceSqr() vs 0.32 * 0.32 | arrival tolerance for a swim waypoint
+minecraft/client/body/src/main/java/dev/minebot/client/body/WaterNavigation.java::b::drive:horizontalDistance() vs 0.17 | controls forward input near a swim waypoint
+minebot/app/reflex_question.py::b::_run_mobs:dist vs FLEE_CAP | actual move-away participant horizon; not the old narration/history identity cutoff
+minebot/app/reflex_question.py::b::follow_run_place:dist vs SAME_PLACE_BLOCKS | groups consecutive run attempts by their starting place
+minebot/app/runner.py::b::AgentRuntime._observe_body_place:dist vs 32 | detects position discontinuities for immediate Agent context delivery
+minebot/app/spatial_exploration.py::b::SpatialExploration.search:max_distance vs 32 | validates the walk budget an explore_for request asks for
+minebot/app/spatial_exploration.py::a::covered_by_direction:radius | how far around the Body covered ground is counted for observe_environment
+minebot/app/home_view.py::b::place_index:dist vs world_record.SAME_PORTAL_BLOCKS | progress, de-duplication or candidate-cell enumeration, not a harm judgment
+minebot/app/summary_places.py::b::_near:dist vs SAME_PLACE_BLOCKS | progress, de-duplication or candidate-cell enumeration, not a harm judgment
+minebot/body/combat.py::a::DROP_SCAN_RADIUS | search, scan or read radius, or a navigation parameter, not a harm judgment
+minebot/body/pickup.py::a::PickupConfig:around_radius | search, scan or read radius, or a navigation parameter, not a harm judgment
+minebot/app/body_capability_tools.py::a::ENTITY_READ_RADIUS | search, scan or read radius, or a navigation parameter, not a harm judgment
+minebot/app/body_loop.py::a::THREAT_READ_INTERVAL_S | timer, counter or priority number, not a distance
+minebot/app/conversation.py::a::CONVERSATION_WINDOW_KEEP_CHARS | timer, counter or priority number, not a distance
+minebot/app/decision_client.py::a::DecisionPriority:THREAT | timer, counter or priority number, not a distance
+minebot/app/fact_view.py::a::REMEMBERED_NEAR_BLOCKS | picks which remembered places a frame lists, nearest first; it judges no harm
+minebot/app/home_view.py::b::_furnace_groups:dist vs FURNACE_GROUP_BLOCKS | interaction reach or approach band of the Body to a block, item or player, not a harm judgment
+minebot/app/real_server_session.py::a::InteractiveScenarioContext.spawn_husk_near_bot:distance | argument validation or exploration waypoint bound, not a harm judgment
+minebot/app/real_server_session.py::b::InteractiveScenarioContext.spawn_husk_near_bot:distance vs 1 | argument validation or exploration waypoint bound, not a harm judgment
+minebot/app/real_server_session.py::b::InteractiveScenarioContext.spawn_husk_near_bot:distance vs 8 | argument validation or exploration waypoint bound, not a harm judgment
+minebot/app/reflex_question.py::b::at_home:player_distance vs AT_PLACE_BLOCKS | interaction reach or approach band of the Body to a block, item or player, not a harm judgment
+minebot/app/reflex_question.py::b::end_bed_options:dist vs 4.5 | interaction reach or approach band of the Body to a block, item or player, not a harm judgment
+minebot/app/reflex_question.py::b::idle_options:distance vs 2 | interaction reach or approach band of the Body to a block, item or player, not a harm judgment
+minebot/app/reflex_question.py::b::known_furnaces:distance vs FURNACE_FACT_BLOCKS | interaction reach or approach band of the Body to a block, item or player, not a harm judgment
+minebot/app/reflex_tools.py::a::PACE_KEPT | timer, counter or priority number, not a distance
+minebot/app/runner.py::a::DANGER_EPISODE_GAP_S | timer, counter or priority number, not a distance
+minebot/app/spatial_exploration.py::a::SpatialExploration.observe:radius | search, scan or read radius, or a navigation parameter, not a harm judgment
+minebot/app/turn_recall.py::a::TURN_RECALL_RADIUS | search, scan or read radius, or a navigation parameter, not a harm judgment
+minebot/app/world_record.py::b::WorldRecord.sighted:dist vs 4 | progress, de-duplication or candidate-cell enumeration, not a harm judgment
+minebot/app/world_record.py::b::_near:dist vs SAME_PORTAL_BLOCKS | progress, de-duplication or candidate-cell enumeration, not a harm judgment
+minebot/body/block_approach.py::a::GetToBlockConfig:interaction_radius | interaction reach or approach band of the Body to a block, item or player, not a harm judgment
+minebot/body/block_approach.py::a::GetToBlockConfig:search_radius | search, scan or read radius, or a navigation parameter, not a harm judgment
+minebot/body/block_approach.py::b::_validate_request:search_radius vs 1 | search, scan or read radius, or a navigation parameter, not a harm judgment
+minebot/body/block_work.py::a::BlockWork.search_for_block:interaction_radius | interaction reach or approach band of the Body to a block, item or player, not a harm judgment
+minebot/body/block_work.py::a::BlockWork.search_for_block:search_radius | search, scan or read radius, or a navigation parameter, not a harm judgment
+minebot/body/block_work.py::a::BlockWork:PLACE_HERE_VERTICAL_RADIUS | search, scan or read radius, or a navigation parameter, not a harm judgment
+minebot/body/block_work.py::a::BlockWork:SHAFT_ALIGNMENT_RADIUS | search, scan or read radius, or a navigation parameter, not a harm judgment
+minebot/body/block_work.py::b::BlockWork.mine_block:reach vs self.MINE_INTERACTION_RANGE | interaction reach or approach band of the Body to a block, item or player, not a harm judgment
+minebot/body/block_work.py::b::BlockWork.place_here:radius vs 1 | search, scan or read radius, or a navigation parameter, not a harm judgment
+minebot/body/block_work.py::b::_surface_lateral_columns:radius vs 1 | search, scan or read radius, or a navigation parameter, not a harm judgment
+minebot/body/block_work.py::b::_surface_scan_targets:radius vs 1 | search, scan or read radius, or a navigation parameter, not a harm judgment
+minebot/body/cluster_collection.py::b::_await_with_progress:dist vs NO_PROGRESS_TRAVEL_BLOCKS | progress, de-duplication or candidate-cell enumeration, not a harm judgment
+minebot/body/cluster_collection.py::b::_await_with_progress:dist vs STILL_BLOCKS | progress, de-duplication or candidate-cell enumeration, not a harm judgment
+minebot/body/combat.py::b::CombatTransactions.engage_entity:attack_range vs 1.2 | argument validation or exploration waypoint bound, not a harm judgment
+minebot/body/combat.py::b::CombatTransactions.ranged_attack:max_range vs 2 | argument validation or exploration waypoint bound, not a harm judgment
+minebot/body/container.py::a::ContainerTransactions.transfer_nearest_container:search_radius | search, scan or read radius, or a navigation parameter, not a harm judgment
+minebot/body/furnace.py::a::FurnaceTransactions.clear_nearest_furnace:search_radius | search, scan or read radius, or a navigation parameter, not a harm judgment
+minebot/body/furnace.py::a::FurnaceTransactions.collect_finished_nearby:search_radius | search, scan or read radius, or a navigation parameter, not a harm judgment
+minebot/body/furnace.py::a::FurnaceTransactions.smelt_nearest_furnace:search_radius | search, scan or read radius, or a navigation parameter, not a harm judgment
+minebot/body/furnace.py::a::FurnaceTransactions.smelt_with_nearby_temporary_furnace:radius | search, scan or read radius, or a navigation parameter, not a harm judgment
+minebot/body/furnace.py::a::FurnaceTransactions.smelt_with_temporary_furnace:place_radius | search, scan or read radius, or a navigation parameter, not a harm judgment
+minebot/body/furnace.py::b::FurnaceTransactions.smelt_with_nearby_temporary_furnace:radius vs 1 | search, scan or read radius, or a navigation parameter, not a harm judgment
+minebot/body/interaction.py::a::HANDOFF_MAX_DISTANCE | interaction reach or approach band of the Body to a block, item or player, not a harm judgment
+minebot/body/interaction.py::a::HANDOFF_MIN_DISTANCE | interaction reach or approach band of the Body to a block, item or player, not a harm judgment
+minebot/body/interaction.py::a::InteractionTransactions.activate_switch:search_radius | search, scan or read radius, or a navigation parameter, not a harm judgment
+minebot/body/interaction.py::a::InteractionTransactions.close_openable:search_radius | search, scan or read radius, or a navigation parameter, not a harm judgment
+minebot/body/interaction.py::a::InteractionTransactions.deactivate_switch:search_radius | search, scan or read radius, or a navigation parameter, not a harm judgment
+minebot/body/interaction.py::a::InteractionTransactions.follow_player:max_distance | interaction reach or approach band of the Body to a block, item or player, not a harm judgment
+minebot/body/interaction.py::a::InteractionTransactions.follow_player:min_distance | interaction reach or approach band of the Body to a block, item or player, not a harm judgment
+minebot/body/interaction.py::a::InteractionTransactions.follow_player:search_radius | search, scan or read radius, or a navigation parameter, not a harm judgment
+minebot/body/interaction.py::a::InteractionTransactions.give_player:search_radius | search, scan or read radius, or a navigation parameter, not a harm judgment
+minebot/body/interaction.py::a::InteractionTransactions.go_to_bed:search_radius | search, scan or read radius, or a navigation parameter, not a harm judgment
+minebot/body/interaction.py::a::InteractionTransactions.go_to_player:max_distance | interaction reach or approach band of the Body to a block, item or player, not a harm judgment
+minebot/body/interaction.py::a::InteractionTransactions.go_to_player:search_radius | search, scan or read radius, or a navigation parameter, not a harm judgment
+minebot/body/interaction.py::a::InteractionTransactions.open_openable:search_radius | search, scan or read radius, or a navigation parameter, not a harm judgment
+minebot/body/interaction.py::a::InteractionTransactions.search_for_entity:max_distance | interaction reach or approach band of the Body to a block, item or player, not a harm judgment
+minebot/body/interaction.py::a::InteractionTransactions.search_for_entity:search_radius | search, scan or read radius, or a navigation parameter, not a harm judgment
+minebot/body/interaction.py::a::InteractionTransactions.set_openable_state:search_radius | search, scan or read radius, or a navigation parameter, not a harm judgment
+minebot/body/interaction.py::a::InteractionTransactions.set_switch_state:search_radius | search, scan or read radius, or a navigation parameter, not a harm judgment
+minebot/body/interaction.py::a::InteractionTransactions.till_farmland:search_radius | search, scan or read radius, or a navigation parameter, not a harm judgment
+minebot/body/interaction.py::b::InteractionTransactions.give_player:refreshed_distance vs HANDOFF_MAX_DISTANCE | interaction reach or approach band of the Body to a block, item or player, not a harm judgment
+minebot/body/interaction.py::b::InteractionTransactions.sow_crop:initial_distance vs INTERACTION_RANGE | interaction reach or approach band of the Body to a block, item or player, not a harm judgment
+minebot/body/interaction.py::b::_approach_bed_target:final_distance vs INTERACTION_RANGE | interaction reach or approach band of the Body to a block, item or player, not a harm judgment
+minebot/body/interaction.py::b::_approach_bed_target:initial_distance vs INTERACTION_RANGE | interaction reach or approach band of the Body to a block, item or player, not a harm judgment
+minebot/body/interaction.py::b::_approach_openable_target:final_distance vs INTERACTION_RANGE | interaction reach or approach band of the Body to a block, item or player, not a harm judgment
+minebot/body/interaction.py::b::_approach_openable_target:initial_distance vs INTERACTION_RANGE | interaction reach or approach band of the Body to a block, item or player, not a harm judgment
+minebot/body/interaction_support.py::a::ENTITY_STAND_ARRIVAL_RADIUS | interaction reach or approach band of the Body to a block, item or player, not a harm judgment
+minebot/body/inventory.py::a::InventoryTransactions.craft_recipe:search_radius | search, scan or read radius, or a navigation parameter, not a harm judgment
+minebot/body/inventory.py::a::InventoryTransactions.craft_recipe:temporary_table_radius | search, scan or read radius, or a navigation parameter, not a harm judgment
+minebot/body/navigation.py::a::MOVE_AWAY_LEVELS | progress, de-duplication or candidate-cell enumeration, not a harm judgment
+minebot/body/navigation.py::a::MOVE_AWAY_OFFSETS | progress, de-duplication or candidate-cell enumeration, not a harm judgment
+minebot/body/navigation.py::a::NavigationRunConfig:recovery_detour_distances | progress, de-duplication or candidate-cell enumeration, not a harm judgment
+minebot/body/navigation.py::a::NavigationRunConfig:server_grid_radius | search, scan or read radius, or a navigation parameter, not a harm judgment
+minebot/body/navigation.py::a::NavigationTransactions.follow_entity:keep_distance | search, scan or read radius, or a navigation parameter, not a harm judgment
+minebot/body/navigation.py::b::_navigation_progress_evidence.visit:_position_distance vs 0.25 | progress, de-duplication or candidate-cell enumeration, not a harm judgment
+minebot/body/navigation.py::b::_recovery_goal_candidates:distance_value vs 1 | progress, de-duplication or candidate-cell enumeration, not a harm judgment
+minebot/body/navigation.py::b::navigation_swim_upgrade_allowed:_position_distance vs 0.25 | progress, de-duplication or candidate-cell enumeration, not a harm judgment
+minebot/body/navigation.py::b::navigation_zero_progress:_position_distance vs 0.25 | progress, de-duplication or candidate-cell enumeration, not a harm judgment
+minebot/body/objective_navigation.py::a::ObjectiveNavigationTransactions.follow_entity:keep_distance | search, scan or read radius, or a navigation parameter, not a harm judgment
+minebot/body/pickup.py::a::PickupConfig:arrival_radius | interaction reach or approach band of the Body to a block, item or player, not a harm judgment
+minebot/body/pickup.py::a::PickupConfig:radius | search, scan or read radius, or a navigation parameter, not a harm judgment
+minebot/body/pickup.py::b::_validate_config:radius vs 1 | search, scan or read radius, or a navigation parameter, not a harm judgment
+minebot/body/reach.py::a::ReachIntent:interaction_radius | interaction reach or approach band of the Body to a block, item or player, not a harm judgment
+minebot/body/resource_collection.py::a::ResourceCollectionConfig:search_radius | search, scan or read radius, or a navigation parameter, not a harm judgment
+minebot/body/resource_collection.py::a::ResourceCollectionConfig:tree_domain_search_radius | search, scan or read radius, or a navigation parameter, not a harm judgment
+minebot/body/resource_collection.py::b::_route_progress_navigation_terminal:_distance_between vs 0.25 | progress, de-duplication or candidate-cell enumeration, not a harm judgment
+minebot/body/resource_collection.py::b::_selected_target:_mining_reach_distance vs BlockWork.MINE_INTERACTION_RANGE | interaction reach or approach band of the Body to a block, item or player, not a harm judgment
+minebot/body/use.py::a::UseTransactions.use_on_entity:max_distance | interaction reach or approach band of the Body to a block, item or player, not a harm judgment
+minebot/body/use.py::a::UseTransactions.use_on_entity:search_radius | search, scan or read radius, or a navigation parameter, not a harm judgment
+minebot/body/use.py::a::_ITEM_SCAN_REACH | search, scan or read radius, or a navigation parameter, not a harm judgment
+minebot/body/use.py::b::_recover_line_of_sight:dist vs 0.75 | line-of-sight recovery stand distance for a block interaction, not a harm judgment
+minebot/body/world_read.py::a::refresh_grid_world_around:h_radius | search, scan or read radius, or a navigation parameter, not a harm judgment
+minebot/brain/composition.py::a::COMPOSITION_WORKSTATION_SEARCH_RADIUS | search, scan or read radius, or a navigation parameter, not a harm judgment
+minebot/brain/composition.py::b::collect_resource:radius vs 1 | search, scan or read radius, or a navigation parameter, not a harm judgment
+minebot/brain/obsidian.py::a::FACE_REACH | interaction reach or approach band of the Body to a block, item or player, not a harm judgment
+minebot/brain/obsidian.py::a::FLOW_REACH | water or lava flow geometry for pouring, not a threat to the Body
+minebot/brain/obsidian.py::a::SEARCH_RADIUS | search, scan or read radius, or a navigation parameter, not a harm judgment
+minebot/brain/obsidian.py::b::_stand_for:dist vs SCOOP_RANGE | interaction reach or approach band of the Body to a block, item or player, not a harm judgment
+minebot/brain/obsidian.py::b::_stand_for:reach vs FACE_REACH | interaction reach or approach band of the Body to a block, item or player, not a harm judgment
+minebot/camera/control/follow.py::a::FollowConfig:distance | search, scan or read radius, or a navigation parameter, not a harm judgment
+minebot/camera/control/follow.py::b::FollowConfig.__post_init__:distance vs 0.1 | search, scan or read radius, or a navigation parameter, not a harm judgment
+minebot/camera/service.py::a::_OBSERVER_CLOSE_TIMEOUT_S | search, scan or read radius, or a navigation parameter, not a harm judgment
+minebot/game/body.py::a::ScarpetBody.attack_entity:radius | search, scan or read radius, or a navigation parameter, not a harm judgment
+minebot/game/body.py::a::ScarpetBody.ranged_attack:radius | search, scan or read radius, or a navigation parameter, not a harm judgment
+minebot/game/navigation.py::a::GoalNear:radius | search, scan or read radius, or a navigation parameter, not a harm judgment
+minebot/game/navigation.py::b::GoalAvoid.__post_init__:min_distance vs 1 | interaction reach or approach band of the Body to a block, item or player, not a harm judgment
+minebot/panel/projection.py::a::NEAR_ENTITY_LIMIT | count of entities shown on the panel, not a distance
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::a::KEEP_DIRECTIONS | timer, counter or priority number, not a distance
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::a::KEEP_HURT_TICKS | timer, counter or priority number, not a distance
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::a::KEEP_NO_POINT_TICKS | timer, counter or priority number, not a distance
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::a::OPEN_REACH | search, scan or read radius, or a navigation parameter, not a harm judgment
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::a::OUT_OF_REACH_HITS | timer, counter or priority number, not a distance
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::a::STEP_REACH | search, scan or read radius, or a navigation parameter, not a harm judgment
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::addLiquids:liquidsAt vs 40 | timer, counter or priority number, not a distance
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::attackEntity:inflate 32.0 | search radius around the Body or a target for a read or an action, not a harm judgment
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::clearAimPoint:distanceToSqr()) vs 400.0 | geometry of the Body's own task (arrival, aiming, keep_moving circle, entity bookkeeping) not a harm judgment
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::collectionOpenSpace:distManhattan() vs 32 | argument validation or exploration waypoint bound, not a harm judgment
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::companionOf:distManhattan() vs 1 | interaction reach or approach band of the Body to a block, item or player, not a harm judgment
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::dropItem:inflate 32.0 | search radius around the Body or a target for a read or an action, not a harm judgment
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::keepAreaPoint:distSqr() vs 2.0 | geometry of the Body's own task (arrival, aiming, keep_moving circle, entity bookkeeping) not a harm judgment
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::keepAreaPoint:distance vs 3.0 | geometry of the Body's own task (arrival, aiming, keep_moving circle, entity bookkeeping) not a harm judgment
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::keepMovingPoint:distSqr() vs 2.0 | geometry of the Body's own task (arrival, aiming, keep_moving circle, entity bookkeeping) not a harm judgment
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::noteBlasts:distanceToSqr() vs 96.0 * 96.0 | geometry of the Body's own task (arrival, aiming, keep_moving circle, entity bookkeeping) not a harm judgment
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::noteBlasts:inflate 96.0 | search radius around the Body or a target for a read or an action, not a harm judgment
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::observeNavigation:inflate 12.0 | search radius around the Body or a target for a read or an action, not a harm judgment
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::observeShieldBlock:distanceToSqr() vs 2.25 | geometry of the Body's own task (arrival, aiming, keep_moving circle, entity bookkeeping) not a harm judgment
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::rangedNonLivingTarget:inflate 64.0 | search radius around the Body or a target for a read or an action, not a harm judgment
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::retarget:inflate 64.0 | search radius around the Body or a target for a read or an action, not a harm judgment
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::staredFace:inflate 64.0 | search radius around the Body or a target for a read or an action, not a harm judgment
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::tick:distanceToSqr()) vs 64 | geometry of the Body's own task (arrival, aiming, keep_moving circle, entity bookkeeping) not a harm judgment
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::tickFight:outOfReachHits vs OUT_OF_REACH_HITS | timer, counter or priority number, not a distance
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::tickFight:reachBestTick vs NO_GROUND_TICKS | timer, counter or priority number, not a distance
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::tickHandoff:call GoalRunAway | interaction reach or approach band of the Body to a block, item or player, not a harm judgment
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::tickHandoff:distanceTo() vs 1.5 | interaction reach or approach band of the Body to a block, item or player, not a harm judgment
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::tickHandoff:distanceToSqr() vs 9.0 | interaction reach or approach band of the Body to a block, item or player, not a harm judgment
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::tickHandoff:inflate 32.0 | search radius around the Body or a target for a read or an action, not a harm judgment
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::tickPlaceBedAndSleep:inflate 6 | search radius around the Body or a target for a read or an action, not a harm judgment
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::tickShelter:inflate 32 | search radius around the Body or a target for a read or an action, not a harm judgment
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::tickShelterPort:inflate 32 | search radius around the Body or a target for a read or an action, not a harm judgment
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::tickUseItem:distanceToSqr()) vs 25 | interaction reach or approach band of the Body to a block, item or player, not a harm judgment
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::a::REACH_STAND_ACROSS | search, scan or read radius, or a navigation parameter, not a harm judgment
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::a::REACH_MARGIN | interaction reach or approach band of the Body to a block, item or player, not a harm judgment
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::a::REACH_STAND_TICKS | timer, counter or priority number, not a distance
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::reachFromStand:distanceTo() vs 1.0 | progress, de-duplication or candidate-cell enumeration, not a harm judgment
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::reachFromStand:reachStandTick vs REACH_STAND_TICKS | timer, counter or priority number, not a distance
+minecraft/client/body/src/main/java/dev/minebot/client/body/SightLines.java::a::WATCHER_RADIUS | search, scan or read radius, or a navigation parameter, not a harm judgment
+minecraft/client/body/src/main/java/dev/minebot/client/body/SightLines.java::b::read:distanceTo() vs 128.0 | interaction reach or approach band of the Body to a block, item or player, not a harm judgment
+minecraft/client/body/src/main/java/dev/minebot/client/body/SightLines.java::b::read:distanceTo() vs WATCHER_RADIUS | search, scan or read radius, or a navigation parameter, not a harm judgment
+minebot/body/navigation.py::a::MOVE_AWAY_RADII | search, scan or read radius, or a navigation parameter, not a harm judgment
+minebot/body/use.py::b::_in_arms_reach:dist vs _APPROACH_RADIUS | interaction reach or approach band of the Body to a block, item or player, not a harm judgment
+minebot/app/body_loop.py::b::_same_attempt:dist vs PREEMPTED_MOVED_BLOCKS | groups an item's runs by the place they started from, like _same_situation; not a harm judgment
+minebot/app/body_constraints.py::b::option_verdict:reach vs INTERACTION_RANGE | interaction reach or approach band of the Body to a block, item or player, not a harm judgment
+minebot/app/body_constraints.py::b::moves:reach vs INTERACTION_RANGE | whether an approach tool's target is within interaction reach of the Body (it then works in place), not a harm judgment
+minebot/app/commit_next.py::a::Goal:radius | arrival band around a walk goal, not a harm judgment
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::a::PORTAL_RADIUS | search radius for the nearest loaded portal a crossing names, not a harm judgment
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::nearestPortal:distance vs PORTAL_RADIUS * PORTAL_RADIUS | search radius for the nearest loaded portal a crossing names, not a harm judgment
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::a::SOURCE_RADIUS | radius of the fluid source count a bucket receipt reports, not a harm judgment
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::sourceCensus:distSqr() vs SOURCE_RADIUS * SOURCE_RADIUS | radius of the fluid source count a bucket receipt reports, not a harm judgment
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::a::FLEE_TURN_BLOCKS | path turn distance: where the next flight leg is planned, not where the Body is safe
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::a::FLEE_REPATH_TICKS | timer, counter or priority number, not a distance
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::stopAtCavity:inflate 16 | read radius for the hostiles a cavity_below receipt lists; the stop is decided before it
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::stopAtCavity:distanceTo() vs 16 | read radius for the hostiles a cavity_below receipt lists; the stop is decided before it
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::openCellsBelow:distManhattan() vs 8 | flood-fill bound for counting the open cells under a dug floor
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::a::DRY_SHAFT_RADIUS | search radius for a stand with a dry shaft to suggest, not a harm judgment
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::dryShaftNear:distance vs DRY_SHAFT_RADIUS | search radius for a stand with a dry shaft to suggest, not a harm judgment
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::state:distanceTo() vs EYE_RAY_RANGE | cost bound on sampling the eye-to-body ray, not a danger line
+minecraft/client/body/src/main/java/dev/minebot/client/body/WaterNavigation.java::a::ASCENT_FIRST_REACH | execution bound: travel ticks the way-up table first gathers before it grows
+minecraft/client/body/src/main/java/dev/minebot/client/body/WaterNavigation.java::b::surfaceStep:horizontalDistance() vs 1 | arrival tolerance and step length toward a swim surface destination
+minecraft/client/body/src/main/java/dev/minebot/client/body/WaterNavigation.java::b::facts:distManhattan() vs 16 | which blocked water cells the facts list, nearest first
+minebot/app/body_capability_tools.py::a::DRY_SHAFT_RADIUS | mirror of the client search radius for a dry shaft, used in the suggestion text
+minebot/app/body_constraints.py::b::judge_call:reach vs INTERACTION_RANGE | interaction reach or approach band of the Body to a block, item or player, not a harm judgment
+minebot/app/body_encounter.py::a::EncounterController.__init__:pursue_distance | pursuit bound: a target this far raises target_out_of_reach for the Decision; it judges no danger
+minebot/app/body_handoff.py::b::BodyHandoffLedger.observe_progress:dist vs 0.25 | progress, de-duplication or candidate-cell enumeration, not a harm judgment
+minebot/body/interaction.py::a::InteractionTransactions.watch_entity:search_radius | search, scan or read radius, or a navigation parameter, not a harm judgment
+minebot/body/interaction.py::b::InteractionTransactions.watch_entity:search_radius vs 1 | argument validation or exploration waypoint bound, not a harm judgment
+minebot/body/interaction.py::b::InteractionTransactions.watch_entity:search_radius vs 64 | argument validation or exploration waypoint bound, not a harm judgment
+minebot/body/interaction.py::b::InteractionTransactions.watch_entity:distance vs 64.0 | gaze range of a watch; the camera stops following a target farther than this
+minebot/brain/obsidian.py::a::MINE_REACH | interaction reach or approach band of the Body to a block, item or player, not a harm judgment
+minebot/brain/obsidian.py::b::_stand_for:dist vs FACE_REACH | interaction reach or approach band of the Body to a block, item or player, not a harm judgment
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::a::REACH_SEARCH_SPAN | Bounds the block obstruction search volume, with no judgment of harm.
+minebot/body/navigation.py::a::PLANNED_ESCAPE_DRIFT | cell-drift tolerance between planning frame and start cell when reusing an offered path target, not a harm judgment
+minecraft/client/body/src/main/java/dev/minebot/client/body/FrontierSearch.java::b::blockedPenalty:bDist vs 1.0 | obstacle-shadow geometry around blocked frontier cells, not a harm judgment
+minebot/body/use.py::b::_clear_ray_to_aim:dist vs INTERACTION_RANGE | interaction reach check for clear line-of-sight face selection, not a harm judgment
+minecraft/client/body/src/main/java/dev/minebot/client/body/InstinctPriority.java::b::levelFooting:distManhattan() vs 1 | Verify consecutive nodes share a face on the same level for crouching.
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::leaveHurtTick:distManhattan() vs 1 | Verify the next foot cell is still adjacent after displacement.
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::kiteOnGround:inflate 8.0 | Bound the entity query for evaluating candidate footwork. Each mob supplies its own strike mechanics.
+minebot/body/block_work.py::b::BlockWork.build_cells.work:dist vs 1 | A newly placed block gives a face to adjacent requested cells.
+minebot/body/capacity.py::b::discard_after_walk:dist vs 4 | Recount free slots after leaving the throw lane and pickup range.
+minebot/game/real_client_body.py::a::ENTITY_SNAPSHOT_RADIUS | matches the 64-block box the native client uses to sample entities in a state
+minebot/game/real_client_body.py::b::RealClientBody._entities_in:radius vs ENTITY_SNAPSHOT_RADIUS | labels incomplete survey coverage outside that box, where only tracked fixed entities are sampled
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::inSweep:distanceSquared vs 9.0 | Vanilla sweep hitbox test for the player's attack.
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::sweepNeutrals:inflate 1.0 | Query box for entities inside the sword sweep.
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::mobCells:call strikeAt | Exposure query with ticks converted to seconds.
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::isActive:landingAt vs 3 | Landing confirmation delay in ticks.
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::leaving:call strikeAt | Exposure query with ticks converted to seconds.
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::tick:landingAt vs 3 | Landing confirmation delay in ticks.
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::shelterDisplaced:distManhattan() vs 2 | Position tolerance for resuming the same shelter.
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::shelterPreparePlacement:distManhattan()) vs 1 | Adjacency to a shelter placement face.
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::applies:distanceToSqr() vs 1.0 | Reuse a failed stand search only while the target position is stable.
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::closeBehindShield:inflate 5 | Broad-phase entity query before measuring actual melee reach.
+minecraft/client/body/src/main/java/dev/minebot/client/body/MineBotClientBody.java::b::carriesToolFor:distManhattan() vs 1 | Adjacent fluid cells in a block dig.
+minecraft/client/body/src/main/java/dev/minebot/client/body/PearlReturn.java::b::find:radius vs 69 | Bounds of a return location search.
+minecraft/client/body/src/main/java/dev/minebot/client/body/WalkHandoff.java::b::WalkHandoff:distance vs 1 | Continuity of successive walk cells.
+minebot/app/act_frame.py::b::bind_attacks:_centre_dist vs MAX_BOW_RANGE | Player's bow selection range.
+minebot/app/body_loop.py::b::BodyLoop._answers_live_danger:reach vs 2 | Minimum supported bow range argument.
+minebot/app/body_loop.py::b::BodyLoop._answers_live_danger:dist vs SHIELD_TARGET_RANGE | Shield target selection range.
+minebot/app/body_program.py::b::_failure_location:block_reach vs INTERACTION_RANGE | Player block interaction range at the end of a step.
+minebot/app/body_program.py::b::_short_walk_chain:dist vs 3.5 | Minimum displacement to summarize a chain of walking steps.
+minebot/app/ledger.py::b::combat_supplies:distance vs MAX_PICKUP_RADIUS ** 2 | Pickup query radius for loose supplies.
+minebot/app/phase1_runtime.py::b::_portal_miss_hint:distance vs 16 | Nearby portal cell search for a missed crossing.
+minebot/app/phase1_runtime.py::b::_move_to_tool.run:distance vs 4 | Report distance to a missed precise walk destination.
+minebot/app/reflex_question.py::b::engaged_mob:dist vs MELEE_OFFER | Candidate search radius for the nearest hostile selector.
+minebot/app/spatial_exploration.py::b::SpatialExploration.search:dist vs 2 | Avoid repeating an exploration sample at the same location.
+minebot/body/combat_facts.py::a::BODY_REACH | Player sword reach.
+minebot/body/combat_facts.py::b::within_sword_reach:distance vs BODY_REACH | Player sword reach measured against the target hitbox.
+minebot/body/interaction_support.py::b::find_nearby_block_search:y_radius vs 64 | Maximum supported block survey height.
+minebot/body/navigation.py::b::NavigationTransactions._move_away_from_reach:radius vs 64 | Bound the fallback scan for a lost target.
+minebot/body/navigation.py::b::NavigationTransactions._move_away_from_reach:call _hostiles_near | Query for tracked hostiles across the client survey area.
+minebot/body/pickup.py::b::_validate_config:radius vs MAX_PICKUP_RADIUS | Validation of the pickup query radius.
+minebot/body/terrain_summary.py::b::walk_sample:radius vs 16 | Sample density scales with the survey radius.
+minebot/body/use.py::b::_stand_rays:dist vs INTERACTION_RANGE | Player block interaction range for a candidate stand.
+minebot/contract/drops.py::a::MAX_PICKUP_RADIUS | Maximum radius accepted by pickup queries.
+minebot/game/entity_target.py::a::NEAR_SLACK | Target match tolerance relative to the requested location.
+minebot/game/entity_target.py::a::NEAREST_HOSTILE_RADIUS | Bound the initial nearest hostile query.
+minebot/game/entity_target.py::a::resolve_entity_target:radius | Default search radius for an entity selector.
+minebot/game/entity_target.py::b::resolve_entity_target:call find_hostiles | Reacquire a previously selected entity in the wider query.
+minebot/game/entity_target.py::a::find_hostiles:radius | Default radius of an entity search.

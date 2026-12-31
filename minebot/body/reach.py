@@ -1,9 +1,8 @@
 """Provider-local reach-domain primitives for block objectives.
 
 This module owns the geometry shared by FakePlayer block interactions.  It does
-not navigate, mutate the world, or make governance decisions; callers still
-own those responsibilities and may attach their own movement/mutation
-profiles to the intent for diagnostics.
+not navigate or mutate the world; callers own those and may attach their own
+movement/mutation profiles to the intent for diagnostics.
 """
 
 from __future__ import annotations
@@ -15,6 +14,7 @@ from typing import TypeVar
 
 from minebot.body.world_read import read_block_facts, standing_height
 from minebot.contract import Body, PerceptionResult, Position, ToolResult
+from minebot.contract.places import HURTING_BLOCKS
 
 
 CARDINAL_OFFSETS: tuple[Position, ...] = (
@@ -50,16 +50,17 @@ class ReachIntent:
     # that an occluded target is rejected before navigation/mine execution.
     require_line_of_sight: bool = False
     max_candidates: int | None = None
-    movement_profile: str = "pure_movement"
-    mutation_profile: str = "none"
-    # ``governed`` keeps a candidate whose feet/head body cell is currently
-    # blocked by an observed SOLID voxel.  The returned candidate is a request
-    # for the navigation layer to clear that cell through its normal mutation
-    # proposal and exact governance recheck; it is not an authorization to
-    # mutate.  LOS remains a hard interaction precondition: a route must not
-    # arrive at a stand that still cannot physically address its target.
+    # ``dig_through`` keeps a candidate whose feet/head body cell is currently
+    # blocked by an observed SOLID voxel.  The returned candidate asks the
+    # navigation layer to clear that cell on the way.  LOS remains a hard
+    # interaction precondition: a route must not arrive at a stand that still
+    # cannot physically address its target.
     clearance_profile: str = "none"
     terminal_predicate: str = "within_interaction_range"
+    # How far out the stands lie: 1 is beside the target; 2 is the ring one block further,
+    # reached over the block between, as a bucket is filled from a pool's rim at a source
+    # one in from it.
+    ring: int = 1
 
 
 @dataclass(frozen=True)
@@ -132,18 +133,10 @@ def block_reach_domains(
 
     state = body.get_state()
     return tuple(
-        _resolve_domain(intent, geometric, facts, state.pos)
+        resolve_reach_domain(intent, geometric, facts, state.pos)
         for intent, geometric in zip(intents, geometries)
     )
 
-
-def block_reach_points(body: Body, intent: ReachIntent) -> list[Position] | ToolResult:
-    """Compatibility adapter for consumers that only need ordered stand cells."""
-
-    domain = block_reach_domain(body, intent)
-    if isinstance(domain, ToolResult):
-        return domain
-    return list(domain.candidates)
 
 
 def block_reach_geometry(intent: ReachIntent) -> tuple[Position, ...]:
@@ -195,7 +188,7 @@ def round_robin_reach_goals(
     return tuple(goals), {goal: tuple(linked) for goal, linked in targets_by_goal.items()}
 
 
-def _resolve_domain(
+def resolve_reach_domain(
     intent: ReachIntent,
     geometric: tuple[Position, ...],
     facts: dict[Position, PerceptionResult],
@@ -268,8 +261,6 @@ def _resolve_domain(
             "candidate_count": len(ordered),
             "geometric_candidate_count": len(geometric),
             "rejected_count": len(rejected),
-            "movement_profile": intent.movement_profile,
-            "mutation_profile": intent.mutation_profile,
             "clearance_profile": intent.clearance_profile,
             "terminal_predicate": intent.terminal_predicate,
             "line_of_sight_required": intent.require_line_of_sight,
@@ -279,12 +270,32 @@ def _resolve_domain(
     )
 
 
+def _block_name(perception: PerceptionResult) -> str:
+    return str(perception.data.get("type") or "").removeprefix("minecraft:")
+
+
 def cell_is_clear(perception: PerceptionResult | None) -> bool:
     return perception is not None and str(perception.data.get("state") or "UNKNOWN") == "CLEAR"
 
 
 def cell_is_liquid(perception: PerceptionResult | None) -> bool:
-    return perception is not None and str(perception.data.get("state") or "UNKNOWN") == "LIQUID"
+    """A cell a liquid fills. The client reads it CLEAR, as a block can go in it, and
+    names the fluid there: a stand in running water is one no route ends at."""
+    if perception is None:
+        return False
+    state = str(perception.data.get("state") or "UNKNOWN")
+    return state in ("LIQUID", "FLUID") or (state == "CLEAR" and bool(perception.data.get("fluid")))
+
+
+def cell_is_water(perception: PerceptionResult | None) -> bool:
+    """True when a liquid cell holds water (not lava or another fluid)."""
+    if not cell_is_liquid(perception):
+        return False
+    data = perception.data if perception is not None else {}
+    kind = str(data.get("fluid_kind") or data.get("fluid") or "").removeprefix("minecraft:").removeprefix("flowing_")
+    if kind:
+        return kind == "water"
+    return str(data.get("type") or "").removeprefix("minecraft:") == "water"
 
 
 def cell_is_solid_support(perception: PerceptionResult | None) -> bool:
@@ -305,7 +316,9 @@ def cell_is_solid_support(perception: PerceptionResult | None) -> bool:
 def _geometric_candidates(intent: ReachIntent) -> tuple[Position, ...]:
     tx, ty, tz = intent.target
     offsets = _vertical_offsets(intent)
-    horizontal = list(CARDINAL_OFFSETS)
+    horizontal = list(CARDINAL_OFFSETS) if intent.ring <= 1 else [
+        (dx, 0, dz) for dx in range(-intent.ring, intent.ring + 1) for dz in range(-intent.ring, intent.ring + 1)
+        if max(abs(dx), abs(dz)) == intent.ring]
     if intent.include_target:
         horizontal.append((0, 0, 0))
     target_center = (tx + 0.5, ty + 0.5, tz + 0.5)
@@ -407,9 +420,19 @@ def _candidate_rejection(
 ) -> dict[str, object] | None:
     if feet is None or head is None or support is None:
         return {"candidate": list(candidate), "reason": "missing_fact"}
+    # A cell that takes health is no stand, whatever its state says: the client reads a
+    # liquid's own cell as clear (a liquid can be replaced), so a lava cell on a stone
+    # floor passed for open ground beside the lava a bucket was to be filled from.
+    hurting = next((cell for cell in (feet, head) if _block_name(cell) in HURTING_BLOCKS), None)
+    if hurting is not None:
+        return {"candidate": list(candidate), "reason": "hurting_place", "block_type": _block_name(hurting)}
+    # A liquid in the cells the Body would stand in, even over a floor it stands on: no
+    # route ends in running water.
+    if not intent.allow_liquid and (cell_is_liquid(feet) or cell_is_liquid(head)):
+        return {"candidate": list(candidate), "reason": "liquid_contact"}
     if standing_height(feet) is not None:
         return None
-    if not intent.allow_liquid and (cell_is_liquid(feet) or cell_is_liquid(head) or cell_is_liquid(support)):
+    if not intent.allow_liquid and cell_is_liquid(support):
         return {"candidate": list(candidate), "reason": "liquid_contact"}
     if not (cell_is_clear(feet) or (intent.allow_liquid and cell_is_liquid(feet))):
         return {
@@ -438,9 +461,9 @@ def _candidate_rejection(
 
 
 def _can_defer_clearance(intent: ReachIntent, rejection: dict[str, object]) -> bool:
-    """Return whether a solid obstruction may be handed to governed navigation."""
+    """Return whether a solid obstruction may be left for the walk to dig through."""
 
-    if intent.clearance_profile != "governed":
+    if intent.clearance_profile != "dig_through":
         return False
     if rejection.get("reason") not in {"feet_blocked", "head_blocked"}:
         return False

@@ -7,16 +7,16 @@
 from __future__ import annotations
 
 import argparse
-from collections import Counter, defaultdict
 import json
 import math
-from pathlib import Path
 import sys
+from collections import Counter, defaultdict
+from pathlib import Path
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from tools.decision_replay.common import FORMAT
+from tools.decision_replay.common import FORMAT, complete_answers
 
 
 def cell(value: object) -> str:
@@ -27,6 +27,9 @@ def load_results(path: Path) -> tuple[dict, list[dict]]:
     # A resumed run can contain failed attempts followed by a successful one.
     # Count each set record once; a later error cannot replace a success.
     latest = {}
+    attempts = Counter()
+    failed_attempts = Counter()
+    retry_succeeded = Counter()
     with path.open(encoding="utf-8") as stream:
         header = json.loads(next(stream))
         if header.get("format") != FORMAT or header.get("kind") != "result":
@@ -35,10 +38,22 @@ def load_results(path: Path) -> tuple[dict, list[dict]]:
             if not line.endswith("\n"):
                 break  # An interrupted append; replay.py repairs it on resume.
             record = json.loads(line)
-            previous = latest.get(record["id"])
+            record_id = record["id"]
+            attempts[record_id] += 1
+            success = record.get("error") is None and complete_answers(record.get("payload") or {}, record.get("replayed"))
+            failed_attempts[record_id] += not success
+            retry_succeeded[record_id] |= success and failed_attempts[record_id] > 0
+            previous = latest.get(record_id)
             if previous is None or previous.get("error") is not None:
-                latest[record["id"]] = record
-    return header, sorted(latest.values(), key=lambda r: (r["source"]["run"], r["source"]["seq"]))
+                latest[record_id] = record
+    records = sorted(latest.values(), key=lambda r: (r["source"]["run"], r["source"]["seq"]))
+    for record in records:
+        count = attempts[record["id"]]
+        failures = failed_attempts[record["id"]]
+        record["attempt_count"] = count
+        record["failed_attempts"] = failures
+        record["retry_succeeded"] = bool(retry_succeeded[record["id"]]) and record.get("error") is None
+    return header, records
 
 
 def probability(value: object) -> float | None:

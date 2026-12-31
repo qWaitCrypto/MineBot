@@ -13,6 +13,7 @@ from agents import RunContextWrapper
 from minebot.app.runner import RuntimeRunContext, RuntimeTrace, _model_tool_payload, sdk_tool_for
 from minebot.app.memory import memory_observation_projector
 from minebot.app.skills import skill_observation_projector
+from minebot.app.skill_format import MAX_V2_SKILL_BODY_CHARS
 from minebot.app.wiki import wiki_observation_projector
 from minebot.app.runtime_state import RuntimeScope, RuntimeStateStore
 from minebot.app.skills import SkillCatalog, SkillWorkspace
@@ -23,10 +24,9 @@ from minebot.brain.lifecycle import LifecycleState
 from minebot.brain.modes import ModeRuntime
 from minebot.brain.progress import ProgressAuthority
 from minebot.brain.registry import RegisteredTool, ToolSidecar, WeldContext
-from minebot.contract import BodyState, PerceptionResult, Region, Result, ToolResult
+from minebot.contract import BodyState, PerceptionResult, Result, ToolResult
 
 
-REGION = Region("test", (-64, -64, -64), (64, 320, 64))
 A6_TOOLS = {
     "search_memory",
     "read_memory",
@@ -113,6 +113,10 @@ class OutageTransport(WikiTransport):
         raise WikiUnavailable("wiki_transport_error:TimeoutError", retryable=True)
 
 
+def await_(awaitable):
+    return asyncio.run(awaitable)
+
+
 async def _invoke(agent, context, name, params):
     class Wrapper:
         def __init__(self, value):
@@ -131,7 +135,7 @@ class A6RuntimeIntegrationTests(unittest.TestCase):
             body=RuntimeBody(),
             goal_text="",
             model_provider=None,
-            config=Phase1RuntimeConfig(natural_region=REGION, skill_workspace=skills),
+            config=Phase1RuntimeConfig(skill_workspace=skills),
         )
         skills.set_activation_owner(owner_kind="maintenance", owner_id="maintenance-1")
         context = RuntimeRunContext(
@@ -173,7 +177,6 @@ class A6RuntimeIntegrationTests(unittest.TestCase):
             goal_text="prepare tools",
             model_provider=None,
             config=Phase1RuntimeConfig(
-                natural_region=REGION,
                 skill_workspace=skills,
             ),
         )
@@ -205,6 +208,77 @@ class A6RuntimeIntegrationTests(unittest.TestCase):
         parts.runtime.close()
         store.close()
 
+    def test_a_skill_written_mid_session_waits_in_the_live_context_until_a_compaction(self):
+        from agents.run_config import CallModelData, ModelInputData
+
+        from minebot.app.context_compaction import ConversationCompactor
+
+        store = RuntimeStateStore(":memory:")
+        scope = RuntimeScope("server", "world", "Bot1")
+        skills = SkillWorkspace(store, scope, SkillCatalog())
+        parts = build_phase1_agent_runtime(
+            body=RuntimeBody(), goal_text="prepare tools", model_provider=None,
+            config=Phase1RuntimeConfig(skill_workspace=skills),
+        )
+        runtime = parts.runtime
+        self.addCleanup(store.close)
+        self.addCleanup(runtime.close)
+        skills.set_activation_owner(owner_kind="maintenance", owner_id="maintenance-1")
+        context = RuntimeRunContext(
+            agent_context=parts.context, weld_context=runtime.weld_context,
+            profile=parts.modes.profile_for(LifecycleState.ACTIVE), runtime=runtime,
+        )
+        wrapper = RunContextWrapper(context)
+
+        async def summarize(previous, transcript):
+            return "Notes: the Bot gathered wood."
+
+        runtime.conversation_compactor = ConversationCompactor(
+            summarize=summarize, threshold_tokens=1000, tail_chars=200,
+            mounted_skills=runtime._mounted_skill_messages)
+        history = [{"role": "user" if n % 2 == 0 else "assistant", "content": f"message {n} " + "x" * 400}
+                   for n in range(10)]
+
+        def request():
+            data = CallModelData(model_data=ModelInputData(
+                input=list(history), instructions=runtime._instructions(wrapper, runtime.agent)),
+                agent=None, context=context)
+            return runtime._bounded_model_input(data)
+
+        async def scenario():
+            before = runtime._instructions(wrapper, runtime.agent)
+            responses_before = await runtime._responses_instructions()
+            created = await _invoke(runtime.agent, context, "create_skill", {
+                "name": "verify-safe-position",
+                "description": "Verify current position when repeated movement evidence may be stale.",
+                "tools": ["read_state"], "body": LEARNED_SKILL_BODY, "evidence_refs": ["observation:movement-1"],
+            })
+            self.assertTrue(created["success"], created)
+            first = await request()
+            self.assertEqual(runtime._instructions(wrapper, runtime.agent), before)
+            responses_after = await runtime._responses_instructions()
+            responses_live = await runtime._responses_context()
+            await runtime.conversation_compactor.settle()
+            folded = await request()
+            return before, responses_before, first, responses_after, responses_live, folded
+
+        before, responses_before, first, responses_after, responses_live, folded = asyncio.run(scenario())
+
+        # Written mid-session: the cached instructions are byte-identical on both kernels.
+        self.assertEqual(first.instructions, before)
+        self.assertEqual(responses_after, responses_before)
+        self.assertNotIn("verify-safe-position", before)
+        self.assertNotIn("verify-safe-position", responses_before)
+        for live in (first.input[-1]["content"], responses_live):
+            self.assertIn("NEW SKILLS since this session's AVAILABLE_SKILLS list", live)
+            self.assertIn("- verify-safe-position: Verify current position", live)
+        # At the compaction the list takes it in and the live context stops naming it.
+        self.assertIn("- verify-safe-position: Verify current position", folded.instructions)
+        self.assertEqual(runtime._instructions(wrapper, runtime.agent), folded.instructions)
+        self.assertIn("verify-safe-position", await_(runtime._responses_instructions()))
+        self.assertNotIn("NEW SKILLS", folded.input[-1]["content"])
+        self.assertIn("Notes: the Bot gathered wood.", json.dumps(folded.input))
+
     def test_mounting_a_skill_on_a_ladder_item_appends_one_message_not_instructions(self):
         from minebot.app.life_profile import LifeStore
 
@@ -217,7 +291,6 @@ class A6RuntimeIntegrationTests(unittest.TestCase):
                 goal_text="prepare tools",
                 model_provider=None,
                 config=Phase1RuntimeConfig(
-                    natural_region=REGION,
                     skill_workspace=skills,
                     life_store=LifeStore(Path(tmp), scope),
                 ),
@@ -232,7 +305,12 @@ class A6RuntimeIntegrationTests(unittest.TestCase):
             ))
             update = parts.registry.get("update_life_project").callable
             life = parts.runtime.life_store
-            body = skills.read("resource-progression").body
+            from minebot.app.skill_mounts import _mounted_body
+            document = skills.read("resource-progression")
+            body = _mounted_body(document)
+            self.assertLess(len(body), len(document.body))
+            self.assertIn("resource-progression/iron-pick", body)
+            self.assertNotIn('"program":', body)
 
             before = parts.runtime._instructions(wrapper, parts.runtime.agent)
             written = update({"operation": "upsert", "expected_revision": life.read()["revision"],
@@ -293,7 +371,6 @@ class A6RuntimeIntegrationTests(unittest.TestCase):
             goal_text=task.goal_text,
             model_provider=None,
             config=Phase1RuntimeConfig(
-                natural_region=REGION,
                 task_workspace=tasks,
                 skill_workspace=skills,
             ),
@@ -319,7 +396,7 @@ class A6RuntimeIntegrationTests(unittest.TestCase):
         parts.runtime.runner_run_streamed = None
         outcome = asyncio.run(parts.runtime.run_turn())
 
-        # v2 (agent-skills-v2-20261105.md §2.1): activations are not read into
+        # v2: activations are not read into
         # the instructions any more, so a broken July pin cannot stop a turn.
         self.assertEqual(outcome.status, "completed_turn")
         self.assertEqual(calls, ["model"])
@@ -337,7 +414,6 @@ class A6RuntimeIntegrationTests(unittest.TestCase):
             goal_text=task.goal_text,
             model_provider=None,
             config=Phase1RuntimeConfig(
-                natural_region=REGION,
                 task_workspace=tasks,
                 skill_workspace=skills,
             ),
@@ -387,14 +463,15 @@ class A6RuntimeIntegrationTests(unittest.TestCase):
         sdk_tool = sdk_tool_for(
             RegisteredTool(
                 name="move_step",
-                description="Move one step.",
+                description="Run a program that moves one step.",
                 input_schema={"type": "object", "properties": {}},
                 callable=move,
                 sidecar=ToolSidecar(
                     progress_key="move_step",
-                    mutating=True,
-                    permission="move",
+                    mutating=False,
+                    permission="drive_body",
                     body_scope=("navigation",),
+                    agent=True,
                 ),
             )
         )
@@ -435,7 +512,7 @@ class A6RuntimeIntegrationTests(unittest.TestCase):
             body=_body(),
             goal_text="prepare for the End",
             model_provider=None,
-            config=Phase1RuntimeConfig(natural_region=REGION),
+            config=Phase1RuntimeConfig(),
         )
         store = RuntimeStateStore(":memory:")
         scope = RuntimeScope("server", "world", "Bot1")
@@ -447,7 +524,6 @@ class A6RuntimeIntegrationTests(unittest.TestCase):
             goal_text="prepare for the End",
             model_provider=None,
             config=Phase1RuntimeConfig(
-                natural_region=REGION,
                 memory_workspace=memory,
                 skill_workspace=skills,
                 wiki_knowledge=wiki,
@@ -521,7 +597,7 @@ class A6RuntimeIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(memory_payload["observationHandle"], "observation-memory")
 
-        skill_text = "method\n" * 2500
+        skill_text = "method\n" * (MAX_V2_SKILL_BODY_CHARS // 7 + 100)
         skill_payload = _model_tool_payload(
             "load_skill",
             {
@@ -539,7 +615,7 @@ class A6RuntimeIntegrationTests(unittest.TestCase):
             observation_handle="observation-skill",
             projector=skill_observation_projector("load_skill"),
         )
-        self.assertLessEqual(len(skill_payload["summary"]["instructions"]), 12000)
+        self.assertLessEqual(len(skill_payload["summary"]["instructions"]), MAX_V2_SKILL_BODY_CHARS)
         self.assertFalse(skill_payload["summary"]["instructions_complete"])
         self.assertFalse(skill_payload["projection"]["complete"])
         self.assertTrue(skill_payload["projection"]["queryable"])
@@ -614,7 +690,6 @@ class A6RuntimeIntegrationTests(unittest.TestCase):
                 goal_text="remember the base approach",
                 model_provider=None,
                 config=Phase1RuntimeConfig(
-                    natural_region=REGION,
                     observation_archive=first_archive,
                     task_workspace=first_tasks,
                     memory_workspace=first_memory,
@@ -683,7 +758,6 @@ class A6RuntimeIntegrationTests(unittest.TestCase):
                 goal_text="continue from durable context",
                 model_provider=None,
                 config=Phase1RuntimeConfig(
-                    natural_region=REGION,
                     observation_archive=second_archive,
                     task_workspace=second_tasks,
                     memory_workspace=second_memory,

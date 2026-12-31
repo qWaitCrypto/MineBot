@@ -1,40 +1,38 @@
-# MineBot Support Status
+# Support
 
-MineBot is a developer preview. Support claims are intentionally narrower than
-the project's long-term architecture.
+Start with [the quick start](README.md#offline-quick-start) and
+[configuration guide](CONFIGURATION.md). The supported development path
+uses Linux or WSL2, Python 3.13, JDK 25 and Minecraft Java Edition 26.1.2.
+The [CI workflow](.github/workflows/contributor-truth-gate.yml) checks
+selected Python tests on Ubuntu. Native Windows and macOS are unverified.
 
-## Platform Matrix
+## Troubleshooting
 
-| Surface | Status | Evidence / limitation |
-|---|---|---|
-| Python contributor truth gate on Ubuntu Linux | Configured; hosted run pending | GitHub Actions workflow targets Python 3.13 and the isolated gate |
-| WSL2 Linux | Maintainer development environment | Uses the Linux path; not a separate native-Windows target |
-| Native Windows | Not currently claimed | Support begins only after a Windows CI contract passes; cross-platform queue locking alone is not sufficient |
-| macOS | Not currently claimed | No CI or clean-clone proof yet |
-| Full unit suite | Development signal | Broader than the newcomer gate and may expose active implementation work |
-| Local Minecraft Body | Advanced/manual | Requires a disposable 26.1.2 Fabric + Carpet server with the MineBot Java Body mod |
-| Newcomer Body lab | Not ready | No distributable server bootstrap or clean-world fixture contract yet |
-| Fabric Java Body | Current usable backend, developer preview | Gate 10 passed its specific quality evaluator but did not complete AG-FP30; non-essential navigation expansion is paused |
-| Real client + Baritone | Planned narrow experiment; unsupported | Startup, movement, collection, cancellation, concrete failures, and resource cost still need live evidence |
+Run `minebot doctor` from the activated environment. Match the first
+failing step to the table. The launcher labels are in Chinese.
 
-The supported contributor command is documented in
-[CONTRIBUTING.md](CONTRIBUTING.md). Passing it proves only the shared terminal
-truth contract, not full real-world autonomy.
+| Symptom | What to check |
+| --- | --- |
+| `minebot` is missing | Activate the virtual environment and run `python -m pip show minebot` in the checkout. |
+| 环境 · configuration | Check the file path, model and provider. Exported variables override file values. An older test profile may need [a separate client file](CONFIGURATION.md#agent-provider). |
+| 账号 · account | Use the exact name from `minebot accounts` on authenticated servers. An offline name works only where the server permits it. |
+| 服务器 · server | Confirm that the server has finished starting, then compare the game address with `minebot servers`. Check the port from the same environment that runs MineBot. |
+| 客户端 · client | A missing IPC listener before the first launch is expected. If startup fails, check `java -version`, the display, `ss`, and the first error in `client.log`. |
+| 进服 · joining | Confirm the game version, player name and authentication mode. Check whether the launcher reused a client that was already connected elsewhere. |
+| Agent · no reply | Check `agent.log` for a rejected request, unsupported model feature or timeout. The server ping does not exercise provider authentication. |
+| Limited combat responses | Check the Reflex page and [Decision service](CONFIGURATION.md#decision-service) separately from the Agent model. |
+| Panel closed | Run `minebot attach --list` and `minebot attach`. Press `q` twice to stop the session. |
 
-## Where To Ask
+Logs are under `logs/sessions/`. For a reproducible failure, note the
+first step that failed, the exact command or goal, and what changed in
+the game. See [Testing](TESTING.md) for focused checks.
 
-- Use a bug report for a bounded code or setup defect.
-- Use a failure case for a reproducible world-state mismatch, false success,
-  stall, recovery failure, or governance boundary.
-- Use a design proposal before changing architecture, safety, permissions,
-  Memory, multi-bot behavior, or transport.
+## Report an issue
 
-Issues are not a private support channel. Redact model keys, RCON passwords,
-server addresses that are not already public, player data, and private world
-content.
+Choose a [bug report, gameplay failure or design proposal](.github/ISSUE_TEMPLATE/).
+A short, sanitized excerpt is usually enough. Remove credentials, login
+links, account names, private server addresses and world data. Keep raw
+traces and session databases local. See [Contributing](CONTRIBUTING.md).
 
-## Maintainer Triage
-
-Maintainers aim to acknowledge actionable reports within seven calendar days
-during developer preview. This target covers initial classification and next
-steps, not a fix deadline or support SLA.
+During the developer preview, maintainers aim to acknowledge actionable
+reports within seven calendar days. Resolution time varies by issue.

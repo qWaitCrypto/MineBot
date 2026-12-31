@@ -1,7 +1,8 @@
-"""Durable observation sinks for Agent Phase 1."""
+"""Durable observation sinks for the Agent."""
 
 from __future__ import annotations
 
+import functools
 import queue
 import re
 import sys
@@ -24,6 +25,10 @@ _SECRET_ASSIGNMENT_RE = re.compile(
     re.IGNORECASE,
 )
 _BEARER_TOKEN_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._~-]{16,}\b", re.IGNORECASE)
+# Each pattern above starts with one of these words, so text with none of them
+# is left as it is without running them all over it.
+_SECRET_HINT_RE = re.compile(r"sk-|aiza|gh[pousr]_|github_pat_|eyj|bearer|api[_ -]?key|password|secret|token|auth",
+                             re.IGNORECASE)
 _TOKEN_COUNTS = frozenset({"input_tokens", "output_tokens", "total_tokens", "cached_tokens",
                            "cache_write_tokens", "reasoning_tokens"})
 
@@ -94,7 +99,7 @@ def sanitize_observation(value: Any) -> Any:
         out: dict[str, Any] = {}
         for key, item in value.items():
             key_text = str(key)
-            if key_text in _TOKEN_COUNTS and type(item) is int and item >= 0:
+            if _token_count_key(key_text) and type(item) is int and item >= 0:
                 out[key_text] = item
             elif key_text in {"input_tokens_details", "output_tokens_details"} and isinstance(item, dict):
                 out[key_text] = sanitize_observation(item)
@@ -114,7 +119,27 @@ def sanitize_observation(value: Any) -> Any:
     return _sanitize_text(str(value))
 
 
+# Each frame traces a few hundred KB of facts whose words and keys are much the
+# same from frame to frame; the answers for short ones already seen are kept.
+# Long texts, such as whole requests, are mostly new each time and would only
+# fill the cache, so they are checked afresh.
+_CACHED_TEXT_CHARS = 512
+
+
 def _sanitize_text(value: str) -> str:
+    if len(value) <= _CACHED_TEXT_CHARS:
+        return _sanitize_short_text(value)
+    return _sanitize_uncached(value)
+
+
+@functools.lru_cache(maxsize=4096)
+def _sanitize_short_text(value: str) -> str:
+    return _sanitize_uncached(value)
+
+
+def _sanitize_uncached(value: str) -> str:
+    if _SECRET_HINT_RE.search(value) is None:
+        return str.__str__(value)  # a plain str, as re.sub gives for a str subclass
     safe = _SECRET_ASSIGNMENT_RE.sub(lambda match: f"{match.group('label')}<redacted>", value)
     safe = _BEARER_TOKEN_RE.sub("Bearer <redacted>", safe)
     for pattern in _RAW_SECRET_PATTERNS:
@@ -122,11 +147,27 @@ def _sanitize_text(value: str) -> str:
     return safe
 
 
+@functools.lru_cache(maxsize=4096)
+def _token_count_key(key: str) -> bool:
+    """A field that counts tokens, such as a provider's per-item
+    ``content_token_count``. Its name says "token", but a count is not a
+    secret, and redacting it inside a stored model item changes that item:
+    the next request no longer repeats the previous one and the provider
+    cannot reuse its cached prefix from that item on.
+    """
+    if key in _TOKEN_COUNTS:
+        return True
+    normalized = key.lower()
+    return normalized.endswith("_tokens") or normalized.endswith("token_count")
+
+
+@functools.lru_cache(maxsize=4096)
 def _secret_key(key: str) -> bool:
     normalized = key.lower()
     if normalized.endswith("_env") or normalized.endswith("_env_name"):
         return False
-    return any(marker in normalized for marker in ("api_key", "password", "secret", "token", "auth"))
+    return ("api_key" in normalized or "password" in normalized or "secret" in normalized
+            or "token" in normalized or "auth" in normalized)
 
 
 __all__ = ["JsonlObservationSink", "ObservationSink", "sanitize_observation"]

@@ -1,25 +1,11 @@
-"""F6 Expression — narration cadence, register, and honesty as policy data.
+"""Control when and how the Agent speaks.
 
-brain-cognitive-framework.md §9. Companionship quality lives mostly in *when
-to speak, how much, in what register, and with what honesty phrasing* — today
-those are implicit in the persona prompt and therefore unmanaged. This module
-makes them data and control, never control flow: the policy decides whether a
-already-produced message is rendered; it never decides what to do in the game.
+The chat layer checks cadence and consecutive duplicates before sending a
+message. Trust tiers select the register. Honesty rules require evidence
+for success and describe how to express failure and uncertainty. These
+settings govern speech independently of game actions.
 
-Three concrete parts:
-
-1. **Cadence** — a real, testable gate (minimum interval, per-minute cap,
-   duplicate suppression) enforced at the chat egress.
-2. **Register** — a trust-keyed style directive, the F5 → F6 join.
-3. **Honesty** — rules carried as data so activation can inject them into the
-   F2 identity section from one owner instead of prose scattered in a prompt.
-   These restate C5 for speech; they may never be weakened below it.
-
-Inert by default: :meth:`ExpressionPolicy.default` reproduces today's egress
-behavior exactly (no throttle, consecutive-duplicate suppression only), which
-is also the documented rollback.
-
-Framework-agnostic: imports only stdlib.
+The default policy suppresses consecutive duplicates with no rate limit.
 """
 
 from __future__ import annotations
@@ -46,7 +32,7 @@ class NarrationRules:
 
 @dataclass(frozen=True)
 class HonestyRules:
-    """Speech-side restatement of terminal-truth discipline (C5).
+    """Speech-side restatement of terminal-truth discipline.
 
     ``forbid_unverified_success`` is a hard floor: it may be read, never
     lowered. The phrasing fields are directives injected into the identity
@@ -64,7 +50,7 @@ class HonestyRules:
     )
 
 
-# Trust tier -> style directive. Keys are TrustTier values (F5); this module
+# Trust tier -> style directive. Keys are TrustTier values; this module
 # stays import-free of app/ so the join is by value, guarded by tests.
 DEFAULT_REGISTERS: Mapping[str, str] = MappingProxyType(
     {

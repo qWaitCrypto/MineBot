@@ -11,8 +11,7 @@ import gzip
 import struct
 
 from minebot.app.phase1_runtime import Phase1RuntimeConfig, build_phase1_registry
-from minebot.contract import Action, Region, ToolResult
-from minebot.game.governance import GovernancePolicy
+from minebot.contract import Action, ToolResult
 from minebot.game.rcon import RconClient, RconConfig
 from minebot.game.real_client_body import RealClientBody
 from minebot.game.real_client_ipc import RealClientIpc
@@ -49,13 +48,11 @@ def main():
     parser.add_argument("--case", choices=CASES, required=True)
     parser.add_argument("--through-agent", action="store_true", help="Use production Agent dispatch and model-result projection, without model calls")
     args = parser.parse_args()
-    root = Path("logs") / "body-complex-20261007" / f"{args.case}-{time.time_ns()}"
+    root = Path("logs") / "body-capabilities" / f"{args.case}-{time.time_ns()}"
     root.mkdir(parents=True, exist_ok=True)
     body = RealClientBody("MineBotCombat", RealClientIpc(timeout_s=30))
     rcon = RconClient(RconConfig(password="test"))
-    region = Region("body-complex-fixtures", (672, 140, -32), (1100, 280, 96))
-    registry = build_phase1_registry(body, Phase1RuntimeConfig(region, body_provider="real_client",
-        governance_policy=GovernancePolicy(natural_regions=[region], bot_name="MineBotCombat")))
+    registry = build_phase1_registry(body, Phase1RuntimeConfig(body_provider="real_client"))
     report = {"case": args.case, "success": False, "records": [], "model_calls": 0,
               "conditions": "disposable local world; developer-supplied terrain/resources; non-player fixture entities cleared before tasks; production Body/tool calls",
               "tuple": "MC 26.1.2 / Fabric 0.19.3 / API 0.152.1 / Java 25 / Baritone 1.18.0"}
@@ -65,8 +62,7 @@ def main():
         from minebot.app.phase1_runtime import build_phase1_agent_runtime
         from minebot.app.runner import RuntimeRunContext
         parts = build_phase1_agent_runtime(body=body, goal_text=f"Validate {args.case}", model_provider=None,
-            config=Phase1RuntimeConfig(region, body_provider="real_client",
-                governance_policy=GovernancePolicy(natural_regions=[region], bot_name="MineBotCombat")))
+            config=Phase1RuntimeConfig(body_provider="real_client"))
         runtime = parts.runtime
         runtime.native_responses = True
         runtime._native_context = RuntimeRunContext(agent_context=parts.context, weld_context=runtime.weld_context,
@@ -269,11 +265,23 @@ def main():
             command("give MineBotCombat minecraft:raw_iron 4")
             command("give MineBotCombat minecraft:coal 2")
             time.sleep(0.3)
-            call("smelt_item", {"input_item":"raw_iron","count":4,"fuel_item":"coal"})
+            batch = call("smelt_item", {"input_item":"raw_iron","count":4,"fuel_item":"coal"})
+            assert batch.reason == 'loaded'
+            deadline = time.monotonic() + 60
+            while 'minecraft:iron_ingot' not in command('data get block 702 150 6 Items'):
+                assert time.monotonic() < deadline
+                time.sleep(0.5)
+            call('clear_furnace', {'pos': [702, 150, 6]})
+            check('execute if data block 702 150 6 Items[{id:"minecraft:raw_iron"}]')
+            assert not body.get_state().inventory_counts.get('raw_iron')
+            while 'minecraft:raw_iron' in command('data get block 702 150 6 Items'):
+                assert time.monotonic() < deadline
+                time.sleep(0.5)
+            call('clear_furnace', {'pos': [702, 150, 6]})
             assert body.get_state().inventory_counts.get("iron_ingot")==4
             command("item replace block 702 150 6 container.1 with minecraft:coal 3")
             time.sleep(0.3)
-            call("clear_furnace", {"pos":[702,150,6]})
+            call("clear_furnace", {"pos":[702,150,6], "take": "all"})
             check('execute unless data block 702 150 6 Items[0]')
         elif args.case == "combat":
             fixture(width=48,depth=24)
@@ -472,7 +480,7 @@ def main():
             action("mineResource", {"block":"oak_log","quantity":100,"timeout_s":60},cancel_after=1)
             command("give MineBotCombat minecraft:cobblestone 256")
             action("buildStructure", {"anchor":[718,150,16],"size":[8,4,8],"block":"cobblestone","timeout_s":60},cancel_after=1)
-            action("digUp", {"target_y":175,"max_distance":32,"max_mutations":96,"timeout_s":60},cancel_after=1)
+            action("digUp", {"target_y":175,"max_steps":32,"max_mutations":96,"timeout_s":60},cancel_after=1)
         elif args.case == "exploration":
             fixture(width=60,depth=32)
             command("setblock 726 150 36 minecraft:emerald_block")
@@ -638,6 +646,16 @@ def main():
             fixture(width=36,depth=24)
             command("setblock 724 150 8 minecraft:red_bed[part=foot,facing=east]")
             command("setblock 725 150 8 minecraft:red_bed[part=head,facing=east]")
+            command("weather clear")
+            command("time set noon")
+            command("spawnpoint MineBotCombat 700 150 8")
+            time.sleep(0.5)
+            assert body.get_state().dark_outside is False
+            early = registry.get('go_to_bed').callable({'search_radius': 32})
+            assert early.reason == 'bed_not_night' and 'use' not in early.metrics
+            assert call('go_to_bed', {'bed_intent': 'approach', 'search_radius': 32}).reason == 'at_bed'
+            spawn = call('go_to_bed', {'bed_intent': 'set_spawn'})
+            assert spawn.metrics['spawn_set'] and not spawn.metrics['slept'] and not body.get_state().sleeping
             command("time set midnight")
             time.sleep(0.3)
             report["task"]="Reach a bed 24 blocks away and actually enter sleep at night"

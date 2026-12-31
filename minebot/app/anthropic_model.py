@@ -221,7 +221,7 @@ class AnthropicMessagesModel(Model):
 
         payload: dict[str, Any] = {
             "model": self.model,
-            "max_tokens": settings.max_tokens or 4096,
+            "max_tokens": settings.max_tokens or 32000,
             "messages": messages,
             "stream": stream,
         }
@@ -469,16 +469,16 @@ def _anthropic_message(message: Mapping[str, Any]) -> dict[str, Any]:
                 }
             )
     if message.get("role") == "tool":
-        return {
-            "role": "user",
-            "content": [
-                {
-                    "type": "tool_result",
-                    "tool_use_id": str(message.get("tool_call_id") or "tool"),
-                    "content": _tool_result_content(message.get("content")),
-                }
-            ],
-        }
+        content = _tool_result_content(message.get("content"))
+        result = {"type": "tool_result", "tool_use_id": str(message.get("tool_call_id") or "tool"),
+                  "content": content}
+        try:
+            outcome = json.loads(content)
+        except json.JSONDecodeError:
+            outcome = None
+        if isinstance(outcome, dict) and outcome.get("success") is False and isinstance(outcome.get("reason"), str):
+            result["is_error"] = True
+        return {"role": "user", "content": [result]}
     return {"role": role, "content": blocks or [{"type": "text", "text": ""}]}
 
 

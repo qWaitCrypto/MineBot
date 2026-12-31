@@ -6,16 +6,14 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 
-from minebot.body import VoxelStructureRiskAssessor
-from minebot.contract import Body, Region
-from minebot.game.governance import GovernancePolicy
+from minebot.contract import Body
 from minebot.game.java_body import JavaBody
 from minebot.game.java_body_adapter import (
     DuplexTransport,
-    GovernanceAnswerer,
     JavaBodyClient,
     websocket_transport,
 )
+from minebot.game.own_blocks import OwnBlocks
 from minebot.game.real_client_body import RealClientBody
 from minebot.game.real_client_ipc import RealClientIpc
 
@@ -47,7 +45,7 @@ class BodyProviderName(str, Enum):
 class BodyProviderRuntime:
     name: BodyProviderName
     body: Body
-    governance: GovernancePolicy
+    own_blocks: OwnBlocks
     scarpet_body: Body | None
     java_body: JavaBody | None
     real_client_body: RealClientBody | None = None
@@ -57,14 +55,13 @@ def build_body_provider(
     provider: str | BodyProviderName,
     *,
     bot_name: str,
-    natural_region: Region,
     scarpet_body: Body | None = None,
     java_body_url: str | None = None,
     java_connect: Callable[[], DuplexTransport] | None = None,
     real_client_ipc: RealClientIpc | None = None,
     real_client_connect: Callable[[], RealClientIpc] | None = None,
 ) -> BodyProviderRuntime:
-    """Build one selected Body and the single policy shared by its providers."""
+    """Build one selected Body and the record of the blocks it placed."""
 
     name = BodyProviderName.parse(provider)
     needs_scarpet = name in {BodyProviderName.SCARPET, BodyProviderName.COMPOSITE}
@@ -126,22 +123,11 @@ def build_body_provider(
 
         selected = CompositeBody(scarpet_body, java_body)
 
-    governance = GovernancePolicy(
-        natural_regions=[natural_region],
-        structure_risk_assessor=VoxelStructureRiskAssessor(selected),
-        require_structure_assessment=True,
-        bot_name=bot_name,
-        dimension=getattr(selected, "known_dimension", None),
-    )
-    if java_client is not None:
-        answerer = GovernanceAnswerer(governance)
-        java_client.configure_governance(answerer)
-        assert java_read_client is not None
-        java_read_client.configure_governance(answerer)
+    own_blocks = OwnBlocks(bot_name=bot_name, dimension=getattr(selected, "known_dimension", None))
     return BodyProviderRuntime(
         name,
         selected,
-        governance,
+        own_blocks,
         scarpet_body,
         java_body,
         real_client_body,

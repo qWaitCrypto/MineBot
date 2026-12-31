@@ -1,21 +1,11 @@
-"""F1 Deliberation Economy — deterministic decision-context classification.
+"""Classify a decision from observed facts and resolve its model route.
 
-brain-cognitive-framework.md §4. This is the P0 *skeleton*: pure types, the
-closed ``DecisionContext`` classifier, and the identity default routing
-policy. There is no spine wiring here — the default policy maps every class
-to today's exact behavior (``primary`` provider, provider-default effort,
-``full`` context profile), so nothing changes until an operator opts in per
-class at the composition root.
+The classifier uses the intent kind, lifecycle state, mode and settled
+epoch facts. The route selects a provider, effort and context profile.
+Tool availability, schemas and game strategy stay outside this policy.
 
-Hard constraints (§4.3):
-
-- Classification derives ONLY from enumerated deterministic facts (intent
-  kind, lifecycle state, mode reduction, settled epoch facts). Never from
-  model output prose, never from a model's own request.
-- A route changes cost/depth/context-profile only. It never alters the tool
-  pool, tool schemas, or tool visibility, and never injects strategy.
-- Resolution fails closed to the primary route: a missing or misconfigured
-  class must not silently degrade to a weaker model.
+Every class defaults to the primary provider, that provider's default
+effort and the full context profile. Missing routes use the same default.
 """
 
 from __future__ import annotations
@@ -47,7 +37,7 @@ class RouteSpec:
     ``model`` is a logical provider name (``"primary"`` / ``"fast"`` /
     ``"judge"`` ...), resolved by ``ModelProviderRegistry`` at the binding
     ring. ``effort`` overrides reasoning effort (``None`` = provider
-    default). ``context_profile`` names the F2 compilation profile.
+    default). ``context_profile`` names the context compilation profile.
     """
 
     model: str
@@ -57,8 +47,7 @@ class RouteSpec:
 
 RoutingPolicy = Mapping[DecisionContext, RouteSpec]
 
-# Identity route: exactly today's behavior. The P0 default policy maps every
-# class to it, which is what makes landing this module behavior-preserving.
+# Every context starts on the primary route.
 DEFAULT_ROUTE = RouteSpec(model="primary", effort=None, context_profile="full")
 DEFAULT_ROUTING_POLICY: RoutingPolicy = MappingProxyType(
     {context: DEFAULT_ROUTE for context in DecisionContext}
@@ -85,7 +74,7 @@ def decision_context(
 ) -> DecisionContext:
     """Classify one turn from deterministic facts (first match wins).
 
-    Precedence (brain-cognitive-framework.md §4.1):
+    Precedence:
 
     1. ``boundary`` — the turn exists to author a checkpoint/continuation
        disposition (``task_boundary`` intent).
@@ -93,7 +82,7 @@ def decision_context(
        the mode reduction reports the death stance, or the previous epoch
        settled with the typed body-recovery fact.
     3. ``mobility`` — the mode reduction currently reports the typed
-       mobility terminal window (owned by ``brain/modes.py``; r49/r50b).
+       mobility terminal window from the mode reducer.
     4. ``maintenance`` — reflection/distillation maintenance intents.
     5. ``social`` — an ordinary conversational turn with no durable goal.
     6. ``normal`` — default active-goal turn.
@@ -125,8 +114,7 @@ def resolve_route(policy: RoutingPolicy, context: DecisionContext) -> RouteSpec:
 
     A missing class never degrades silently to a weaker model: absence maps
     to ``DEFAULT_ROUTE`` (primary / provider-default effort / full context).
-    The caller is responsible for emitting the fail-closed trace event when
-    it observes the fallback (§4.3), which is wired in P1, not here.
+    The caller records any fallback in the trace.
     """
 
     return policy.get(context, DEFAULT_ROUTE)

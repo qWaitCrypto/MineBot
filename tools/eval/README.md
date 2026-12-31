@@ -41,7 +41,7 @@ tools or inject contained items into the inventory count.
 Optional `RUN_DIR/interventions.jsonl` has one object per line:
 
 ```json
-{"ts":"2026-10-19T14:49:00+08:00","kind":"difficulty_change","note":"operator changed peaceful to easy"}
+{"ts":"2024-01-01T12:00:00+00:00","kind":"difficulty_change","note":"operator changed peaceful to easy"}
 ```
 
 `ts` accepts Unix seconds or an ISO8601 timestamp with offset; `kind` and `note`

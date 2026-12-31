@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import difflib
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from minebot.app.runtime_state import (
@@ -18,10 +20,39 @@ from minebot.brain.registry import ObservationProjector, RegisteredTool, ToolReg
 from minebot.contract import JsonObject, ToolResult
 
 
+# The place a memory is kept at, by the name the Agent gave it: (dimension, point), or None for no such name.
+PlaceOf = Callable[[str], "tuple[str, tuple[float, float, float]] | None"]
+
+
 @dataclass
 class MemoryWorkspace:
     store: RuntimeStateStore
     scope: RuntimeScope
+    # The named places of this world (the place book), for write_memory's place; None where there is no book.
+    place_of: PlaceOf | None = None
+    place_names: Callable[[], list[str]] | None = None
+
+    def recent(self, kinds: tuple[MemoryKind, ...], limit: int) -> tuple[list[MemoryRecord], int]:
+        """The Agent's own memories of these kinds, newest first, and how many there are."""
+        return self.store.recent_memories(self.scope, kinds=kinds, limit=limit)
+
+    def at_place(self, params: dict[str, object]) -> dict[str, object]:
+        """params with a place name turned into that place's dimension and point; ValueError naming the closest
+        names for a name the book does not hold."""
+        name = str(params.get("place") or "").strip()
+        changes = {key: value for key, value in params.items() if key != "place"}
+        # A name is a shortcut, not a second requirement or a way to
+        # overwrite explicit geometry with a different coordinate.
+        if not name or params.get("point") is not None or params.get("region") is not None:
+            return changes
+        found = self.place_of(name) if self.place_of is not None else None
+        if found is None:
+            names = self.place_names() if self.place_names is not None else []
+            close = difflib.get_close_matches(name, names, n=3, cutoff=0.4)
+            raise ValueError(f"no place named {name!r}" + (f"; closest: {', '.join(close)}" if close else ""))
+        changes["dimension"], changes["point"] = found[0], list(found[1])
+        changes.pop("region", None)
+        return changes
 
     def write(
         self,
@@ -48,6 +79,10 @@ class MemoryWorkspace:
             point=point,
             region=region,
         )
+
+    def record_occurrence(self, memory_id: str, *, content: str | None = None) -> MemoryRecord:
+        """The remembered thing happened again (a danger at the same place)."""
+        return self.store.record_memory_occurrence(self.scope, memory_id, content=content)
 
     def read(self, memory_id: str) -> MemoryRecord | None:
         return self.store.get_memory(self.scope, memory_id)
@@ -123,10 +158,15 @@ class MemoryWorkspace:
         )
 
 
-def register_memory_tools(registry: ToolRegistry, workspace: MemoryWorkspace) -> None:
+def register_memory_tools(
+    registry: ToolRegistry,
+    workspace: MemoryWorkspace,
+    *,
+    dimension_seen: Callable[[], str | None] | None = None,
+) -> None:
     registry.register(_search_memory_tool(workspace))
     registry.register(_read_memory_tool(workspace))
-    registry.register(_write_memory_tool(workspace))
+    registry.register(_write_memory_tool(workspace, dimension_seen))
     registry.register(_update_memory_tool(workspace))
     registry.register(_delete_memory_tool(workspace))
 
@@ -207,6 +247,7 @@ def _memory_record_summary(
             "point",
             "region",
             "updated_at",
+            "occurrences",
             "retrieval_score",
             "match_lanes",
             "distance",
@@ -304,9 +345,17 @@ def _read_memory_tool(workspace: MemoryWorkspace) -> RegisteredTool:
     )
 
 
-def _write_memory_tool(workspace: MemoryWorkspace) -> RegisteredTool:
+def _write_memory_tool(
+    workspace: MemoryWorkspace,
+    dimension_seen: Callable[[], str | None] | None,
+) -> RegisteredTool:
     def write(params: dict[str, object]) -> ToolResult:
         try:
+            params = workspace.at_place(params)
+            if (dimension_seen and not str(params.get("dimension") or "").strip()
+                    and (params.get("point") is not None or params.get("region") is not None)):
+                # The Body may already have changed worlds since this request.
+                params["dimension"] = dimension_seen()
             record = workspace.write(
                 kind=MemoryKind(str(params.get("kind") or "")),
                 source=MemorySource(str(params.get("source") or "")),
@@ -334,7 +383,8 @@ def _write_memory_tool(workspace: MemoryWorkspace) -> RegisteredTool:
 
     return RegisteredTool(
         "write_memory",
-        "Deliberately retain one durable fact or experience. Do not copy routine event logs. source=observed requires an authoritative tool/observation evidence_ref.",
+        "Keep a durable fact or experience. observed needs a tool/observation evidence_ref. "
+        "Point or region defaults to the world in this request. Specify dimension for another world.",
         _memory_write_schema(require_all=True),
         write,
         _memory_sidecar("write_memory", permission="write_memory", tool_type="memory_write"),
@@ -352,6 +402,7 @@ def _update_memory_tool(workspace: MemoryWorkspace) -> RegisteredTool:
             if key not in {"memory_id", "expected_revision"}
         }
         try:
+            changes = workspace.at_place(changes)
             record = workspace.update(
                 memory_id,
                 expected_revision=expected_revision,
@@ -444,6 +495,8 @@ def _memory_write_schema(*, require_all: bool) -> dict[str, object]:
             "dimension": {"type": "string", "maxLength": 128},
             "point": _point_schema(),
             "region": _region_schema(),
+            "place": {"type": "string", "minLength": 1, "maxLength": 64,
+                      "description": "Use an existing place name instead of coordinates. Explicit point or region wins."},
         },
         "additionalProperties": False,
     }
@@ -461,6 +514,7 @@ def _memory_sidecar(progress_key: str, *, permission: str, tool_type: str) -> To
         permission=permission,
         body_scope=(),
         terminal_truth=("MemoryRecord.revision",),
+        agent=True,
     )
 
 

@@ -1,6 +1,6 @@
 ---
 name: end-dragon-beds
-description: Read this only when you choose beds over the sword for the perched dragon - damage it with exploding beds from behind cover, using the head-to-bed distance the frame reports. Mount it on the ladder item that finishes the dragon with beds.
+description: Read this only when you choose beds over the sword for the perched dragon - damage it with exploding beds from behind cover, using the head-to-bed distance the frame reports.
 tools:
   - place_block
   - use_on_block
@@ -14,8 +14,8 @@ tools:
 ## Purpose
 
 Deal heavy damage to the dragon with beds, which explode when used in the End.
-Use it for the ladder item "finish the dragon with beds", normally after at
-least the open crystals are gone (otherwise it heals between perches).
+With crystals still healing the dragon, the same blast may leave less
+lasting damage. Its phase and distance to the bed determine exposure.
 
 ## Done When
 
@@ -24,34 +24,31 @@ least the open crystals are gone (otherwise it heals between perches).
 
 ## Approach
 
-1. Carry several beds (5 or more), obsidian, food and cover blocks.
-2. Wait near the exit portal in the island's middle, but not on top of it,
-   until the dragon's phase says it is landing or perching there.
-3. Build: an obsidian block next to the portal, a bed on or beside it with the
-   head end toward where the dragon's head will be. The frame then tells you
-   "The dragon's head is d blocks from the bed at [x,y,z]".
-4. Stand to the side, below the bed, with one solid block between you and the
-   bed but still able to reach it (within 4.5 blocks).
-5. When the head is beside the bed (d is small), use the bed: the frame offers
-   it as an option and the Body clicks it with `use_on_block`.
-6. After each blast read health, phase and bed. While it still perches and you
-   still have cover, place the next bed. When it takes off, step back and wait
-   for the next perch.
+A perch gives the blast a nearby target. The exit portal is where the dragon
+lands, and its edge offers space for an obsidian support with the bed's head
+aimed toward the perch. Food, cover blocks and spare beds give you room to
+recover and try another perch. The frame reports the head-to-bed distance.
+
+A short distance gives the blast a better chance of hitting the head. A
+solid block between the bed and the Body absorbs blast exposure. A stance
+to the side and below it can give cover and keep the bed within 4.5 blocks
+for `use_on_block`. Fresh health, phase and bed state show what the blast
+did and whether another bed fits this perch.
 
 ## Routes
 
 **Single bed per perch:** safest. One bed, one blast, back to cover.
 
-**Several beds per perch:** more damage per perch, but you spend health. Only
-while health is high and the dragon stays down.
+**Several beds per perch:** more damage per perch at the cost of more
+exposure and health while the dragon stays down.
 
 **Bed as finisher only:** clear crystals with arrows (`end-crystals`), let the
 dragon drop low with arrows, then one or two beds to end it.
 
 ## Problems And Handling
 
-- **The bed is still there after use:** the click did not happen. Check reach
-  and the bed position from the frame; do not repeat a click that was not seen.
+- **The bed is still there after use:** there is no observed explosion.
+  The reported bed position and reach can explain an ineffective click.
 - **Head never comes close:** move the next bed nearer to the portal centre;
   the distance in the frame is your guide.
 - **You take blast damage:** the cover is wrong. Put a solid block between you
@@ -61,6 +58,8 @@ dragon drop low with arrows, then one or two beds to end it.
 
 ## Cautions
 
-- Never sleep in the End or the Nether; beds explode there.
-- Keep at least one bed for another perch if health drops.
-- Do not stand on top of the exit portal; the dragon lands there.
+- `place_bed_and_sleep` lies down beside the bed as soon as it is placed.
+  Beds explode in the End and Nether, exposing the Body to the full blast
+  from that position. Separate `place_block` and `use_on_block` calls let
+  you move behind cover before interacting. The dragon lands on the exit
+  portal, so standing on it exposes the Body as it arrives.

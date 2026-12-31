@@ -1,34 +1,27 @@
 # Contributing to MineBot
 
-MineBot accepts contributions that make the agent more reliable. Code is one
-way to contribute; reproducible failures, evaluation scenes, traces, platform
-fixes, and documentation are equally useful.
+A reproducible failure is a useful contribution on its own. We also welcome
+gameplay skills, behavioral tests, client improvements, platform fixes and
+clearer setup instructions. See [Support](SUPPORT.md) for platform coverage.
 
-The standard is simple: a model saying "done" is not proof. Behavior changes
-must be checked against authoritative world, inventory, or server-event facts.
+## Start with a case
 
-MineBot is currently a developer preview. Read [SUPPORT.md](SUPPORT.md) before
-setting up an environment or promising support for a new platform.
+Use the [issue forms](.github/ISSUE_TEMPLATE/) to describe a bug, a failure
+in a world or a design proposal. For changes to tactical authority, memory,
+transport, multiplayer access or world permissions, explain the intended
+behavior before starting a large implementation.
 
-## Find Your Area
+For a gameplay failure, give the smallest setup someone else can run. Include
+the version, starting state, goal, observed actions, expected result and
+actual world or inventory state. Mention any operator intervention. A seed,
+short fixture and sanitized trace excerpt are usually enough.
 
-| Area | Start here | Typical contributions |
-|---|---|---|
-| Agent Runtime | `minebot/app/`, `minebot/brain/`, `minebot/contract/` | lifecycle, task truth, persistence, progress, Memory/Skills |
-| Body / Real Client | `minebot/body/`, `minebot/game/`, `minecraft/client/body/` | Baritone adaptation, native client actions, real results |
-| Eval / Failure Worlds | `tests/`, fixtures, traces | reproducible false success, stalls, recovery failures, safety boundaries |
-| Observability | `minebot/camera/`, trace and event surfaces | readable model -> Body -> server evidence |
-| Developer Experience | setup, CI, public docs | clean-clone behavior, compatibility, configuration, focused tests |
+Keep credentials, account files, private builds, player information and
+unredacted sessions out of public issues and pull requests.
 
-The current route is a real Minecraft client with upstream Baritone. Keep the
-usable Java FakePlayer backend; freeze non-essential self-built navigation
-expansion. Read [Issue #1](https://github.com/qWaitCrypto/MineBot/issues/1) for
-the full product and engineering principles.
+## Set up a development checkout
 
-## First Five Minutes
-
-The default behavioral regression needs no Minecraft server, Java runtime or
-model key:
+From the repository root, use Python 3.13 on Linux or WSL2.
 
 ```bash
 python3.13 -m venv .venv
@@ -37,87 +30,38 @@ python -m pip install -e '.[test]'
 python -m pytest -q
 ```
 
-Expected result:
+These checks run without a game, JDK or model account. For a live client,
+follow [Play locally](README.md#play-locally). The [testing guide](TESTING.md)
+covers focused regressions and real-world checks.
 
-```text
-69 passed
-```
+## Find the right layer
 
-This checks current interfaces, cancellation, chat preemption and truthful
-results using doubles. It does not prove a Minecraft task. Use the focused
-regressions and real task commands in [TESTING.md](TESTING.md) for that evidence.
+| Work | Start here |
+|---|---|
+| Goals, plans, memory and tools | [Runtime](minebot/app/) and [Agent context](minebot/brain/) |
+| Tactical decisions and action handoffs | [Decision client](minebot/app/decision_client.py) and [Body loop](minebot/app/body_loop.py) |
+| Movement, building, inventory and combat | [Body](minebot/body/), [game adapter](minebot/game/) and [Fabric client](minecraft/client/body/) |
+| Observation and control | [Panel](minebot/panel/), [launcher](minebot/shell/) and [camera](minebot/camera/) |
+| Play knowledge and regression cases | [Skills](minebot/skills/catalog/) and [tests](tests/) |
 
-## Real Minecraft Body Work
+The Agent owns the goal and strategy. Decision chooses tactics and handoffs.
+The Body executes actions and reports what changed. Keep game-specific
+transport behind the Body boundary and imports from `minebot/game/` out of
+`minebot/brain/`.
 
-Prepare a disposable server and the selected compatible real-client tuple.
-Run one task relevant to the change and verify the resulting world/inventory
-state. A fixed 30-minute scenario is not a universal acceptance requirement.
-RCON may prepare and inspect experimental fixtures; the production Agent uses
-the abstract Body adapter.
+For example, a route can become unsafe while the bot is retreating. Recheck
+the route against current terrain and report blocked execution. Leave the
+choice of whether to keep retreating or fight to Decision. This lets other
+goals and encounters use the same movement capability.
 
-Do not run mutation tests against a shared or valuable world. Do not send real
-RCON credentials, model keys, private world data, or player information in an
-issue. Contributors who already have a safe test environment may submit a
-[failure case](https://github.com/qWaitCrypto/MineBot/issues/new?template=failure_case.yml);
-the setup must be reproducible without assuming access to a maintainer's local
-`test-server` directory.
+## Submit a change
 
-## Architecture Boundaries
+Use the [pull request template](.github/pull_request_template.md). Keep the
+diff focused and separate unrelated cleanup. For a bug, exercise the failing
+behavior and a nearby case that should still work. Verify physical outcomes
+with observable changes in the world, inventory or server events.
 
-- The Brain decides what; the Body resolves how.
-- `minebot/brain/` must not import `minebot/game/`.
-- Single-objective physical transactions belong in `minebot/body/`; cross-goal
-  composition belongs in the agent layer.
-- Server/world/inventory facts outrank model text and command acceptance.
-- Never broaden block mutation merely to make a scenario pass. Player structure
-  risk and protected claims must remain governed before every mutation.
-- Keep backend details behind the abstract Body boundary.
-
-Large changes to Memory, high-level capabilities, multi-bot behavior, mutation
-permissions, public-server safety, or transport start as a
-[design proposal](https://github.com/qWaitCrypto/MineBot/issues/new?template=design.yml),
-not a large implementation PR.
-
-## Report A Failure
-
-A failure case is a complete contribution even when it has no fix. Use the
-[failure-case form](https://github.com/qWaitCrypto/MineBot/issues/new?template=failure_case.yml)
-and include:
-
-- MineBot, Minecraft, Fabric, Carpet, and Java Body build versions;
-- seed, dimension, coordinates, and minimal setup;
-- initial authoritative state;
-- goal or Body action;
-- expected and observed results;
-- final authoritative state;
-- a minimal replay command or script;
-- redacted trace, events, or screenshots;
-- any player-build, shared-world, or safety implications.
-
-Prefer seeds, setup commands, small fixtures, or structure descriptions over a
-whole world archive.
-
-## Pull Requests
-
-Keep the change bounded. The pull request template asks for:
-
-- the problem and explicit non-goals;
-- architecture and safety impact;
-- actual task results for behavior changes, including specific failures;
-- a targeted regression for a known failure or necessary boundary;
-- exact verification commands;
-- anything still unproved.
-
-Do not mix unrelated cleanup into a behavioral fix. Never include secrets,
-runtime logs with credentials, local worlds, caches, or generated media unless
-the issue explicitly requires a small sanitized artifact.
-
-## Review
-
-During developer preview, maintainers aim to acknowledge an actionable issue or
-pull request within seven calendar days. This is a triage target, not a promise
-of resolution. The first response should state what was understood, what evidence
-is still needed, and the current review state.
-
-If a contribution cannot be merged, review should explain why, what part remains
-useful, and what smaller boundary would be acceptable.
+Report the exact commands and results. Distinguish offline checks, directed
+Body tasks and a live Agent run. Say what you could not verify and which
+failures remain. Leave generated media, builds, logs, caches and local worlds
+out of the change.

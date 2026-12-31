@@ -583,6 +583,7 @@ def _wiki_sidecar(progress_key: str) -> ToolSidecar:
         body_scope=(),
         terminal_truth=("minecraft.wiki provenance", "cache completeness"),
         timeout_s=30.0,
+        agent=True,
     )
 
 

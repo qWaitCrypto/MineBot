@@ -17,7 +17,7 @@ def test_stop_causes_are_explicit_not_guessed_from_exception_text():
 
 
 def test_high_counters_never_stop_work():
-    # The Agent stays live (frame-question doc §21): the counters are facts.
+    # The Agent stays live: the counters are facts.
     authority = ProgressAuthority(failure_steps=50, stagnant_steps=50, stalled_steps=50, epistemic_steps=50)
     authority.commit_steps((ProgressStep("note", ("work",), "same", success=False),), "find another route",
                            novel_epistemic_keys=("region:1",))

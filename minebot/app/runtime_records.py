@@ -1,6 +1,6 @@
 """Durable control-plane record types and their scope identity.
 
-Extracted verbatim from ``app/runtime_state.py`` (framework §12 H2): the
+Extracted verbatim from ``app/runtime_state.py``: the
 vocabulary MineBot persists, with no storage behaviour attached. Keeping the
 shapes free of the SQLite owner is what lets both the store and the pure
 mapping layer depend on them without a cycle.
@@ -162,10 +162,13 @@ class MemoryRecord:
     region: tuple[float, float, float, float, float, float] | None
     created_at: str
     updated_at: str
-    # F3 §6.2: plural resolvable evidence handles and the supersession chain.
+    # Multiple resolvable evidence handles and the supersession chain.
     # Additive with defaults so every existing construction site stays valid.
     evidence_handles: tuple[str, ...] = ()
     superseded_by: str | None = None
+    # How many times the remembered thing happened (a danger at one place);
+    # a row written before the column existed counts once.
+    occurrences: int = 1
 
 
 @dataclass(frozen=True)
@@ -261,7 +264,7 @@ class RuntimeScope:
         }
 
 
-# Source-as-trust ordering (memory-and-knowledge.md): a lower-trust source may
+# Source-as-trust ordering: a lower-trust source may
 # not overwrite a higher-trust fact with the same identity. Lives beside
 # MemorySource so the ranking cannot drift from the enum it ranks.
 _MEMORY_SOURCE_RANK: dict["MemorySource", int] = {

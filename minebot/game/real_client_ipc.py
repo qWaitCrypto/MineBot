@@ -14,10 +14,17 @@ import socket
 import struct
 import threading
 import time
+from uuid import uuid4
+from contextvars import ContextVar
 from typing import Any, Callable, Mapping
 
+from minebot.contract.messages import RETARGET_TIMEOUT_S
 from .real_client_frame import learn_client_state_fields
 from .real_client_protocol import MAX_FRAME_BYTES, RealClientProtocolError
+
+# Set while protection (a real E) or an instinct sends: the client's scope monitor does not watch that command
+# (body_constraints.exempt).
+SCOPE_EXEMPT: ContextVar[bool] = ContextVar("scope_exempt", default=False)
 
 
 CANCEL_REQUEST_PREFIX = "cancel-"
@@ -40,7 +47,7 @@ class RealClientNotAccepted(RealClientRejected):
     ``accepted`` and before Python sent a cancel therefore belongs to the
     command itself. Reported as a transport error instead, an over-size build
     left the call slot held and every later action said ``body_busy`` for
-    22 minutes (villa run, 2026-10-16 02:14-02:36).
+    many minutes.
     """
 
     def __init__(self, reason: str) -> None:
@@ -61,7 +68,7 @@ class RealClientTerminal:
 
 
 class RealClientIpc:
-    """Length-prefixed JSON client for the loopback Phase A probe."""
+    """Length-prefixed JSON client for the loopback game client."""
 
     def __init__(self, host: str = "127.0.0.1", port: int = 8768, *, timeout_s: float = 10.0) -> None:
         self.host = host
@@ -160,19 +167,20 @@ class RealClientIpc:
     def world_read(self, scope: str, params: Mapping[str, object]) -> dict[str, Any]:
         return self.control("world_read", scope=scope, params=dict(params))
 
-    def control(self, request_type: str, **fields: object) -> dict[str, Any]:
-        """Send one bounded, non-process control request to the client.
+    def look(self, mode: str = "first") -> dict[str, Any]:
+        return self.control("look", mode=mode)
 
-        Controls are deliberately separate from ``command``: they change
-        Baritone configuration or process state but do not create a long-lived
-        physical objective.  The response is correlated by request id so a
-        future client implementation can safely add progress messages.
+    def control(self, request_type: str, **fields: object) -> dict[str, Any]:
+        """Send one bounded, correlated request outside the action lifecycle.
+
+        A read or short control does not create a long-lived physical objective.
         """
         if not request_type or request_type in {"command", "cancel", "state", "scan"}:
             raise ValueError(f"invalid real-client control type: {request_type!r}")
         request_id = self._request_id("control")
         self.send({"type": request_type, "request_id": request_id, **fields})
-        deadline = time.monotonic() + self.timeout_s
+        budget = min(self.timeout_s, RETARGET_TIMEOUT_S) if request_type in {"retarget", "sidestep"} else self.timeout_s
+        deadline = time.monotonic() + budget
         while True:
             message = self._take(lambda value: value.get("request_id") == request_id, deadline)
             if message.get("type") == "rejected" and message.get("request_id") == request_id:
@@ -221,8 +229,9 @@ class RealClientIpc:
         cancel_after_s: float | None = None,
         on_progress: Callable[[dict[str, Any]], None] | None = None,
         look_down: bool = False,
+        navigation: Mapping[str, object] | None = None,
     ) -> RealClientTerminal:
-        action_id = action_id or self._request_id("action")
+        action_id = action_id or f"action-{uuid4().hex}"
         request: dict[str, Any] = {
             "type": "command",
             "action_id": action_id,
@@ -231,6 +240,10 @@ class RealClientIpc:
         }
         if look_down:
             request["look_down"] = True
+        if SCOPE_EXEMPT.get():
+            request["scope_exempt"] = True
+        if navigation:
+            request["navigation"] = dict(navigation)
         self.send(request)
         return self._wait_terminal(action_id, timeout_ms, cancel_after_s, on_progress)
 
@@ -239,9 +252,12 @@ class RealClientIpc:
         timeout_ms: int = 60_000,
         on_progress: Callable[[dict[str, Any]], None] | None = None,
     ) -> RealClientTerminal:
+        params = dict(params)
+        if SCOPE_EXEMPT.get():
+            params["scope_exempt"] = True
         self.send({
             "type": "command", "action_id": action_id, "timeout_ms": timeout_ms,
-            "action": {"name": name, "params": dict(params)},
+            "action": {"name": name, "params": params},
         })
         return self._wait_terminal(action_id, timeout_ms, None, on_progress)
 
@@ -258,7 +274,13 @@ class RealClientIpc:
             if cancel_after_s is not None and cancel_sent_at is None:
                 next_deadline = min(deadline, sent_at + cancel_after_s)
             try:
-                message = self._take(lambda value: value.get("action_id") == action_id, next_deadline)
+                # Retarget replies share the action id. Only the control waiter
+                # may consume its correlated answer (including a rejection).
+                message = self._take(
+                    lambda value: value.get("action_id") == action_id
+                    and not str(value.get("request_id") or "").startswith("control-"),
+                    next_deadline,
+                )
             except TimeoutError:
                 if cancel_after_s is not None and cancel_sent_at is None:
                     self.cancel(action_id)
@@ -378,9 +400,9 @@ class RealClientIpc:
                 self._incoming.notify_all()
             # The client is gone. Drop the dead socket so a later connect()
             # opens a fresh one instead of returning early on it, and say so
-            # the way the client says a world was left: in the villa run the
-            # client quit at 01:30 and for 13 hours every read failed with
-            # Broken pipe while the panel said 可控制 and no turn was woken.
+            # the way the client says a world was left: once the client quit,
+            # every read failed with Broken pipe for hours while the panel said
+            # 可控制 and no turn was woken.
             with self._connection_lock:
                 if self._socket is connection:
                     self._socket = None

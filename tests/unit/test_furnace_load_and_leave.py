@@ -1,4 +1,4 @@
-"""Smelting as a player does it: load the furnace, go on, come back for the output (user 2026-11-10)."""
+"""Smelting as a player does it: load the furnace, go on, come back for the output."""
 from __future__ import annotations
 
 from minebot.app.home_view import furnace_section
@@ -145,3 +145,44 @@ def test_decision_frames_say_what_the_furnaces_near_the_body_hold():
     assert "furnace at (10, 86, -28), 2 blocks away: empty, looked into less than a minute ago" in text
     assert "20 sand with 3 coal put in 2 minutes ago, not looked into since" in text
     assert "furnaces" not in rq.life_surroundings({})
+
+
+def test_more_of_what_a_furnace_is_smelting_goes_on_top_and_its_output_comes_out():
+    """smelt_item refused a furnace still smelting raw_iron when more raw_iron came,
+    over and over (smelt_furnace_not_empty): a player takes out what has finished and
+    adds to the stack and the fuel."""
+    body = FakeFurnaceBody(
+        perception("container", [slot(0, "minecraft:raw_iron", 6), slot(1, "minecraft:coal", 1),
+                                 slot(2, "minecraft:iron_ingot", 2)]),
+        perception("inventory", [slot(0, "minecraft:raw_iron", 16), slot(1, "minecraft:coal", 2), slot(2)]),
+        mutable=True, applied_count=64,
+    )
+    result = FurnaceTransactions(body).smelt_once(
+        FURNACE, input_item="minecraft:raw_iron", input_count=5, fuel_item="minecraft:coal", fuel_count=1,
+        output_item="minecraft:iron_ingot", output_count=5, leave=True,
+    )
+    assert result.success and result.reason == "loaded", result.to_payload()
+    assert [action.params["furnace_slot"] for action in body.actions] == ["output", "input", "fuel"]
+    assert result.metrics["furnace_after"]["input"] == {"item": "raw_iron", "count": 11}
+    assert result.metrics["furnace_after"]["fuel"] == {"item": "coal", "count": 2}
+    assert result.metrics["seconds_to_finish"] == 110
+
+
+def test_a_furnace_smelting_something_else_is_left_to_it():
+    body = _loaded_body([slot(0, "minecraft:beef", 3), slot(1, "minecraft:coal", 1), slot(2)])
+    result = FurnaceTransactions(body).smelt_once(
+        FURNACE, input_item="minecraft:raw_iron", input_count=5, fuel_item="minecraft:coal", fuel_count=1,
+        output_item="minecraft:iron_ingot", output_count=5, leave=True,
+    )
+    assert result.reason == "smelt_furnace_not_empty"
+    assert body.actions == []
+
+
+def test_block_reach_is_measured_from_the_eyes_to_the_block_as_the_client_does():
+    """A furnace 3.5 blocks below the Body read as in reach from the feet; the client refused its menu."""
+    from minebot.body.interaction_support import INTERACTION_RANGE, block_centre_distance, block_reach
+
+    feet, furnace = (-108.3, 35.0, -156.5), (-108, 31, -158)
+    assert block_centre_distance(feet, furnace) <= INTERACTION_RANGE
+    assert block_reach(feet, furnace) > INTERACTION_RANGE
+    assert block_reach((0.5, 64.0, 0.5), (2, 64, 0)) < INTERACTION_RANGE

@@ -1,0 +1,175 @@
+{
+ "projects": [
+  {
+   "id": "bed",
+   "status": "active",
+   "intent": "a bed is in the inventory",
+   "when": "it is daytime, dusk has not begun, no bed of any kind is in the inventory, and an iron_sword is in the inventory",
+   "where": {
+    "all": [
+     {
+      "daylight": "day"
+     },
+     {
+      "item": "bed",
+      "at_most": 0
+     },
+     {
+      "item": "iron_sword"
+     }
+    ]
+   },
+   "program": {
+    "code": "collect_resource(item='logs', count=8)",
+    "timeout_s": 600
+   }
+  },
+  {
+   "id": "food",
+   "status": "active",
+   "standing": true,
+   "intent": "at least 6 cooked meat are in the inventory",
+   "when": "it is day and dusk has not begun and a stone_sword is in the inventory and no cooked meat is in the inventory",
+   "where": {
+    "all": [
+     {
+      "daylight": "day"
+     },
+     {
+      "item": "stone_sword"
+     },
+     {
+      "item": "cooked_meat",
+      "at_most": 0
+     }
+    ]
+   },
+   "program": {
+    "code": "collect_resource(item='logs', count=8)",
+    "timeout_s": 600
+   }
+  },
+  {
+   "id": "work-3",
+   "status": "active",
+   "intent": "at least 3 coal are in the inventory",
+   "program": {
+    "code": "collect_resource(item='logs', count=8)",
+    "timeout_s": 600
+   }
+  },
+  {
+   "id": "iron",
+   "status": "active",
+   "standing": true,
+   "intent": "at least 24 iron_ingot are in the inventory",
+   "when": "it is daytime and a stone_pickaxe or better is in the inventory",
+   "where": {
+    "all": [
+     {
+      "daylight": "day"
+     },
+     {
+      "tool": "pickaxe",
+      "tier": "stone"
+     }
+    ]
+   },
+   "program": {
+    "code": "collect_resource(item='logs', count=8)",
+    "timeout_s": 600
+   }
+  },
+  {
+   "id": "night-mine",
+   "status": "active",
+   "standing": true,
+   "intent": "the Body mines its own tunnel through the night",
+   "when": "it is dusk or night, no bed can be slept in, and a pickaxe, torches and blocks are in the inventory",
+   "where": {
+    "all": [
+     {
+      "daylight": [
+       "dusk",
+       "night"
+      ]
+     },
+     {
+      "text": "no bed can be slept in"
+     },
+     {
+      "tool": "pickaxe"
+     },
+     {
+      "item": "torch"
+     },
+     {
+      "text": "blocks are in the inventory"
+     }
+    ]
+   },
+   "program": {
+    "code": "collect_resource(item='logs', count=8)",
+    "timeout_s": 600
+   }
+  },
+  {
+   "id": "armour",
+   "status": "active",
+   "intent": "the Body wears an iron_chestplate",
+   "when": "an iron_chestplate is in the inventory and the Body does not wear one",
+   "where": {
+    "all": [
+     {
+      "item": "iron_chestplate"
+     },
+     {
+      "not": {
+       "wears": "iron_chestplate"
+      }
+     }
+    ]
+   },
+   "program": {
+    "code": "collect_resource(item='logs', count=8)",
+    "timeout_s": 600
+   }
+  },
+  {
+   "id": "safe-rest",
+   "status": "active",
+   "intent": "the Body has eaten and rested",
+   "when": "health is below 10, hunger is 14 or more, and no hostile mob is within 16 blocks",
+   "where": {
+    "all": [
+     {
+      "health": {
+       "at_most": 9
+      }
+     },
+     {
+      "hunger": {
+       "at_least": 14
+      }
+     },
+     {
+      "not": {
+       "hostiles": "any",
+       "within": 16
+      }
+     }
+    ]
+   },
+   "program": {
+    "code": "collect_resource(item='logs', count=8)",
+    "timeout_s": 600
+   }
+  },
+  {
+   "id": "idea",
+   "status": "active",
+   "intent": "a house of my own",
+   "when": "a village is in sight"
+  }
+ ]
+}

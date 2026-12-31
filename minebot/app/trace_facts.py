@@ -19,9 +19,18 @@ _FACT_FIELDS = {"call_supervision_request": ("frame_input", "compiler_input"),
                 "reflex_death": ("facts",)}
 
 
+# Events that hold a Decision request are written in the order the request was
+# sent: the order of the options changes the answer, so a trace that sorts
+# them cannot be replayed or trained on as it was asked.
+_ORDERED_EVENTS = frozenset({
+    "call_supervision_request", "frame_facts", "decision_request", "work_decision_request",
+    "work_pass_decision", "work_choice_decision",
+})
+
+
 def encode_line(record: dict[str, Any]) -> str:
     return json.dumps(record, ensure_ascii=True, default=str,
-                      sort_keys=record.get("event") not in ("call_supervision_request", "frame_facts")) + "\n"
+                      sort_keys=record.get("event") not in _ORDERED_EVENTS) + "\n"
 
 
 class TraceFactsWriter:
@@ -54,7 +63,12 @@ class TraceFactsWriter:
         definitions = []
         if facts_id not in self._seen:
             packed = base64.b64encode(zlib.compress(raw)).decode("ascii")
-            definition = {"event": "frame_facts", "facts_id": facts_id}
+            # A definition is a trace row in its own right. Preserve the
+            # common envelope so sinks and session-level consumers can apply
+            # the same ordering and ownership checks to compressed fact rows.
+            definition = {"event": "frame_facts", "facts_id": facts_id,
+                          **{key: record[key] for key in ("session_id", "seq", "event_id", "ts", "monotonic")
+                             if key in record}}
             if self._base_id is not None:
                 compressor = zlib.compressobj(zdict=self._dictionary)
                 delta = base64.b64encode(compressor.compress(raw) + compressor.flush()).decode("ascii")

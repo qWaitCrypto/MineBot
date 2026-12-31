@@ -88,7 +88,7 @@ def reconciled_recovery_payload(
     observed = payload.get("state")
     if (not isinstance(observed, dict) or observed.get("bot") != state.bot
         or state.complete is not True or state.missing is not False
-        or not math.isfinite(state.health) or state.health <= 0
+        or state.health is None or not math.isfinite(state.health) or state.health <= 0
         or state.body_owner is not None or type(state.pending_action_count) is not int
         or state.pending_action_count != 0 or state.hazard_unresolved is not None):
         return None

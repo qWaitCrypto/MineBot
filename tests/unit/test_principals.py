@@ -1,6 +1,6 @@
-"""F5 principals: trust resolution, admission matrix, session integration.
+"""Trust resolution, admission and session integration.
 
-brain-cognitive-framework.md §8. The matrix must gate *work creation* only
+The matrix must gate *work creation* only
 (never tool visibility), denied commands must degrade to conversation without
 touching the execution lane, and the default configuration must reproduce
 today's behavior exactly.
@@ -66,7 +66,7 @@ class TrustResolutionTests(unittest.TestCase):
 
 
 class DurablePrincipalStoreTests(unittest.TestCase):
-    """F5 §8.1 durable trust seam: promotion must survive a restart."""
+    """Promotion must survive a restart."""
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()

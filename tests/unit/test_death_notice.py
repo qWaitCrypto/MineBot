@@ -1,4 +1,4 @@
-"""What the Agent is told when the Body dies and wakes again (vision-and-home-20261028.md §7.7, death notice)."""
+"""What the Agent is told when the Body dies and wakes again."""
 import asyncio
 
 from minebot.app.body_events import DEATH_DROPS, WAKING_KEYS, agent_event_data
@@ -104,15 +104,39 @@ def test_what_home_still_holds_is_summed_over_its_containers():
     assert bare["home_storage"] == "The Body has not looked into any container at home."
 
 
+def test_a_death_while_an_agent_rule_was_chosen_reaches_the_agent_with_that_rule(tmp_path):
+    from minebot.app import counterexample
+
+    loop, _, events = loop_with(tmp_path)
+    rule = {"when": "a mob is close", "then": "wall in", "call": {"tool": "shelter_in_place", "arguments": {}}}
+    counterexample.AgentChoices.of(loop.runtime).chose(
+        "rule_1", {"life_profile": {"rules": [rule]}, "health": 9.0, "position": [130.4, 64.0, 130.6]}, "Wall in. It costs a block.")
+    notified = []
+    loop.runtime.notify_body_lifecycle_event = notified.append
+
+    async def settle(reason, **_kw):
+        return {"settled": True}
+
+    loop.runtime.cancel_active_execution_with_facts = settle
+    loop._queue_lifecycle_event(death())
+    asyncio.run(loop._process_lifecycle_events())
+    said = agent_event_data(notified[0])["counterexample"]
+    assert said["id"] == "rule_1" and said["says"] == "when a mob is close, wall in"
+    assert said["option_said"] == "Wall in. It costs a block." and said["frame_then"]["health"] == 9.0
+    assert said["happened"].startswith("The Body died")
+    # One incident, one notice: the choice is spent.
+    assert counterexample.AgentChoices.of(loop.runtime).take() is None
+
+
 def test_waking_after_a_death_tells_the_point_home_and_the_death_place(tmp_path):
     loop, store, events = loop_with(tmp_path)
-    store.update({"home": {"pos": [100, 64, 100], "dimension": "overworld"}}, expected_revision=0,
+    store.update({"places": [{"at": [100, 64, 100], "dimension": "overworld", "role": "home"}]}, expected_revision=0,
                  reason="the house by the river")
     store.world.respawn_set(OVERWORLD, [105, 64, 105], "white_bed", "Respawn point set", at=1_800_000_000.0)
     notified = []
     loop.runtime.notify_body_lifecycle_event = notified.append
 
-    async def settle(reason):
+    async def settle(reason, **_kw):
         return {"settled": True}
 
     loop.runtime.cancel_active_execution_with_facts = settle
@@ -161,8 +185,8 @@ def loop_with_no_store():
 def test_the_death_notice_says_the_walk_gaze_went_back_to_level_only_when_it_was_on():
     from minebot.app.body_events import WALK_GAZE_RESET_ON_DEATH
 
-    assert WALK_GAZE_RESET_ON_DEATH == (
-        "Walking gaze is back to level after the death; turn look-down on again if you want it.")
+    assert WALK_GAZE_RESET_ON_DEATH.startswith("Your Body settings ended with the death")
+    assert "places that take health" in WALK_GAZE_RESET_ON_DEATH
     data = agent_event_data(death(walking_gaze=WALK_GAZE_RESET_ON_DEATH))
     assert data["walking_gaze"] == WALK_GAZE_RESET_ON_DEATH
     assert "walking_gaze" not in agent_event_data(death())
@@ -172,6 +196,14 @@ def test_death_notice_says_the_legs_were_reset() -> None:
     from minebot.app.body_events import MOVEMENT_RESET_ON_DEATH
     data = agent_event_data(death(movement=MOVEMENT_RESET_ON_DEATH))
     assert data["movement"] == MOVEMENT_RESET_ON_DEATH
+
+
+def test_movement_ended_by_a_hunt_says_so() -> None:
+    from minebot.app.body_events import movement_ended_data
+
+    out = movement_ended_data({"reason": "hunt", "position": [10.2, 64.0, -3.7], "keep_moving": {"radius": 6}})
+    assert "a hunt" in out["message"] and "at [10, 64, -4]" in out["message"]
+    assert out["message"].endswith("set_movement again to move on.")
 
 
 def test_movement_ended_says_where_and_why_in_a_short_notice() -> None:

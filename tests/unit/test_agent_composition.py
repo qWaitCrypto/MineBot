@@ -20,7 +20,6 @@ from minebot.brain.registry import RegisteredTool, ToolRegistry, ToolSidecar, We
 from minebot.brain.lifecycle import LifecycleState
 from minebot.contract import BodyState, PerceptionResult, ProgressAbort, Result, ToolResult
 from minebot.contract.tool_trace import canonical_args_hash, tool_tactic_signature
-from minebot.contract.results import RECIPE_SOURCE_UNLOCKED_BOOK
 
 # The old failure-storm threshold; the counter is a fact now, never a stop.
 FAILURES = 5
@@ -669,9 +668,6 @@ class AgentCompositionTests(unittest.TestCase):
         self.assertEqual(result["metrics"]["counts"]["dirt"], 7)
         self.assertGreater(body.inventory_reads, 1)
 
-
-
-
     def test_register_ensure_tool_for_is_leaf_led_composition_tool(self):
         body = FakeBody()
         registry = ToolRegistry()
@@ -709,26 +705,6 @@ class AgentCompositionTests(unittest.TestCase):
         )
         self.assertEqual(calls, [])
 
-    def test_ensure_tool_for_says_when_the_recipe_book_hides_the_recipe(self):
-        # Villa run 2026-10-15: logs only, stone_pickaxe's recipe not yet in
-        # the book; the result read as if the pickaxe itself were the material.
-        body = FakeBody()
-        body.inventory_counts = {"oak_log": 12}
-        registry = ToolRegistry()
-        register_inventory_tools(registry, body)
-        calls = register_fake_acquisition_leaf_tools(registry, body)
-        ctx, _trace_events = composition_context(body, registry, max_candidates=64)
-
-        def lookup(_item):
-            return None
-        lookup.recipe_source = RECIPE_SOURCE_UNLOCKED_BOOK
-
-        result = ensure_tool_for({"resource": "stone_pickaxe"}, ctx, lookup)
-
-        self.assertEqual(result.reason, "missing_materials")
-        self.assertIn("recipe book does not show a recipe for stone_pickaxe", result.next_suggestion)
-        self.assertEqual(calls, [])
-
     def test_ensure_item_executes_resolver_plan_through_leaf_tools(self):
         body = FakeBody()
         body.inventory_counts = {}
@@ -744,7 +720,7 @@ class AgentCompositionTests(unittest.TestCase):
         self.assertEqual(result.metrics["current_count"], 1)
         self.assertEqual(calls[0], ("collect_resource", {"item": "logs", "count": 1, "constraints": {"auto_prerequisites": False}}))
         self.assertIn(("smelt_item", {"input_item": "raw_iron", "count": 3}), calls)
-        self.assertEqual(calls[-1], ("craft_item", {"item": "iron_pickaxe", "count": 1, "search_radius": 64, "cleanup_existing_bot_table": True}))
+        self.assertEqual(calls[-1], ("craft_item", {"item": "iron_pickaxe", "count": 1, "search_radius": 64, "keep_table": False, "cleanup_existing_bot_table": True}))
         self.assertFalse(registry.get("collect_resource").sidecar.mutating)
         self.assertNotEqual(ctx.weld_context.authority.last_action[0], "ensure_tool_for")
 
@@ -768,7 +744,7 @@ class AgentCompositionTests(unittest.TestCase):
                 if item == "crafting_table":
                     body.inventory_counts[item] = body.inventory_counts.get(item, 0) + count
                 else:
-                    if params.get("keep_temporary_table"):
+                    if params.get("keep_table"):
                         body.inventory_counts["crafting_table"] = 0
                     elif params.get("cleanup_existing_bot_table"):
                         body.inventory_counts["crafting_table"] = body.inventory_counts.get("crafting_table", 0) + 1
@@ -799,10 +775,10 @@ class AgentCompositionTests(unittest.TestCase):
         self.assertEqual(
             table_recipe_calls,
             [
-                {"item": "wooden_pickaxe", "count": 1, "search_radius": 64, "cleanup_existing_bot_table": True},
-                {"item": "stone_pickaxe", "count": 1, "search_radius": 64, "cleanup_existing_bot_table": True},
-                {"item": "furnace", "count": 1, "search_radius": 64, "cleanup_existing_bot_table": True},
-                {"item": "iron_pickaxe", "count": 1, "search_radius": 64, "cleanup_existing_bot_table": True},
+                {"item": "wooden_pickaxe", "count": 1, "search_radius": 64, "keep_table": False, "cleanup_existing_bot_table": True},
+                {"item": "stone_pickaxe", "count": 1, "search_radius": 64, "keep_table": False, "cleanup_existing_bot_table": True},
+                {"item": "furnace", "count": 1, "search_radius": 64, "keep_table": False, "cleanup_existing_bot_table": True},
+                {"item": "iron_pickaxe", "count": 1, "search_radius": 64, "keep_table": False, "cleanup_existing_bot_table": True},
             ],
         )
         self.assertEqual([params for params in craft_calls if params["item"] == "crafting_table"], [{"item": "crafting_table", "count": 1}])
@@ -851,60 +827,6 @@ class AgentCompositionTests(unittest.TestCase):
         self.assertEqual(result.metrics["resume_hint"], "reinvoke_ensure")
         self.assertGreater(len(result.metrics["plan"]), 1)
         self.assertEqual(result.metrics["failed_step"]["step"]["kind"], "smelt")
-
-    def test_ensure_item_retries_smelt_once_after_bounded_surface_recovery(self):
-        body = FakeBody()
-        body.inventory_counts = {
-            "crafting_table": 1,
-            "furnace": 1,
-            "oak_planks": 2,
-            "raw_iron": 3,
-            "stick": 2,
-        }
-        registry = ToolRegistry()
-        register_inventory_tools(registry, body)
-        calls = []
-        smelt_attempts = 0
-
-        def record(name, params):
-            nonlocal smelt_attempts
-            calls.append((name, dict(params)))
-            if name == "smelt_item":
-                smelt_attempts += 1
-                if smelt_attempts == 1:
-                    return ToolResult(False, "temporary_furnace_no_supported_site", True)
-                body.inventory_counts["iron_ingot"] = 3
-            elif name == "craft_item":
-                body.inventory_counts[str(params["item"])] = int(params.get("count") or 1)
-            return ToolResult(True, "completed", False)
-
-        for name, sidecar in (
-            ("smelt_item", ToolSidecar("smelt_item", mutating=True, source="body.furnace", permission="smelt")),
-            ("go_to_surface", ToolSidecar("go_to_surface", mutating=True, source="java_body", permission="move")),
-            ("craft_item", ToolSidecar("craft_item", mutating=True, source="body.inventory", permission="craft")),
-            ("equip_item", ToolSidecar("equip_item", mutating=True, source="body.inventory", permission="equip")),
-        ):
-            registry.register(
-                RegisteredTool(
-                    name,
-                    name,
-                    {"type": "object"},
-                    lambda params, tool_name=name: record(tool_name, params),
-                    sidecar,
-                )
-            )
-        ctx, _trace_events = composition_context(body, registry, max_candidates=64)
-
-        result = ensure_item({"item": "iron_pickaxe", "count": 1}, ctx, acquisition_recipe_lookup)
-
-        self.assertTrue(result.success, result.to_payload())
-        self.assertEqual(smelt_attempts, 2)
-        self.assertEqual(
-            [name for name, _params in calls[:3]],
-            ["smelt_item", "go_to_surface", "smelt_item"],
-        )
-        recovery = result.metrics["completed_steps"][0]["result"]["metrics"]["workspace_recovery"]
-        self.assertTrue(recovery["success"])
 
     def test_ensure_tool_failure_preserves_safe_forward_position(self):
         body = FakeBody()
@@ -1171,30 +1093,13 @@ class AgentCompositionTests(unittest.TestCase):
         self.assertEqual(observed[0][1], "mutation:mine_block_collect")
         self.assertIn("'dirt': 1", observed[0][0].inventory_hash)
 
-
-
-
-
-
     def test_weld_treats_candidate_skip_as_neutral_not_failure(self):
         # A mutating tool returning a candidate-skip reason must NOT accrue the
         # failure-storm counter, even repeated past the limit.
         body = FakeBody()
         authority = ProgressAuthority()
         weld = WeldContext(body=body, authority=authority, goal_text="collect 1 dirt")
-        miner, _ = mine_tool(body, fail_reason="break_denied:protected_region")
-
-        for _ in range(FAILURES + 2):
-            payload = execute_tool(miner, {"pos": [1, 59, 0]}, weld)
-            self.assertFalse(payload["success"])
-
-        self.assertEqual(authority.failure_steps, 0)
-
-    def test_weld_treats_governance_confirmation_as_neutral_not_failure(self):
-        body = FakeBody()
-        authority = ProgressAuthority()
-        weld = WeldContext(body=body, authority=authority, goal_text="collect 1 dirt")
-        miner, _ = mine_tool(body, fail_reason="governance_confirmation_required")
+        miner, _ = mine_tool(body, fail_reason="target_block_mismatch")
 
         for _ in range(FAILURES + 2):
             payload = execute_tool(miner, {"pos": [1, 59, 0]}, weld)
@@ -1246,7 +1151,6 @@ class AgentCompositionTests(unittest.TestCase):
             self.assertEqual(execute_tool(tool, {}, weld)["reason"], "inventory_counted")
 
         self.assertEqual((authority.stagnant_steps, authority.stalled_steps, authority.failure_steps), (0, 0, 0))
-
 
     def test_weld_does_not_count_outer_agent_composition_observation(self):
         # collect_resource is mutating=False by design because its leaf Body
@@ -1312,7 +1216,6 @@ class AgentCompositionTests(unittest.TestCase):
 
         self.assertEqual(execute_tool(tool, {"pos": [64, 64, 64]}, weld), callable_({}).to_payload())
 
-
     def test_resource_plan_maps_stone_cobblestone_and_raw_gold_aliases(self):
         stone = resource_plan_for("stone")
         self.assertEqual(stone.inventory_item, "cobblestone")
@@ -1330,16 +1233,42 @@ class AgentCompositionTests(unittest.TestCase):
         self.assertEqual(raw_gold.block_types, ("gold_ore", "deepslate_gold_ore"))
 
     def test_wheat_seeds_are_collected_from_grass_which_may_be_broken(self):
-        # life-stage b2: "wheat_seeds" went to the Body as a block name, and
+        # "wheat_seeds" went to the Body as a block name, and
         # grass tufts were not breakable, so no seeds could ever be had.
-        from minebot.game.governance import COLLECT_TARGETS, NATURAL_BREAKABLE
 
         for name in ("wheat_seeds", "seeds"):
             plan = resource_plan_for(name)
             self.assertEqual(plan.inventory_item, "wheat_seeds")
             self.assertEqual(plan.block_types, ("short_grass", "tall_grass"))
             self.assertEqual(plan.expected_drops, ("wheat_seeds",))
-        self.assertTrue({"short_grass", "tall_grass"} <= NATURAL_BREAKABLE & COLLECT_TARGETS)
+
+    def test_flint_is_collected_from_gravel(self):
+        # "flint" went to the Body as a block name and was refused ("Invalid block name").
+        plan = resource_plan_for("flint")
+        self.assertEqual(plan.inventory_items, ("flint",))
+        self.assertEqual(plan.block_types, ("gravel",))
+        self.assertEqual(plan.expected_drops, ("flint",))
+
+    def test_resource_plan_reads_player_item_names_as_game_ids(self):
+        self.assertEqual(resource_plan_for("gold_helmet").inventory_item, "golden_helmet")
+        self.assertEqual(resource_plan_for("minecraft:wood_pickaxe").inventory_item, "wooden_pickaxe")
+        self.assertEqual(resource_plan_for("gold_ingot").inventory_item, "gold_ingot")
+
+    def test_collect_resource_refuses_a_filled_bucket_and_says_how_it_is_filled(self):
+        body = FakeBody()
+        registry = ToolRegistry()
+        register_inventory_tools(registry, body)
+        domain, calls = resource_domain_tool(body)
+        registry.register(domain)
+        ctx, _trace_events = composition_context(body, registry)
+
+        result = collect_resource({"item": "water_bucket", "count": 1}, ctx)
+
+        self.assertFalse(result.success)
+        self.assertEqual(result.reason, "not_a_block_to_collect")
+        self.assertFalse(result.can_retry)
+        self.assertIn("use_on_block item=bucket", result.next_suggestion)
+        self.assertEqual(calls, [])
 
     def test_resource_plan_keeps_exact_flower_items_as_collectable_domains(self):
         for flower in ("dandelion", "poppy", "blue_orchid"):
@@ -1349,36 +1278,6 @@ class AgentCompositionTests(unittest.TestCase):
                 self.assertEqual(plan.inventory_items, (flower,))
                 self.assertEqual(plan.block_types, (flower,))
                 self.assertEqual(plan.expected_drops, (flower,))
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
     def test_collect_resource_delegates_one_physical_domain_through_weld(self):
         body = FakeBody()
@@ -1412,76 +1311,6 @@ class AgentCompositionTests(unittest.TestCase):
         )
         self.assertEqual(invoke["args_hash"], canonical_args_hash(calls[0]))
         self.assertEqual(invoke["tactic_signature"], tool_tactic_signature("collect_block_domain", calls[0]))
-
-    def test_collect_resource_preserves_governance_confirmation_from_body_domain(self):
-        body = FakeBody()
-        registry = ToolRegistry()
-        register_inventory_tools(registry, body)
-        confirmation = {
-            "challenge_id": "gc-collect-1",
-            "context": "collect",
-            "block_types": ["dirt"],
-            "region": {"min": [-8, 55, -8], "max": [8, 63, 8]},
-            "max_unique_blocks": 12,
-        }
-        domain, _calls = resource_domain_tool(
-            body,
-            {
-                "success": False,
-                "reason": "governance_confirmation_required",
-                "can_retry": True,
-                "metrics": {"governance_confirmation": confirmation},
-            },
-        )
-        registry.register(domain)
-        ctx, _trace_events = composition_context(body, registry)
-
-        result = collect_resource({"item": "dirt", "count": 1}, ctx)
-
-        self.assertFalse(result.success)
-        self.assertEqual(result.reason, "governance_confirmation_required")
-        self.assertEqual(result.metrics["governance_confirmation"], confirmation)
-
-    def test_ensure_tool_preserves_governance_confirmation_from_nested_collect(self):
-        body = FakeBody()
-        body.inventory_counts = {}
-        registry = ToolRegistry()
-        register_inventory_tools(registry, body)
-        confirmation = {
-            "challenge_id": "gc-ensure-1",
-            "context": "collect",
-            "block_types": ["oak_log"],
-            "region": {"min": [-8, 55, -8], "max": [8, 63, 8]},
-            "max_unique_blocks": 12,
-        }
-        registry.register(RegisteredTool(
-            "collect_resource",
-            "collect",
-            {"type": "object"},
-            lambda _params: ToolResult(
-                False,
-                "governance_confirmation_required",
-                True,
-                metrics={"governance_confirmation": confirmation},
-            ),
-            ToolSidecar(
-                "collect_resource",
-                mutating=False,
-                source="agent.composition",
-                permission="compose_collect",
-                body_mutating=True,
-            ),
-        ))
-        ctx, _trace_events = composition_context(body, registry, max_candidates=64)
-
-        result = ensure_tool_for({"resource": "stone_pickaxe"}, ctx, acquisition_recipe_lookup)
-
-        self.assertFalse(result.success)
-        self.assertEqual(
-            result.reason,
-            "ensure_step_failed:governance_confirmation_required",
-        )
-        self.assertEqual(result.metrics["governance_confirmation"], confirmation)
 
     def test_collection_and_tool_acquisition_expose_result_projectors(self):
         body = FakeBody()
@@ -1517,7 +1346,7 @@ class AgentCompositionTests(unittest.TestCase):
         self.assertIn("exact species", tool.description)
         self.assertIn("logs", tool.input_schema["properties"]["item"]["description"])
         self.assertIn("inventory total", tool.input_schema["properties"]["count"]["description"])
-        self.assertEqual(set(tool.input_schema["properties"]), {"item", "count", "avoid", "retry_unreachable"})
+        self.assertEqual(set(tool.input_schema["properties"]), {"item", "count", "avoid", "retry_unreachable", "auto_prerequisites"})
         self.assertNotIn("constraints", tool.input_schema["properties"])
         self.assertEqual(tool.framework_view()["description"], tool.description)
 
@@ -1715,6 +1544,26 @@ class AgentCompositionTests(unittest.TestCase):
             [event for event in trace_events if event["event"] == "composition_summary"][-1]["reason"],
             "missing_required_tool",
         )
+
+    def test_current_equipment_collection_does_not_start_a_pickaxe_project(self):
+        from minebot.app.body_program import program_functions, parse_program, ProgramSyntaxError
+
+        body = FakeBody()
+        body.inventory_counts = {"iron_pickaxe": 1, "bucket": 2}
+        registry = ToolRegistry()
+        register_inventory_tools(registry, body)
+        ctx, trace = composition_context(body, registry)
+        register_collect_resource_tool(registry, ctx)
+        functions = program_functions(registry)
+        self.assertEqual(functions["collect_resource"].params,
+                         ("item", "count", "avoid", "retry_unreachable", "auto_prerequisites"))
+        program = parse_program("collect_resource('obsidian', 2, auto_prerequisites=False)", functions)
+        self.assertNotIsInstance(program, ProgramSyntaxError)
+        result = execute_tool(registry.get("collect_resource"),
+                              {"item": "obsidian", "count": 2, "auto_prerequisites": False}, ctx.weld_context)
+        self.assertEqual(result["reason"], "missing_required_tool", result)
+        self.assertIn("diamond", result["nextSuggestion"])
+        self.assertEqual(body.inventory_counts, {"iron_pickaxe": 1, "bucket": 2})
 
     def test_collect_resource_auto_prerequisites_finish_before_body_domain(self):
         body = FakeBody()

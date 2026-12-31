@@ -20,7 +20,8 @@ class CombatProgressEvidenceTests(unittest.TestCase):
         }}
 
     def test_observed_damage_can_be_partial_output_without_a_kill(self):
-        for reason in ("timeout", "disengaged_low_health", "no_path"):
+        for reason in ("timeout", "disengaged_low_health", "no_path", "target_out_of_reach", "struck_out_of_reach",
+                       "no_route_found", "no_line_of_sight", "not_reachable_without_breaking"):
             with self.subTest(reason=reason):
                 self.assertEqual(combat_progress_evidence(self.receipt(
                     success=False, reason=reason, target_health=5.0,
@@ -92,7 +93,6 @@ class ProgressTests(unittest.TestCase):
         brain = ProgressAuthority()
         self.assertEqual(local.fingerprint(state(time=5000)), brain.fingerprint(state(time=1000)))
 
-
     def test_successful_tool_result_resets_stagnation_even_with_same_fingerprint(self):
         progress = ProgressAuthority()
         fp = progress.fingerprint(state())
@@ -104,7 +104,6 @@ class ProgressTests(unittest.TestCase):
         self.assertEqual(progress.stalled_steps, 0)
         self.assertEqual(progress.failure_steps, 0)
 
-
     def test_successful_varied_tool_results_reset_stall_even_with_same_fingerprint(self):
         progress = ProgressAuthority()
         fp = progress.fingerprint(state())
@@ -115,7 +114,6 @@ class ProgressTests(unittest.TestCase):
         self.assertEqual(progress.stalled_steps, 0)
         self.assertEqual(progress.stagnant_steps, 0)
         self.assertEqual(progress.failure_steps, 0)
-
 
     def test_repeated_failures_are_counted_but_never_stop_work(self):
         # The Agent stays live: the counters are facts for it, not a stop.
@@ -133,7 +131,6 @@ class ProgressTests(unittest.TestCase):
         self.assertEqual(facts.failure_steps, MANY)
         self.assertGreaterEqual(facts.stalled_steps, MANY)
         self.assertFalse(hasattr(progress, "require_can_continue"))
-
 
     def test_neutral_preempted_does_not_increment_progress_sensors(self):
         progress = ProgressAuthority()
@@ -155,7 +152,6 @@ class ProgressTests(unittest.TestCase):
 
         self.assertEqual(progress.stagnant_steps, 3)
         self.assertEqual(progress.failure_steps, 0)
-
 
     def test_generation_invalidation_makes_old_generation_stale(self):
         progress = ProgressAuthority()

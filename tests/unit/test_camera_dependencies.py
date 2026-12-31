@@ -5,6 +5,10 @@ import json
 import re
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
 
 from minebot.camera.dependencies import (
     CameraDependencyConfig,
@@ -62,12 +66,13 @@ def test_real_client_dependency_report_is_typed_and_secret_path_free(tmp_path: P
         ),
     )
 
-    report = check_dependencies(
-        config,
-        environ={},
-        which=lambda command: f"/usr/bin/{command}",
-        runner=FakeRunner(),
-    )
+    with patch("shutil.disk_usage", return_value=SimpleNamespace(free=2 * 1024**3)):
+        report = check_dependencies(
+            config,
+            environ={},
+            which=lambda command: f"/usr/bin/{command}",
+            runner=FakeRunner(),
+        )
 
     assert report.ok
     assert report.expected_mc_version == "26.1.2"
@@ -126,7 +131,8 @@ def test_dependency_report_accumulates_actionable_failures_without_paths(tmp_pat
     assert str(artifact) not in encoded
 
 
-def test_optional_artifact_is_reported_but_does_not_fail_preflight(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("free", "ready"), [(2 * 1024**3, True), (2 * 1024**3 - 1, False)])
+def test_optional_artifact_does_not_override_required_disk_check(tmp_path: Path, free: int, ready: bool) -> None:
     output = tmp_path / "recordings"
     output.mkdir()
     config = CameraDependencyConfig(
@@ -141,7 +147,7 @@ def test_optional_artifact_is_reported_but_does_not_fail_preflight(tmp_path: Pat
             DependencyArtifact(
                 name="sodium",
                 version="0.9.1+mc26.1.2",
-                license="LGPL-3.0-only",
+                license="PolyForm-Shield-1.0.0",
                 path=tmp_path / "missing-sodium.jar",
                 sha256="0" * 64,
                 required=False,
@@ -149,17 +155,20 @@ def test_optional_artifact_is_reported_but_does_not_fail_preflight(tmp_path: Pat
         ),
     )
 
-    report = check_dependencies(
-        config,
-        environ={},
-        which=lambda command: f"/usr/bin/{command}",
-        runner=FakeRunner(),
-    )
+    with patch("shutil.disk_usage", return_value=SimpleNamespace(free=free)):
+        report = check_dependencies(
+            config,
+            environ={},
+            which=lambda command: f"/usr/bin/{command}",
+            runner=FakeRunner(),
+        )
 
     sodium = next(check for check in report.checks if check.name == "artifact:sodium")
     assert not sodium.ok
     assert not sodium.required
-    assert report.ok
+    disk = next(check for check in report.checks if check.name == "output_disk")
+    assert disk.required and disk.ok is ready
+    assert report.ok is ready
 
 
 def test_camera_dependency_lock_is_complete_and_matches_selected_build() -> None:

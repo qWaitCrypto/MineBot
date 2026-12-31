@@ -12,6 +12,7 @@ closed terminal leaves the bot running, and ``minebot attach`` opens the panel a
 from __future__ import annotations
 
 import argparse
+import shlex
 import signal
 import socket
 import sys
@@ -81,8 +82,7 @@ class ShellApp(PanelApp):
                 self._load(self.launcher.trace_path, replay=False)
                 self.title_text = f"{self.launcher.bot}@{self.launcher.server}"
                 self.identity = {"server": self.launcher.server,
-                                 "version": (getattr(self.launcher, "server_info", None) or {}).get("version"),
-                                 "disposable": getattr(self.launcher, "disposable", None)}
+                                 "version": (getattr(self.launcher, "server_info", None) or {}).get("version")}
                 self.stage = "panel"
                 self.log_index = None
                 self.notify_flash(": 对机器人说话 · p 暂停 · !! 取消动作 · q 退出", "ok", 6.0)
@@ -341,11 +341,43 @@ def run_plain(launcher: Launcher) -> int:
 
 # ------------------------------------------------------------------ CLI
 
+_CLIENT_PROFILE = """# Private settings for the Fabric client. Edit the model and API key below.
+MINEBOT_LLM_KIND=openai_chat
+MINEBOT_LLM_MODEL=
+MINEBOT_LLM_API_KEY=
+# For a compatible third-party endpoint, uncomment and replace this URL.
+# MINEBOT_LLM_BASE_URL=https://your-provider.example/v1
+MINEBOT_AGENT_LANGUAGE=English
+
+# Local test server. A saved default server profile takes precedence.
+MINEBOT_BODY_PROVIDER=real_client
+MINEBOT_CLIENT_SERVER=127.0.0.1:25565
+MINEBOT_REAL_BOT=MineBot
+"""
+
+
+def init_profile(argv: list[str]) -> int:
+    from minebot.app.local_launcher import LocalLauncherError, initialize_runtime_env
+
+    parser = argparse.ArgumentParser(prog="minebot init", description="Create a private Fabric client profile.")
+    parser.add_argument("--env-file", type=Path, help="custom profile path")
+    args = parser.parse_args(argv)
+    try:
+        path, created = initialize_runtime_env(args.env_file, template=_CLIENT_PROFILE)
+    except (OSError, LocalLauncherError) as exc:
+        print(f"minebot init: {exc}", file=sys.stderr)
+        return 2
+    print(f"{'Created' if created else 'Already exists, left unchanged'}: {path}")
+    print("Check the model and credentials in this file, then run minebot doctor"
+          + (f" --env-file {shlex.quote(str(path))}" if args.env_file else "") + ".")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="minebot",
         description="Start the MineBot client, Agent and live panel with one command.",
-        epilog="other commands: doctor | attach [run] | panel <run> | login | logout NAME | accounts | "
+        epilog="other commands: init | doctor | attach [run] | panel <run> | login | logout NAME | accounts | "
                "servers [add|rm|default]",
     )
     parser.add_argument("goal", nargs="?", help="optional first goal; the session stays open for more")
@@ -354,8 +386,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--profile", help="server profile name (default: the one marked default)")
     parser.add_argument("--bot", help="bot account name (MINEBOT_REAL_BOT)")
     parser.add_argument("--port", type=int, help="client IPC port (MINEBOT_REAL_CLIENT_PORT)")
-    parser.add_argument("--disposable", action=argparse.BooleanOptionalAction, default=None,
-                        help="allow the bot to change the world (local test servers only)")
     parser.add_argument("--client", action=argparse.BooleanOptionalAction, default=True,
                         help="launch the game client when none is running (default: on)")
     parser.add_argument("--run-dir", type=Path, help="session directory (default: logs/sessions/<time>)")
@@ -368,7 +398,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def options_from(args: argparse.Namespace) -> LaunchOptions:
     return LaunchOptions(goal=args.goal, env_file=args.env_file, run_dir=args.run_dir, server=args.server, bot=args.bot,
-                         port=args.port, disposable=args.disposable, launch_client=args.client, max_steps=args.max_steps,
+                         port=args.port, launch_client=args.client, max_steps=args.max_steps,
                          profile=args.profile)
 
 
@@ -485,6 +515,8 @@ def attach(argv: list[str]) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["init"]:
+        return init_profile(argv[1:])
     if argv[:1] == ["doctor"]:
         return doctor(argv[1:])
     if argv[:1] == ["attach"]:

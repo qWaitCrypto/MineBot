@@ -1,7 +1,7 @@
 package dev.minebot.client.body;
 
 /**
- * The game's own words on the respawn point (vision-and-home-20261028.md §7.7 item 5).
+ * The game's own words on the respawn point.
  *
  * <p>"Respawn point set" comes from the server when a bed or a charged respawn anchor sets it;
  * "You have no home bed or charged respawn anchor, or it was obstructed" is said by the client

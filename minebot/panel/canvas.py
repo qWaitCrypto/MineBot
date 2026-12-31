@@ -127,10 +127,6 @@ class Canvas:
         for col in range(min(x1, x2), max(x1, x2) + 1):
             self.put(col, y, char, style)
 
-    def vline(self, x: int, y1: int, y2: int, style: Style | str | None = None, char: str = "│") -> None:
-        for row in range(min(y1, y2), max(y1, y2) + 1):
-            self.put(x, row, char, style)
-
     def wire(self, points: Sequence[Point], style: Style | str | None = None, dashed: bool = False,
              arrow: str | None = None) -> list[Point]:
         """Draw an orthogonal polyline and return its cells in travel order."""

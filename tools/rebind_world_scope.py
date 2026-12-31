@@ -15,6 +15,7 @@ from filelock import FileLock, Timeout
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from minebot.app.conversation import conversation_db_path, rebind_conversation
 from minebot.app.life_profile import rebind_life_files
 from minebot.app.runtime_state import RuntimeScope, RuntimeStateError, RuntimeStateStore
 
@@ -65,6 +66,7 @@ def rebind(args: argparse.Namespace) -> dict:
             check_scheduler()
         plan = store.rebind_scope(old, new, dry_run=True)
         plan["life_files"] = life_plan
+        plan["conversation"] = rebind_conversation(db, old, new, dry_run=True)
         if not args.confirm:
             return plan
 
@@ -79,8 +81,14 @@ def rebind(args: argparse.Namespace) -> dict:
         except Exception:
             backup.unlink()
             raise
+        conversation = Path(conversation_db_path(db))
+        conversation_backup = conversation.with_name(f"{conversation.name}.before-rebind-{stamp}")
+        if conversation.exists():
+            with closing(sqlite3.connect(conversation)) as source, closing(sqlite3.connect(conversation_backup)) as target:
+                source.backup(target)
         try:
             result = store.rebind_scope(old, new, dry_run=False)
+            result["conversation"] = rebind_conversation(db, old, new, dry_run=False)
             result["life_files"] = rebind_life_files(Path(args.life_dir), old, new, dry_run=False)
         except Exception as exc:
             raise RuntimeStateError(f"rebind failed: {exc}; pre-rebind database backup: {backup}") from exc

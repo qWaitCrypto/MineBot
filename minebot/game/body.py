@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from typing import Any, NoReturn
+from typing import NoReturn
 
 from minebot.contract import (
     Action,
@@ -38,7 +38,6 @@ from minebot.game.protocol import (
     build_say_call,
     build_spawn_call,
     build_state_call,
-    parse_events,
     parse_events_page,
     parse_perception,
     parse_result,
@@ -964,7 +963,12 @@ class ScarpetBody:
         return bool(result.ok and result.accepted and result.data.get("said") is True)
 
     def get_state(self) -> BodyState:
-        return parse_state(self._timed_request(build_state_call(self.bot_name, self.app), kind="state"))
+        state = parse_state(self._timed_request(build_state_call(self.bot_name, self.app), kind="state"))
+        self._latest_state = state
+        return state
+
+    def latest_state(self) -> BodyState | None:
+        return getattr(self, "_latest_state", None)
 
     def perceive(self, scope: str, params: dict[str, object]) -> PerceptionResult:
         return parse_perception(

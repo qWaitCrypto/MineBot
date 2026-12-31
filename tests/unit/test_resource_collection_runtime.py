@@ -152,9 +152,15 @@ class NativeResourceBody(ResourceBody):
         return replace(super().get_state(), inventory_counts=dict(self.counts))
 
     def perceive(self, scope, params):
+        if scope == 'inventory':
+            items = list(self.counts.items())
+            slots = [dict(slot=i, empty=i >= len(items), item=item, count=count)
+                     for i, (item, count) in enumerate(items + [(None, 0)] * (36 - len(items)))]
+            return PerceptionResult(bot=self.bot_name, scope=scope, type='perception',
+                                    ok=True, complete=True, data={'slots': slots})
         if scope == "baritoneState":
             return PerceptionResult(bot=self.bot_name, scope=scope, type="perception",
-                                    ok=True, complete=True, data={"disposable_world": True})
+                                    ok=True, complete=True, data={})
         return super().perceive(scope, params)
 
     def execute(self, action):
@@ -367,19 +373,9 @@ POSITIVE_PATH_NAVIGATION_METRICS = {
 
 
 class RecordingWork:
-    MINE_APPROACH_MAX_BREAK_STEPS = 8
-
-    def __init__(self, outcomes=None, egress_outcomes=None):
+    def __init__(self, outcomes=None):
         self.outcomes = list(outcomes or [])
-        self.egress_outcomes = list(egress_outcomes or [])
         self.calls = []
-        self.egress_calls = []
-
-    def egress_to_dry(self, **kwargs):
-        self.egress_calls.append(kwargs)
-        if self.egress_outcomes:
-            return self.egress_outcomes.pop(0)
-        return ToolResult(True, "dry_stand", False)
 
     def mine_block_collect(self, pos, **kwargs):
         self.calls.append((pos, kwargs))
@@ -810,7 +806,7 @@ class ResourceCollectionRuntimeTests(unittest.TestCase):
         self.assertEqual(result.reason, "resource_candidate_domain_exhausted")
         self.assertEqual(navigator.calls, [])
 
-    def test_collection_approach_uses_dry_land_profile_without_disabling_governed_clearance(self):
+    def test_collection_approach_uses_dry_land_profile(self):
         body = ResourceBody([((5, 64, 0), "dirt")])
         navigator = RecordingNavigator(body, [(5, 65, -1)])
         work = RecordingWork()
@@ -826,8 +822,6 @@ class ResourceCollectionRuntimeTests(unittest.TestCase):
         self.assertTrue(result.success, result.to_payload())
         config = navigator.calls[0][1]["config"]
         self.assertFalse(config.allow_swim)
-        self.assertTrue(config.allow_break)
-        self.assertEqual(config.max_break_steps, 1)
         self.assertEqual(config.server_max_expand, 1200)
         self.assertEqual(config.server_grid_radius, 48)
         self.assertEqual(config.max_segments, 9)
@@ -841,7 +835,6 @@ class ResourceCollectionRuntimeTests(unittest.TestCase):
         )
         self.assertAlmostEqual(result.metrics["attempts"][0]["navigation_candidate_wall_s"], 60.0, places=2)
         self.assertEqual(result.metrics["attempts"][0]["navigation_max_segments"], config.max_segments)
-        self.assertEqual(work.egress_calls, [{"timeout_s": 15.0}])
         self.assertEqual(result.metrics["navigation_fallback_attempts"], 0)
 
     def test_collection_approach_slices_wall_budget_across_active_candidates(self):
@@ -881,7 +874,7 @@ class ResourceCollectionRuntimeTests(unittest.TestCase):
         self.assertGreater(second_config.max_segments, first_config.max_segments)
         self.assertEqual(result.metrics["attempts"][0]["navigation_time_slice_s"], first_config.segment_timeout_s)
 
-    def test_zero_progress_no_path_upgrades_to_governed_mobility_once(self):
+    def test_zero_progress_no_path_upgrades_to_swim_once(self):
         target = (5, 64, 0)
         selected = (5, 65, -1)
         body = ResourceBody([(target, "dirt")])
@@ -907,38 +900,14 @@ class ResourceCollectionRuntimeTests(unittest.TestCase):
         self.assertFalse(dry_config.allow_swim)
         self.assertTrue(fallback_config.allow_swim)
         self.assertTrue(fallback_config.aquatic_traversal)
-        for field in ("allow_break", "allow_place", "allow_pillar", "allow_downward"):
-            self.assertTrue(getattr(fallback_config, field))
-        self.assertEqual(
-            fallback_config.max_break_steps,
-            dry_config.max_break_steps,
-        )
         self.assertEqual(result.metrics["navigation_fallback_attempts"], 1)
         fallback = result.metrics["attempts"][0]["navigation_fallback"]
-        self.assertEqual(fallback["profile"], "governed_mobility")
+        self.assertEqual(fallback["profile"], "swim")
         self.assertEqual(fallback["dry_terminal_reason"], "no_path")
         self.assertEqual(fallback["dry_result"]["reason"], "no_path")
 
-    def test_navigation_mutations_share_the_resource_budget(self):
-        target = (5, 64, 0)
-        selected = (5, 65, -1)
-        body = ResourceBody([(target, "dirt")])
-        navigator = RecordingNavigator(
-            body, [selected, selected],
-            outcomes=[(False, "no_path"), (True, "arrived")],
-            metrics=[ZERO_PROGRESS_NAVIGATION_METRICS, {"mutations_completed": 1}],
-        )
-        work = RecordingWork()
-        result = ResourceCollectionTransactions(body, navigator, work).collect_block_domain(
-            block_types=("dirt",), expected_drops=("dirt",), remaining_count=1,
-            config=ResourceCollectionConfig(candidate_budget=1, mutation_budget=1),
-        )
-        self.assertFalse(result.success)
-        self.assertEqual(result.reason, "resource_domain_budget_exhausted")
-        self.assertEqual(navigator.calls[1][1]["config"].max_break_steps, 1)
-        self.assertEqual(work.calls, [])
 
-    def test_zero_progress_budget_exceeded_upgrades_to_governed_mobility(self):
+    def test_zero_progress_budget_exceeded_upgrades_to_swim(self):
         target = (5, 64, 0)
         selected = (5, 65, -1)
         body = ResourceBody([(target, "dirt")])
@@ -964,7 +933,7 @@ class ResourceCollectionRuntimeTests(unittest.TestCase):
         self.assertTrue(navigator.calls[1][1]["config"].aquatic_traversal)
         self.assertEqual(result.metrics["navigation_fallback_attempts"], 1)
 
-    def test_java_zero_progress_reason_families_upgrade_to_governed_mobility(self):
+    def test_java_zero_progress_reason_families_upgrade_to_swim(self):
         for reason in (
             "node_budget_without_progress",
             "unloaded_boundary_without_progress",
@@ -972,7 +941,7 @@ class ResourceCollectionRuntimeTests(unittest.TestCase):
             "replan_budget_exhausted:node_budget_without_progress",
             # Gate 6: a Java objective can exhaust its time slice before any
             # expansion or body displacement. Treat that precise zero-progress
-            # receipt as one governed-mobility handoff, not as a new retry.
+            # receipt as one swim handoff, not as a new retry.
             "timeout_ticks_exhausted",
         ):
             with self.subTest(reason=reason):
@@ -1000,7 +969,7 @@ class ResourceCollectionRuntimeTests(unittest.TestCase):
                 self.assertTrue(navigator.calls[1][1]["config"].allow_swim)
                 self.assertEqual(result.metrics["navigation_fallback_attempts"], 1)
 
-    def test_recovery_exhausted_no_path_upgrades_to_governed_mobility(self):
+    def test_recovery_exhausted_no_path_upgrades_to_swim(self):
         target = (5, 64, 0)
         selected = (5, 65, -1)
         body = ResourceBody([(target, "dirt")])
@@ -1027,9 +996,9 @@ class ResourceCollectionRuntimeTests(unittest.TestCase):
         self.assertEqual(result.metrics["navigation_fallback_attempts"], 1)
         fallback = result.metrics["attempts"][0]["navigation_fallback"]
         self.assertEqual(fallback["dry_terminal_reason"], "recovery_exhausted:no_path")
-        self.assertEqual(fallback["profile"], "governed_mobility")
+        self.assertEqual(fallback["profile"], "swim")
 
-    def test_navigation_progress_does_not_trigger_governed_mobility_fallback(self):
+    def test_navigation_progress_does_not_trigger_swim_fallback(self):
         target = (5, 64, 0)
         selected = (5, 65, -1)
         body = ResourceBody([(target, "dirt")])
@@ -1053,7 +1022,7 @@ class ResourceCollectionRuntimeTests(unittest.TestCase):
         self.assertEqual(result.metrics["navigation_fallback_attempts"], 0)
         self.assertNotIn("navigation_fallback", result.metrics["attempts"][0])
 
-    def test_progress_bearing_java_timeout_does_not_trigger_governed_mobility(self):
+    def test_progress_bearing_java_timeout_does_not_trigger_swim(self):
         class PartialProgressNavigator(RecordingNavigator):
             def navigate_to(self, goal, **kwargs):
                 self.calls.append((goal, kwargs))
@@ -1125,7 +1094,7 @@ class ResourceCollectionRuntimeTests(unittest.TestCase):
             "lava",
         )
 
-    def test_authoritative_partial_no_path_uses_governed_mobility_fallback(self):
+    def test_authoritative_partial_no_path_uses_swim_fallback(self):
         class PartialProgressNavigator(RecordingNavigator):
             def navigate_to(self, goal, **kwargs):
                 if not self.calls:
@@ -1170,7 +1139,7 @@ class ResourceCollectionRuntimeTests(unittest.TestCase):
         self.assertFalse(fallback["trigger_zero_progress"])
         self.assertTrue(fallback["trigger_partial_progress"])
 
-    def test_governed_mobility_fallback_failure_remains_honest(self):
+    def test_swim_fallback_failure_remains_honest(self):
         target = (5, 64, 0)
         selected = (5, 65, -1)
         body = ResourceBody([(target, "dirt")])
@@ -1191,37 +1160,10 @@ class ResourceCollectionRuntimeTests(unittest.TestCase):
 
         self.assertFalse(result.success)
         self.assertEqual(result.metrics["navigation_fallback_attempts"], 1)
-        self.assertEqual(result.metrics["attempts"][0]["navigation_profile"], "governed_mobility")
+        self.assertEqual(result.metrics["attempts"][0]["navigation_profile"], "swim")
         self.assertFalse(result.metrics["attempts"][0]["navigation_fallback"]["result"]["success"])
 
-    def test_governance_challenge_is_promoted_after_candidate_alternatives_exhaust(self):
-        target = (5, 64, 0)
-        selected = (5, 65, -1)
-        challenge = {"challenge_id": "gc-resource-1", "context": "collect_approach"}
-        body = ResourceBody([(target, "dirt")])
-        navigator = RecordingNavigator(
-            body,
-            [selected, selected],
-            outcomes=[(False, "no_path"), (False, "governance_confirmation_required")],
-            metrics=[
-                ZERO_PROGRESS_NAVIGATION_METRICS,
-                {"governance_confirmation": challenge},
-            ],
-        )
-        runtime = ResourceCollectionTransactions(body, navigator, RecordingWork())
-
-        result = runtime.collect_block_domain(
-            block_types=("dirt",),
-            expected_drops=("dirt",),
-            remaining_count=1,
-            config=ResourceCollectionConfig(candidate_budget=1, mutation_budget=1),
-        )
-
-        self.assertFalse(result.success)
-        self.assertEqual(result.reason, "governance_confirmation_required")
-        self.assertEqual(result.metrics["governance_confirmation"], challenge)
-
-    def test_ambiguous_governance_replans_to_an_alternative_candidate(self):
+    def test_an_occluded_candidate_replans_to_an_alternative_candidate(self):
         first = (5, 64, 0)
         second = (12, 64, 0)
         body = ResourceBody([(first, "dirt"), (second, "dirt")])
@@ -1231,7 +1173,7 @@ class ResourceCollectionRuntimeTests(unittest.TestCase):
         )
         work = RecordingWork(
             [
-                ToolResult(False, "break_denied:structure_risk_unknown", True),
+                ToolResult(False, "target_occluded", True),
                 ToolResult(True, "collected", False, metrics={"collected_total": 1}),
             ]
         )
@@ -1249,199 +1191,6 @@ class ResourceCollectionRuntimeTests(unittest.TestCase):
         self.assertEqual(work.calls[0][0], first)
         self.assertEqual(work.calls[1][0], second)
         self.assertNotIn("inspection", result.metrics)
-
-    def test_ambiguous_governance_skips_candidates_then_requests_inspection(self):
-        target = (5, 64, 0)
-        selected = (5, 65, -1)
-        body = ResourceBody([(target, "dirt")])
-        navigator = RecordingNavigator(body, [selected])
-        work = RecordingWork(
-            [
-                ToolResult(
-                    False,
-                    "break_denied:structure_risk_unknown",
-                    True,
-                    metrics={"evidence_state": "needs_inspection"},
-                )
-            ]
-        )
-        runtime = ResourceCollectionTransactions(body, navigator, work)
-
-        result = runtime.collect_block_domain(
-            block_types=("dirt",),
-            expected_drops=("dirt",),
-            remaining_count=1,
-            config=ResourceCollectionConfig(candidate_budget=1, mutation_budget=2),
-        )
-
-        self.assertFalse(result.success)
-        self.assertEqual(result.reason, "needs_inspection")
-        self.assertTrue(result.can_retry)
-        self.assertEqual(result.metrics["inspection"]["state"], "needs_inspection")
-        self.assertEqual(result.metrics["inspection"]["candidate_count"], 1)
-        self.assertEqual(result.metrics["inspection"]["candidates"][0]["target"], list(target))
-        self.assertEqual(len(work.calls), 1)
-        self.assertEqual(work.calls[0][0], target)
-
-    def test_dry_egress_terminal_prevents_resource_search_and_navigation(self):
-        body = ResourceBody([((5, 64, 0), "dirt")])
-        navigator = RecordingNavigator(body, [(5, 65, -1)])
-        work = RecordingWork(
-            egress_outcomes=[ToolResult(False, "dry_egress_unavailable", True)]
-        )
-        runtime = ResourceCollectionTransactions(body, navigator, work)
-
-        result = runtime.collect_block_domain(
-            block_types=("dirt",),
-            expected_drops=("dirt",),
-            remaining_count=1,
-            config=ResourceCollectionConfig(candidate_budget=1, mutation_budget=1),
-        )
-
-        self.assertFalse(result.success)
-        self.assertEqual(result.reason, "resource_dry_egress_unavailable")
-        self.assertTrue(result.can_retry)
-        self.assertEqual(navigator.calls, [])
-        self.assertEqual(work.calls, [])
-        self.assertEqual(result.metrics["last_failure"]["reason"], "dry_egress_unavailable")
-
-    def test_initial_dry_egress_uses_governed_mobility_before_resource_search(self):
-        target = (5, 64, 0)
-        body = ResourceBody([(target, "dirt")])
-        navigator = RecordingNavigator(body, [(5, 65, -1)])
-        work = RecordingWork(
-            egress_outcomes=[ToolResult(False, "dry_egress_unavailable", True)]
-        )
-        egress_calls = []
-
-        def egress(timeout_s):
-            egress_calls.append(timeout_s)
-            body.state_pos = (2.5, 65.0, 0.5)
-            return ToolResult(
-                True,
-                "surface_reached",
-                False,
-                metrics={"final_pos": [2, 65, 0], "terminal_surface_verified": True},
-            )
-
-        runtime = ResourceCollectionTransactions(body, navigator, work, mobility_egress=egress)
-
-        result = runtime.collect_block_domain(
-            block_types=("dirt",),
-            expected_drops=("dirt",),
-            remaining_count=1,
-            config=ResourceCollectionConfig(candidate_budget=1, mutation_budget=1, segment_timeout_s=7.0),
-        )
-
-        self.assertTrue(result.success, result.to_payload())
-        self.assertEqual(egress_calls, [7.0])
-        self.assertEqual(len(navigator.calls), 1)
-        self.assertEqual(work.calls[0][0], target)
-        self.assertEqual(result.metrics["initial_egress"]["selected_profile"], "governed_mobility")
-
-    def test_initial_unstable_non_liquid_stand_uses_mobility_egress_before_resource_search(self):
-        target = (5, 64, 0)
-        body = ResourceBody([(target, "dirt")])
-        navigator = RecordingNavigator(body, [(5, 65, -1)])
-        work = RecordingWork(
-            egress_outcomes=[ToolResult(False, "dry_egress_not_liquid", True)]
-        )
-        egress_calls = []
-        vertical_egress_calls = []
-
-        def egress(timeout_s):
-            egress_calls.append(timeout_s)
-            return ToolResult(False, "unexpected_aquatic_egress", False)
-
-        def vertical_egress(timeout_s, mutation_budget):
-            vertical_egress_calls.append((timeout_s, mutation_budget))
-            body.state_pos = (2.5, 65.0, 0.5)
-            return ToolResult(
-                True,
-                "surface_reached",
-                False,
-                metrics={
-                    "final_pos": [2, 65, 0],
-                    "terminal_surface_verified": True,
-                    "mutations_completed": 1,
-                },
-            )
-
-        runtime = ResourceCollectionTransactions(
-            body,
-            navigator,
-            work,
-            mobility_egress=egress,
-            bounded_mobility_egress=vertical_egress,
-        )
-
-        result = runtime.collect_block_domain(
-            block_types=("dirt",),
-            expected_drops=("dirt",),
-            remaining_count=1,
-            config=ResourceCollectionConfig(candidate_budget=1, mutation_budget=2, segment_timeout_s=7.0),
-        )
-
-        self.assertTrue(result.success, result.to_payload())
-        self.assertEqual(egress_calls, [])
-        self.assertEqual(vertical_egress_calls, [(7.0, 2)])
-        self.assertEqual(
-            result.metrics["initial_egress"]["selected_profile"],
-            "bounded_vertical_egress",
-        )
-        self.assertEqual(result.metrics["initial_egress"]["dry"]["reason"], "dry_egress_not_liquid")
-        self.assertEqual(work.calls[0][0], target)
-
-    def test_initial_liquid_without_local_shore_prefers_bounded_ascend(self):
-        target = (5, 64, 0)
-        body = ResourceBody([(target, "dirt")])
-        navigator = RecordingNavigator(body, [(5, 65, -1)])
-        work = RecordingWork(
-            egress_outcomes=[ToolResult(False, "dry_egress_unavailable", True)]
-        )
-        aquatic_egress_calls = []
-        bounded_egress_calls = []
-
-        def aquatic_egress(timeout_s):
-            aquatic_egress_calls.append(timeout_s)
-            return ToolResult(False, "unexpected_aquatic_egress", False)
-
-        def bounded_egress(timeout_s, mutation_budget):
-            bounded_egress_calls.append((timeout_s, mutation_budget))
-            body.state_pos = (2.5, 65.0, 0.5)
-            return ToolResult(
-                True,
-                "surface_reached",
-                False,
-                metrics={"mutations_completed": 1},
-            )
-
-        runtime = ResourceCollectionTransactions(
-            body,
-            navigator,
-            work,
-            mobility_egress=aquatic_egress,
-            bounded_mobility_egress=bounded_egress,
-        )
-
-        result = runtime.collect_block_domain(
-            block_types=("dirt",),
-            expected_drops=("dirt",),
-            remaining_count=1,
-            config=ResourceCollectionConfig(
-                candidate_budget=1,
-                mutation_budget=2,
-                segment_timeout_s=7.0,
-            ),
-        )
-
-        self.assertTrue(result.success, result.to_payload())
-        self.assertEqual(aquatic_egress_calls, [])
-        self.assertEqual(bounded_egress_calls, [(7.0, 2)])
-        self.assertEqual(
-            result.metrics["initial_egress"]["selected_profile"],
-            "bounded_vertical_egress",
-        )
 
     def test_candidate_failure_is_blacklisted_and_remaining_domain_replanned(self):
         first = (5, 64, 0)
@@ -1514,7 +1263,7 @@ class ResourceCollectionRuntimeTests(unittest.TestCase):
                         selected[2] + 0.5,
                     )
                 else:
-                    # Run 17/19 changed position while making no progress on
+                    # A real run changed position while making no progress on
                     # the committed target. That is not new target evidence.
                     self.body.state_pos = (
                         self.body.state_pos[0] + 2.0,
@@ -1681,7 +1430,7 @@ class ResourceCollectionRuntimeTests(unittest.TestCase):
         self.assertEqual(tree["candidates"], [])
         self.assertEqual(tree["search_result"]["reason"], "tree_domain_log_not_found")
 
-    def test_no_path_does_not_use_unbounded_or_non_targeted_mobility_egress(self):
+    def test_no_path_does_not_use_non_targeted_mobility_egress(self):
         target = (5, 64, 0)
         body = ResourceBody([(target, "dirt")])
         navigator = RecordingNavigator(
@@ -1717,7 +1466,7 @@ class ResourceCollectionRuntimeTests(unittest.TestCase):
         self.assertEqual(len(navigator.calls), 1)
         self.assertEqual(work.calls, [])
 
-    def test_no_path_uses_one_rank_reducing_bounded_vertical_egress(self):
+    def test_no_path_uses_one_rank_reducing_surface_egress(self):
         target = (5, 70, 0)
         body = ResourceBody([(target, "oak_log")])
         navigator = RecordingNavigator(
@@ -1727,8 +1476,8 @@ class ResourceCollectionRuntimeTests(unittest.TestCase):
         )
         egress_calls = []
 
-        def bounded_egress(timeout_s, mutation_budget):
-            egress_calls.append((timeout_s, mutation_budget))
+        def surface_egress(timeout_s):
+            egress_calls.append(timeout_s)
             body.state_pos = (4.5, 68.0, 0.5)
             return ToolResult(
                 True,
@@ -1742,7 +1491,7 @@ class ResourceCollectionRuntimeTests(unittest.TestCase):
             body,
             navigator,
             work,
-            bounded_mobility_egress=bounded_egress,
+            mobility_egress=surface_egress,
         )
 
         result = runtime.collect_block_domain(
@@ -1753,7 +1502,7 @@ class ResourceCollectionRuntimeTests(unittest.TestCase):
         )
 
         self.assertTrue(result.success, result.to_payload())
-        self.assertEqual(egress_calls, [(30.0, 2)])
+        self.assertEqual(egress_calls, [30.0])
         self.assertEqual(len(navigator.calls), 2)
         self.assertEqual([call[0] for call in work.calls], [target])
         certificate = result.metrics["attempts"][0]["mobility_egress"]
@@ -1770,8 +1519,8 @@ class ResourceCollectionRuntimeTests(unittest.TestCase):
         )
         egress_calls = []
 
-        def bounded_egress(timeout_s, mutation_budget):
-            egress_calls.append((timeout_s, mutation_budget))
+        def surface_egress(timeout_s):
+            egress_calls.append(timeout_s)
             body.state_pos = (20.5, 63.0, 0.5)
             return ToolResult(
                 True,
@@ -1785,7 +1534,7 @@ class ResourceCollectionRuntimeTests(unittest.TestCase):
             body,
             navigator,
             work,
-            bounded_mobility_egress=bounded_egress,
+            mobility_egress=surface_egress,
         )
 
         result = runtime.collect_block_domain(
@@ -1796,14 +1545,14 @@ class ResourceCollectionRuntimeTests(unittest.TestCase):
         )
 
         self.assertTrue(result.success, result.to_payload())
-        self.assertEqual(egress_calls, [(30.0, 2)])
+        self.assertEqual(egress_calls, [30.0])
         self.assertEqual(len(navigator.calls), 2)
         self.assertEqual([call[0] for call in work.calls], [target])
         certificate = result.metrics["attempts"][0]["mobility_egress"]
         self.assertFalse(certificate["rank_reduced"])
         self.assertTrue(certificate["target_preserved"])
 
-    def test_no_path_uses_one_target_derived_bounded_vertical_descent(self):
+    def test_no_path_uses_one_target_derived_vertical_descent(self):
         target = (5, 58, 0)
         body = ResourceBody([(target, "iron_ore")])
         navigator = RecordingNavigator(
@@ -1813,8 +1562,8 @@ class ResourceCollectionRuntimeTests(unittest.TestCase):
         )
         descent_calls = []
 
-        def bounded_descent(target_y, timeout_s, mutation_budget):
-            descent_calls.append((target_y, timeout_s, mutation_budget))
+        def descent(target_y, timeout_s):
+            descent_calls.append((target_y, timeout_s))
             body.state_pos = (0.5, 59.0, 0.5)
             return ToolResult(
                 True,
@@ -1828,7 +1577,7 @@ class ResourceCollectionRuntimeTests(unittest.TestCase):
             body,
             navigator,
             work,
-            bounded_vertical_descent=bounded_descent,
+            vertical_descent=descent,
         )
 
         result = runtime.collect_block_domain(
@@ -1839,7 +1588,7 @@ class ResourceCollectionRuntimeTests(unittest.TestCase):
         )
 
         self.assertTrue(result.success, result.to_payload())
-        self.assertEqual(descent_calls, [(59, 30.0, 4)])
+        self.assertEqual(descent_calls, [(59, 30.0)])
         self.assertEqual(len(navigator.calls), 2)
         self.assertEqual([call[0] for call in work.calls], [target])
         certificate = result.metrics["attempts"][0]["vertical_descent"]
@@ -1856,8 +1605,8 @@ class ResourceCollectionRuntimeTests(unittest.TestCase):
         )
         egress_calls = []
 
-        def bounded_egress(timeout_s, mutation_budget):
-            egress_calls.append((timeout_s, mutation_budget))
+        def surface_egress(timeout_s):
+            egress_calls.append(timeout_s)
             body.state_pos = (20.5, 63.0, 0.5)
             return ToolResult(
                 True,
@@ -1870,7 +1619,7 @@ class ResourceCollectionRuntimeTests(unittest.TestCase):
             body,
             navigator,
             RecordingWork(),
-            bounded_mobility_egress=bounded_egress,
+            mobility_egress=surface_egress,
         )
 
         result = runtime.collect_block_domain(
@@ -1881,7 +1630,7 @@ class ResourceCollectionRuntimeTests(unittest.TestCase):
         )
 
         self.assertFalse(result.success)
-        self.assertEqual(egress_calls, [(30.0, 2)])
+        self.assertEqual(egress_calls, [30.0])
         self.assertEqual(len(navigator.calls), 2)
         self.assertEqual(runtime.work.calls, [])
 
@@ -2021,111 +1770,6 @@ class ResourceCollectionRuntimeTests(unittest.TestCase):
         )
         self.assertEqual(result.metrics["navigation_fallback_attempts"], 2)
         self.assertEqual([call[1]["config"].allow_swim for call in navigator.calls], [False, True, False, True])
-
-    def test_resource_navigation_reuses_mutation_blacklist_across_candidates(self):
-        class BlacklistRecordingNavigator(RecordingNavigator):
-            def __init__(self, body, selected_goals, denied_pos, outcomes=None, metrics=None):
-                super().__init__(body, selected_goals, outcomes=outcomes, metrics=metrics)
-                self.denied_pos = denied_pos
-                self.blacklist_ids = []
-                self.blacklist_snapshots = []
-
-            def navigate_to(self, goal, **kwargs):
-                mutation_blacklist = kwargs.get("mutation_blacklist")
-                self.blacklist_ids.append(id(mutation_blacklist))
-                self.blacklist_snapshots.append(set(mutation_blacklist))
-                if not self.calls:
-                    mutation_blacklist.add(self.denied_pos)
-                return super().navigate_to(goal, **kwargs)
-
-        denied_pos = (1, 64, 0)
-        first = (5, 64, 0)
-        second = (8, 64, 0)
-        body = ResourceBody([(first, "dirt"), (second, "dirt")])
-        navigator = BlacklistRecordingNavigator(
-            body,
-            [(5, 65, -1), (8, 65, -1)],
-            denied_pos,
-            outcomes=[(False, "no_path"), (False, "no_path")],
-        )
-        runtime = ResourceCollectionTransactions(body, navigator, RecordingWork())
-
-        result = runtime.collect_block_domain(
-            block_types=("dirt",),
-            expected_drops=("dirt",),
-            remaining_count=1,
-            config=ResourceCollectionConfig(candidate_budget=2, mutation_budget=1),
-        )
-
-        self.assertFalse(result.success)
-        self.assertEqual(result.reason, "resource_navigation_no_path")
-        self.assertEqual(navigator.blacklist_snapshots, [set(), {denied_pos}])
-        self.assertEqual(len(set(navigator.blacklist_ids)), 1)
-        self.assertEqual(
-            result.metrics["attempts"][0]["navigation_mutation_blacklist_after"],
-            [list(denied_pos)],
-        )
-        self.assertEqual(
-            result.metrics["attempts"][1]["navigation_mutation_blacklist_before"],
-            [list(denied_pos)],
-        )
-        self.assertEqual(runtime.work.calls, [])
-
-    def test_resource_navigation_fallback_inherits_mutation_blacklist(self):
-        class FallbackBlacklistNavigator(RecordingNavigator):
-            def __init__(self, body, selected_goals, denied_pos, outcomes=None, metrics=None):
-                super().__init__(body, selected_goals, outcomes=outcomes, metrics=metrics)
-                self.denied_pos = denied_pos
-                self.blacklist_ids = []
-                self.blacklist_snapshots = []
-
-            def navigate_to(self, goal, **kwargs):
-                mutation_blacklist = kwargs.get("mutation_blacklist")
-                self.blacklist_ids.append(id(mutation_blacklist))
-                self.blacklist_snapshots.append(set(mutation_blacklist))
-                if not self.calls:
-                    mutation_blacklist.add(self.denied_pos)
-                return super().navigate_to(goal, **kwargs)
-
-        denied_pos = (1, 64, 0)
-        target = (5, 64, 0)
-        body = ResourceBody([(target, "dirt")])
-        navigator = FallbackBlacklistNavigator(
-            body,
-            [(5, 65, -1), (5, 65, -1)],
-            denied_pos,
-            outcomes=[
-                (False, "recovery_exhausted:no_path"),
-                (False, "recovery_exhausted:no_path"),
-            ],
-            metrics=[
-                ZERO_PROGRESS_NAVIGATION_METRICS,
-                ZERO_PROGRESS_NAVIGATION_METRICS,
-            ],
-        )
-        runtime = ResourceCollectionTransactions(body, navigator, RecordingWork())
-
-        result = runtime.collect_block_domain(
-            block_types=("dirt",),
-            expected_drops=("dirt",),
-            remaining_count=1,
-            config=ResourceCollectionConfig(candidate_budget=1, mutation_budget=1),
-        )
-
-        self.assertFalse(result.success)
-        self.assertEqual(result.reason, "resource_navigation_no_path")
-        self.assertEqual(navigator.blacklist_snapshots, [set(), {denied_pos}])
-        self.assertEqual(len(set(navigator.blacklist_ids)), 1)
-        self.assertEqual([call[1]["config"].allow_swim for call in navigator.calls], [False, True])
-        self.assertEqual(
-            result.metrics["attempts"][0]["navigation_fallback"]["mutation_blacklist_before"],
-            [list(denied_pos)],
-        )
-        self.assertEqual(
-            result.metrics["attempts"][0]["navigation_fallback"]["mutation_blacklist_after"],
-            [list(denied_pos)],
-        )
-        self.assertEqual(runtime.work.calls, [])
 
     def test_navigation_budget_exhaustion_remains_generic_resource_budget_terminal(self):
         first = (5, 64, 0)
@@ -2413,8 +2057,8 @@ class ResourceCollectionRuntimeTests(unittest.TestCase):
         navigator = RecordingNavigator(body, [(5, 65, -1), (8, 65, -1)])
         work = RecordingWork(
             [
-                ToolResult(False, "break_denied:protected_region", True),
-                ToolResult(False, "break_denied:protected_region", True),
+                ToolResult(False, "stand_point_unreachable", True),
+                ToolResult(False, "stand_point_unreachable", True),
             ]
         )
         runtime = ResourceCollectionTransactions(body, navigator, work)
@@ -2559,3 +2203,13 @@ def test_no_torch_count_when_none_was_put_down():
     result = collect_native_cluster(body, block_types=("iron_ore",), expected_drops=("raw_iron",),
         remaining_count=2, dry=False, config=ResourceCollectionConfig(max_wall_s=300))
     assert "torches_placed" not in result.metrics
+
+
+def test_cancelled_resource_walk_does_not_retire_the_patch():
+    body = ResourceBody([((5, 64, 0), "dirt")])
+    navigator = RecordingNavigator(body, [(5, 65, -1)], outcomes=[(False, "cancel_requested")])
+    result = ResourceCollectionTransactions(body, navigator, RecordingWork()).collect_block_domain(
+        block_types=("dirt",), expected_drops=("dirt",), remaining_count=1)
+    assert result.reason == "resource_navigation_cancel_requested"
+    assert result.metrics["candidate_blacklist"] == []
+    assert len(navigator.calls) == 1

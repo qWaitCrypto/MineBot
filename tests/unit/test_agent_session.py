@@ -1,4 +1,5 @@
 import asyncio
+import types
 import tempfile
 import threading
 import time
@@ -13,7 +14,7 @@ from openai import APIError, BadRequestError, RateLimitError
 
 from minebot.app.autonomy import AutonomyCoordinator
 from minebot.app.progress_epochs import PersistentProgressEpochArchive
-from minebot.app.runner import AgentRuntime, RecoveryOutcome, sdk_tool_for
+from minebot.app.runner import AgentRuntime, RecoveryOutcome
 from minebot.app.memory import MemoryWorkspace, register_memory_tools
 from minebot.app.runtime_state import (
     CheckpointDisposition,
@@ -539,7 +540,7 @@ class AgentSessionTests(unittest.TestCase):
 
         result = asyncio.run(session.step())
 
-        # No world change is a fact for the Agent, not a reason to stop it (§21).
+        # No world change is a fact for the Agent, not a reason to stop it.
         self.assertEqual(result.status, "completed_turn")
         self.assertEqual(workspace.current_task.status, TaskStatus.RUNNING)
         self.assertEqual(session.work_queue.pending_count(), 1)
@@ -617,100 +618,6 @@ class AgentSessionTests(unittest.TestCase):
         session.close()
         store.close()
 
-    def test_new_body_failure_reaches_next_model_run_for_a_different_action(self):
-        self._exercise_failure_reconsideration(repeat_failure=False)
-
-    def test_repeating_the_same_body_failure_still_queues_the_agents_continuation(self):
-        self._exercise_failure_reconsideration(repeat_failure=True)
-
-    def test_target_loss_reaches_model_and_repeated_loss_does_not_stop_it(self):
-        for repeat in (False, True):
-            with self.subTest(repeat=repeat):
-                self._exercise_failure_reconsideration(repeat_failure=repeat, failure_reason="target_lost")
-
-    def _exercise_failure_reconsideration(self, *, repeat_failure, failure_reason="no_path"):
-        store = RuntimeStateStore(":memory:")
-        scope = RuntimeScope("server", "world", "Bot1")
-        workspace = TaskWorkspace(store, scope)
-        archive = PersistentProgressEpochArchive(store, scope)
-        actions = []
-        calls = []
-
-        def parts_factory(goal):
-            parts = build_parts(goal, [], [])
-            parts.runtime.progress_epoch_archive = archive
-
-            def blocked(_params):
-                actions.append("blocked_route")
-                return ToolResult(False, failure_reason, False)
-
-            def alternative(_params):
-                actions.append("alternative_route")
-                parts.runtime.body.x += 1
-                return ToolResult(True, "arrived", False)
-
-            for name, callback in (("blocked_route", blocked), ("alternative_route", alternative)):
-                parts.registry.register(RegisteredTool(
-                    name, name, {"type": "object", "properties": {}}, callback,
-                    ToolSidecar(name, True, "body.navigation", "navigation", name, (), ("position",)),
-                ))
-
-            async def runner(_agent, _input_text, *, context, **_kwargs):
-                model_input = context.instruction_preamble + "\n" + _input_text
-                calls.append(model_input)
-                reconsidering = "TASK_RECONSIDER" in model_input
-                name = "alternative_route" if reconsidering and not repeat_failure else "blocked_route"
-                call_id = f"call-{len(calls)}"
-                await context.progress_epochs.open(SimpleNamespace(output=[SimpleNamespace(
-                    type="function_call", call_id=call_id, name=name, arguments='{"intent":"finish the requested body work"}',
-                )]))
-                result = await sdk_tool_for(parts.registry.get(name)).on_invoke_tool(
-                    SimpleNamespace(context=context, tool_call_id=call_id), '{"intent":"finish the requested body work"}',
-                )
-                task = workspace.current_task
-                if reconsidering and not repeat_failure:
-                    self.assertTrue(result["success"])
-                    workspace.checkpoint(expected_task_revision=task.revision,
-                        disposition=CheckpointDisposition.WAIT_EVENT, summary="arrived; wait for the next event")
-                else:
-                    self.assertFalse(result["success"])
-                    workspace.checkpoint(expected_task_revision=task.revision,
-                        disposition=CheckpointDisposition.CONTINUE, summary="route blocked; reconsider",
-                        body_fingerprint={"dimension": "overworld"},
-                        continuation=ContinuationContract(
-                            objective="reach destination", operation_class=ContinuationOperationClass.MATERIAL,
-                            target_descriptor={"kind": "state", "identifier": "arrived"},
-                            expected_evidence=("arrival",), bounded_epoch_budget=4,
-                            approach_key="approach:travel",
-                            evidence_cursor=parts.runtime.current_run_evidence_cursor(),
-                            generation=parts.authority.current_generation(),
-                        ))
-                return {"ok": True}
-
-            parts.runtime.runner_run = runner
-            return parts
-
-        session = AgentSession(parts_factory, task_workspace=workspace)
-        session.autonomy_coordinator = AutonomyCoordinator(workspace, session.work_queue, archive)
-        try:
-            session.submit(SessionCommand.start("reach destination"))
-            first = asyncio.run(session.step())
-            self.assertEqual(first.status, "completed_turn", first)
-            self.assertEqual(session.work_queue.pending_count(), 1)
-            self.assertFalse(archive.list_after(0)[0]["material_changed"])
-            second = asyncio.run(session.step())
-            self.assertEqual(second.status, "completed_turn", second)
-            self.assertEqual(actions, ["blocked_route", "blocked_route" if repeat_failure else "alternative_route"])
-            self.assertEqual(len(calls), 2)
-            # Repeating a failure does not stop the Agent; it keeps its own
-            # continuation and decides itself when to change course (§21).
-            self.assertEqual(workspace.current_task.status,
-                             TaskStatus.RUNNING if repeat_failure else TaskStatus.WAITING_EVENT)
-            self.assertEqual(session.work_queue.pending_count(), 1 if repeat_failure else 0)
-        finally:
-            session.close()
-            store.close()
-
     def test_missing_checkpoint_gets_one_bounded_task_boundary_retry_then_yields(self):
         store = RuntimeStateStore(":memory:")
         scope = RuntimeScope("server", "world", "Bot1")
@@ -748,6 +655,57 @@ class AgentSessionTests(unittest.TestCase):
         self.assertIn("TASK_BOUNDARY:", calls[-1])
         session.close()
         store.close()
+
+    def test_reasoning_only_does_not_close_a_turn_or_create_a_continuation(self):
+        store = RuntimeStateStore(":memory:")
+        scope = RuntimeScope("server", "world", "Bot1")
+        workspace = TaskWorkspace(store, scope)
+        requests = []
+
+        def factory(goal):
+            parts = build_parts(goal, [], [])
+
+            async def runner(agent, _input, *, context, hooks, **kwargs):
+                _, item = await parts.runtime._live_context_item(context)
+                requests.append(item["content"])
+                text = "" if len(requests) == 1 else "Checking the site"
+                usage = SimpleNamespace(input_tokens=55110, output_tokens=32000,
+                                        output_tokens_details=SimpleNamespace(reasoning_tokens=32000))
+                message = SimpleNamespace(type="message", content=[SimpleNamespace(type="output_text", text=text)])
+                await hooks.on_llm_end(SimpleNamespace(context=context), agent,
+                                       SimpleNamespace(output=[message], usage=usage))
+                return {"ok": True}
+
+            parts.runtime.runner_run = runner
+            return parts
+
+        session = AgentSession(factory, task_workspace=workspace)
+        session.autonomy_coordinator = AutonomyCoordinator(workspace, session.work_queue,
+                                                           PersistentProgressEpochArchive(store, scope))
+        try:
+            session.submit(SessionCommand.start("prepare for the End"))
+            first = asyncio.run(session.step())
+            self.assertEqual(first.status, "incomplete_response")
+            task = workspace.current_task
+            self.assertEqual(task.status, TaskStatus.RUNNING)
+            self.assertIsNone(store.get_latest_checkpoint(task.task_id))
+            events = {r["event"] for r in session.parts.runtime.trace.snapshot()}
+            self.assertIn("model_response_incomplete", events)
+            self.assertNotIn("turn_completed", events)
+            self.assertNotIn("session_turn_completed", events)
+            self.assertEqual(len(requests), 1)
+            session.submit(SessionCommand.message("continue"))
+            self.assertEqual(asyncio.run(session.step()).status, "completed_turn")
+            self.assertNotIn("32000", requests[0])
+            self.assertIn("32000", requests[1])
+            self.assertIn("no text or tool call", requests[1])
+            self.assertIsNotNone(store.get_latest_checkpoint(task.task_id))
+            session.submit(SessionCommand.message("status"))
+            self.assertEqual(asyncio.run(session.step()).status, "completed_turn")
+            self.assertNotIn("32000", requests[2])
+        finally:
+            session.close()
+            store.close()
 
     def test_a_turn_without_a_checkpoint_goes_on_by_program(self):
         """No model request is spent on saying "continue": the program records
@@ -844,7 +802,7 @@ class AgentSessionTests(unittest.TestCase):
             self.assertEqual(task.goal_text, "prepare for the End")
             self.assertEqual(task.requested_by, "Steve")
             self.assertIn("TASK_ARTIFACT:", calls[-1])
-            self.assertIn(task.task_id, calls[-1])
+            self.assertIn("requested_by: Steve", calls[-1])
             session.close()
             store.close()
 
@@ -971,7 +929,7 @@ class AgentSessionTests(unittest.TestCase):
 
     def test_body_event_from_an_earlier_generation_still_reaches_the_agent(self):
         # The reflex moves the Body all the time; an event queued before the
-        # last move is still the Agent's to hear (§21).
+        # last move is still the Agent's to hear.
         calls: list[str] = []
         bodies: list[FakeBody] = []
         session = AgentSession(lambda goal: build_parts(goal, calls, bodies))
@@ -1077,8 +1035,8 @@ class AgentSessionTests(unittest.TestCase):
         store.close()
 
     def test_a_yield_asks_the_player_and_the_agent_is_still_woken(self):
-        # S7 2026-10-29 00:42: the Agent yielded to ask the player and nothing
-        # but the player could wake it for 6.5 hours (s7-later-20261029.md §8 D1/D2).
+        # The Agent yielded to ask the player and nothing but the player could
+        # wake it for hours.
         from minebot.app import session as session_module
 
         store = RuntimeStateStore(":memory:")
@@ -1119,8 +1077,7 @@ class AgentSessionTests(unittest.TestCase):
             asyncio.run(session.step())
             self.assertEqual(len(calls), 2)
             self.assertIn("HEARTBEAT", calls[-1])
-            self.assertIn('"waiting_for_player"', calls[-1])
-            self.assertIn(question, calls[-1])
+            self.assertIn("waiting_for_player.question: " + question, calls[-1])
             # It rests again after the turn: no heartbeat while the Body works.
             self.assertEqual(session.lifecycle_state, LifecycleState.YIELDED)
 
@@ -1155,6 +1112,172 @@ class AgentSessionTests(unittest.TestCase):
             ))
         finally:
             session.close()
+            store.close()
+
+    def test_unattended_run_recovers_questions_and_rejects_stale_yield_calls(self):
+        from minebot.app.tasks import _checkpoint_task_tool
+
+        store = RuntimeStateStore(":memory:")
+        self.addCleanup(store.close)
+        scope = RuntimeScope("server", "world", "Bot1")
+        attended = TaskWorkspace(store, scope)
+        task = attended.start("defeat the ender dragon", source="test")
+        attended.checkpoint(expected_task_revision=task.revision,
+                            disposition=CheckpointDisposition.YIELD, summary="Can you bring food?")
+        attended.resume_unattended_question()
+        self.assertIsNotNone(attended.waiting_for_player())
+
+        solo = TaskWorkspace(store, scope, unattended=True)
+        solo.resume_unattended_question()
+        self.assertEqual(solo.current_task.status, TaskStatus.RUNNING)
+        context = AgentContext(system_prompt="test", goal_text=task.goal_text)
+        context.begin_turn()
+        solo.sync_context(context)
+        self.assertNotIn("player question (yield)", context.turn_preamble())
+        self.assertIn("Unattended run", context.turn_preamble())
+        tool = _checkpoint_task_tool(solo, body_fingerprint=None, evidence_cursor=None, generation=None)
+        self.assertNotIn("yield", tool.input_schema["properties"]["disposition"]["enum"])
+        self.assertNotIn("waiting_for_player", tool.description)
+        revision = solo.current_task.revision
+        result = tool.callable(dict(expected_task_revision=revision, disposition="yield", summary="Need arrows"))
+        self.assertEqual(result.reason, "task_checkpoint_rejected")
+        self.assertIn("autonomously", result.metrics["error"])
+        self.assertEqual(solo.current_task.revision, revision)
+        self.assertNotIn("waiting_for_player", solo.payload())
+        wait = tool.callable(dict(expected_task_revision=revision, disposition="wait_event",
+                                  summary="Waiting for dusk", wait_for=["event:dusk"]))
+        self.assertTrue(wait.success)
+        solo.resume_unattended_question()
+        self.assertEqual(solo.current_task.status, TaskStatus.WAITING_EVENT)
+        solo.resume()
+        solo.yield_without_continuation(body_fingerprint=None)
+        solo.resume_unattended_question()
+        self.assertEqual(solo.current_task.status, TaskStatus.YIELDED)
+        self.assertIsNone(solo.waiting_for_player())
+
+    def test_a_question_nobody_answers_stops_waiting_after_the_limit(self):
+        # A yielded question can wait, unanswered, for days until the run is
+        # stopped.
+        from minebot.app import session as session_module
+
+        store = RuntimeStateStore(":memory:")
+        workspace = TaskWorkspace(store, RuntimeScope("server", "world", "Bot1"))
+        bodies: list[FakeBody] = []
+        calls: list[str] = []
+        question = "Fish in the river, or stay sealed at 0.2 health?"
+
+        def parts_factory(goal: str) -> AgentRuntimeParts:
+            parts = build_parts(goal, [], bodies)
+
+            async def runner(_agent, input_text, *, context=None, **_kwargs):
+                calls.append(f"{context.instruction_preamble}\nINPUT: {input_text}")
+                if len(calls) == 1:
+                    workspace.checkpoint(
+                        expected_task_revision=workspace.current_task.revision,
+                        disposition=CheckpointDisposition.YIELD,
+                        summary=question,
+                    )
+                return {"ok": True}
+
+            parts.runtime.runner_run = runner
+            return parts
+
+        session = AgentSession(parts_factory, task_workspace=workspace)
+        session.player_wait_limit_s = 600
+        try:
+            session.submit(SessionCommand.start("defeat the ender dragon"))
+            asyncio.run(session.step())
+            asked = workspace.waiting_for_player()
+            self.assertEqual(asked["question"], question)
+
+            with patch.object(session_module, "_seconds_since", return_value=599):
+                self.assertFalse(session.expire_player_wait_if_due())
+            self.assertEqual(workspace.waiting_for_player(), asked)
+
+            with patch.object(session_module, "_seconds_since", return_value=601):
+                self.assertTrue(session.queue_heartbeat_if_due())
+            self.assertEqual(workspace.current_task.status, TaskStatus.RUNNING)
+            self.assertIsNone(workspace.waiting_for_player())
+            self.assertTrue(any(
+                event["event"] == "player_wait_expired" and event["asked_since"] == asked["since"]
+                and event["waited_s"] == 601
+                for event in session.parts.runtime.trace.snapshot()
+            ))
+
+            asyncio.run(session.step())
+            self.assertEqual(len(calls), 2)
+            self.assertIn("PLAYER_WAIT:", calls[-1])
+            self.assertIn(question, calls[-1])
+            self.assertIn("waited_s: 601", calls[-1])
+            self.assertIn(asked["since"], calls[-1])
+            self.assertIn("nobody answered", calls[-1])
+            self.assertNotIn('"waiting_for_player"', calls[-1])
+            self.assertNotEqual(session.lifecycle_state, LifecycleState.YIELDED)
+            # Told once: the question no longer waits, so nothing ends again.
+            self.assertFalse(session.expire_player_wait_if_due())
+        finally:
+            session.close()
+            store.close()
+
+    def test_the_player_wait_limit_is_configurable_and_zero_waits_for_ever(self):
+        from minebot.app import session as session_module
+
+        with patch.dict("os.environ", {}, clear=False) as env:
+            env.pop("MINEBOT_PLAYER_WAIT_S", None)
+            self.assertEqual(session_module._player_wait_limit_s(), 600.0)
+            env["MINEBOT_PLAYER_WAIT_S"] = "1800"
+            self.assertEqual(session_module._player_wait_limit_s(), 1800.0)
+            env["MINEBOT_PLAYER_WAIT_S"] = "0"
+            self.assertEqual(session_module._player_wait_limit_s(), 0.0)
+
+        store = RuntimeStateStore(":memory:")
+        workspace = TaskWorkspace(store, RuntimeScope("server", "world", "Bot1"))
+        session = AgentSession(lambda goal: build_parts(goal, [], []), task_workspace=workspace)
+        session.player_wait_limit_s = 0
+        try:
+            session.submit(SessionCommand.start("defeat the ender dragon"))
+            asyncio.run(session.step())
+            workspace.checkpoint(
+                expected_task_revision=workspace.current_task.revision,
+                disposition=CheckpointDisposition.YIELD,
+                summary="easy, or blaze powder?",
+            )
+            with patch.object(session_module, "_seconds_since", return_value=10 ** 6):
+                self.assertFalse(session.expire_player_wait_if_due())
+            self.assertIsNotNone(workspace.waiting_for_player())
+        finally:
+            session.close()
+            store.close()
+
+    def test_automatic_continuation_updates_the_checkpoint_argument_and_rejects_an_old_submission(self):
+        from minebot.app.tasks import _checkpoint_task_tool
+
+        store = RuntimeStateStore(":memory:")
+        workspace = TaskWorkspace(store, RuntimeScope("server", "world", "Bot1"))
+        try:
+            task = workspace.start("bring a sample back", source="test")
+            context = AgentContext(system_prompt="test", goal_text="bring a sample back")
+            context.begin_turn()
+            context.observe_life({"revision": 91})
+            workspace.sync_context(context)
+            self.assertIn(f"expected_task_revision={task.revision}.", context.turn_preamble())
+            current, _ = workspace.continue_by_program(
+                summary="waiting for a signal", body_fingerprint=None, evidence_cursor=1, generation=1)
+            workspace.sync_context(context)
+            text = context.turn_preamble()
+            self.assertIn(f"expected_task_revision={current.revision}.", text)
+            self.assertNotIn(f"expected_task_revision={task.revision}.", text)
+            self.assertNotIn("expected_task_revision=91", text)
+            self.assertNotIn("expected_task_revision", context.compile(continuous_tools=True).text)
+            record = _checkpoint_task_tool(workspace, body_fingerprint=None, evidence_cursor=None,
+                                           generation=None).callable
+            args = dict(disposition="complete", goal_achieved=True, summary="returned", evidence=["item in hand at the starting point"])
+            rejected = record(dict(args, expected_task_revision=task.revision))
+            self.assertEqual(rejected.reason, "task_checkpoint_rejected")
+            self.assertEqual(workspace.current_task.revision, current.revision)
+            accepted = record(dict(args, expected_task_revision=current.revision))
+            self.assertEqual(accepted.reason, "task_checkpoint_recorded")
+        finally:
             store.close()
 
     def test_asking_again_before_anyone_answers_keeps_the_first_time_asked(self):
@@ -1575,6 +1698,42 @@ class AgentSessionTests(unittest.TestCase):
             )
         )
 
+    def test_a_queued_message_asks_the_quarantined_lane_to_cancel(self):
+        bodies: list[FakeBody] = []
+        started = threading.Event()
+        cancels: list[str] = []
+
+        def parts_factory(goal: str) -> AgentRuntimeParts:
+            parts = build_parts(goal, [], bodies)
+
+            async def runner(_agent, input_text, **_kwargs):
+                started.set()
+                await asyncio.Event().wait()
+
+            async def never_idle(*, timeout_s=30.0):
+                return False
+
+            parts.runtime.runner_run = runner
+            parts.runtime.wait_for_execution_idle = never_idle
+            parts.runtime.request_execution_cancel = cancels.append
+            return parts
+
+        session = AgentSession(parts_factory)
+        session.submit(SessionCommand.message("hello"))
+
+        async def scenario():
+            first = asyncio.create_task(session.step())
+            while not started.is_set():
+                await asyncio.sleep(0.01)
+            session.submit(SessionCommand.message("new instruction"))
+            await first
+            return await session.step()
+
+        quarantined = asyncio.run(scenario())
+
+        self.assertEqual(quarantined.message, "execution_not_idle_after_preempt")
+        self.assertIn("quarantine_control:message", cancels)
+
     def test_quarantine_trace_is_emitted_once_across_rechecks(self):
         bodies: list[FakeBody] = []
         started = threading.Event()
@@ -1734,7 +1893,7 @@ class AgentSessionTests(unittest.TestCase):
         self.assertTrue(any(event["event"] == "user_message" and event["command"] == "pause" for event in session.parts.runtime.trace.snapshot()))
 
     def test_message_after_yield_resumes_and_gets_a_turn(self):
-        # Villa run 2026-10-15: the Agent yielded its task, then the user's
+        # The Agent yielded its task, then the user's
         # message was logged but never got a turn.
         calls: list[str] = []
         bodies: list[FakeBody] = []
@@ -1996,12 +2155,14 @@ class AgentSessionTests(unittest.TestCase):
         def parts_factory(goal: str) -> AgentRuntimeParts:
             body = FakeBody()
 
-            async def interrupted_then_healthy(agent, input_text, *, context=None, **kwargs):
+            async def interrupted_then_healthy(agent, input_text, *, context=None, hooks=None, **kwargs):
                 calls.append(input_text)
                 if len(calls) == 1:
                     raise httpx.RemoteProtocolError(
                         "peer closed connection without sending complete message body"
                     )
+                reply = SimpleNamespace(type="message", content="Checking inventory")
+                await hooks.on_llm_end(SimpleNamespace(context=context), agent, SimpleNamespace(output=[reply], usage=None))
                 return {"ok": True}
 
             context = AgentContext(system_prompt="sys", goal_text=goal)
@@ -2043,6 +2204,56 @@ class AgentSessionTests(unittest.TestCase):
         self.assertTrue(any(event["event"] == "model_transport_recovery_queued" for event in events))
         self.assertTrue(any(event["event"] == "model_transport_recovered" for event in events))
         self.assertFalse(any(event["event"] == "session_step_failed" for event in events))
+        session.close()
+
+    def test_a_turn_without_a_model_reply_is_not_a_recovery(self):
+        calls: list[str] = []
+
+        def parts_factory(goal: str) -> AgentRuntimeParts:
+            async def fail_return_fail_reply(agent, input_text, *, context=None, hooks=None, **kwargs):
+                calls.append(input_text)
+                if len(calls) in (1, 3):
+                    raise _retryable_model_error()
+                if len(calls) == 4:
+                    await hooks.on_llm_end(SimpleNamespace(context=context), agent, SimpleNamespace(output=[], usage=None))
+                return {"ok": True}
+
+            context = AgentContext(system_prompt="sys", goal_text=goal)
+            lifecycle = LifecycleController()
+            modes = ModeRuntime()
+            authority = ProgressAuthority()
+            runtime = AgentRuntime(
+                body=FakeBody(),
+                registry=ToolRegistry(),
+                agent_context=context,
+                lifecycle=lifecycle,
+                mode_runtime=modes,
+                authority=authority,
+                runner_run=fail_return_fail_reply,
+            )
+            return AgentRuntimeParts(
+                runtime=runtime,
+                registry=runtime.registry,
+                context=context,
+                lifecycle=lifecycle,
+                modes=modes,
+                authority=authority,
+            )
+
+        session = AgentSession(parts_factory)
+        session.submit(SessionCommand.start("collect 64 logs"))
+        self.assertEqual(asyncio.run(session.step()).status, "retrying")
+        asyncio.run(session.step())
+        session.parts.runtime.notify_reflex_fact({"activity_id": "a1", "status": "completed", "wake": True})
+        self.assertEqual(asyncio.run(session.step()).status, "retrying")
+        asyncio.run(session.step())
+
+        self.assertEqual(len(calls), 4)
+        events = session.parts.runtime.trace.snapshot()
+        self.assertEqual([event["attempt"] for event in events if event["event"] == "model_transport_recovery_queued"],
+                         [1, 2])
+        self.assertEqual([event["attempts"] for event in events if event["event"] == "model_transport_recovered"],
+                         [2])
         session.close()
 
     def test_transient_model_outage_keeps_session_online_and_cancelable(self):
@@ -2089,7 +2300,7 @@ class AgentSessionTests(unittest.TestCase):
             sum(event["event"] == "model_transport_recovery_queued" for event in events),
             3,
         )
-        self.assertEqual(events[-1]["retry_delay_s"], 60)
+        self.assertEqual(events[-1]["retry_delay_s"], 15)
 
         async def cancel_during_wait():
             waiting = asyncio.create_task(session.step())
@@ -2102,8 +2313,8 @@ class AgentSessionTests(unittest.TestCase):
         session.close()
 
     def test_rejected_model_request_wakes_the_agent_again_later(self):
-        """eval-20261020-m1 run-1: a 400 "rejected by an internal MaaS
-        component" stood the session down and the goal died silently."""
+        """A 400 "rejected by an internal MaaS component" used to stand the
+        session down, and the goal died silently."""
         calls: list[str] = []
 
         def parts_factory(goal: str) -> AgentRuntimeParts:
@@ -2246,6 +2457,50 @@ class AgentSessionTests(unittest.TestCase):
         events = session.parts.runtime.trace.snapshot()
         self.assertFalse(any(event["event"] == "session_step_failed" for event in events))
         self.assertTrue(any(event["event"] == "runaway_ceiling_yielded" for event in events))
+
+    def test_recovery_reports_a_recovered_body_only_once_control_is_settled(self):
+        """The old life left a stop whose receipt never came. Recovery reconciles the Body and, before it reports
+        that, settles control: the stop is given its overdue receipt, the native probe confirms the Body idle, and
+        the Agent's program can claim the Body afterwards."""
+        import minebot.app.runner as runner_module
+        from minebot.app import commit_next
+        from tests.unit.test_body_arbiter import _OrphanBody
+
+        def parts_factory(goal: str) -> AgentRuntimeParts:
+            body = _OrphanBody()
+            body.running = False
+
+            async def fake_runner(*args, **kwargs):
+                return {"ok": True}
+
+            context = AgentContext(system_prompt="sys", goal_text=goal)
+            lifecycle, modes, authority = LifecycleController(), ModeRuntime(), ProgressAuthority()
+            runtime = AgentRuntime(
+                body=body, registry=ToolRegistry(), agent_context=context, lifecycle=lifecycle,
+                mode_runtime=modes, authority=authority, runner_run=fake_runner,
+                recovery_handler=lambda _runtime: RecoveryOutcome(True, "body_reconciled", can_retry=False),
+            )
+            return AgentRuntimeParts(runtime=runtime, registry=runtime.registry, context=context,
+                                     lifecycle=lifecycle, modes=modes, authority=authority)
+
+        session = AgentSession(parts_factory)
+        session.submit(SessionCommand.start("collect 64 logs"))
+        asyncio.run(session.step())
+        control = session.parts.runtime.body_control
+        stopped = commit_next.stop(control, reason="death_detected", entry="runner._supervise_streamed_run")
+        session.parts.lifecycle.enter_recovery()
+        with patch.object(runner_module, "STOP_RECEIPT_DEADLINE_S", 0.2, create=True), \
+                patch.object(runner_module, "EXECUTION_LANE_CANCEL_TIMEOUT_S", 0.2), \
+                patch.object(runner_module, "UNKNOWN_CONTROL_POLL_S", 0.01):
+            asyncio.run(session.step())
+        events = session.parts.runtime.trace.snapshot()
+        [result] = [event for event in events if event["event"] == "session_recovery_result"]
+        self.assertTrue(result["success"])
+        self.assertEqual(result["reason"], "body_reconciled")
+        self.assertEqual(control.snapshot().stop_state, "settled")
+        self.assertEqual([event["stop_id"] for event in events if event["event"] == "stop_receipt_overdue"],
+                         [stopped.stop_id])
+        self.assertEqual(commit_next.take(control, "program-2", holder="agent_plan").holder, "agent_plan")
 
     def test_recovering_session_drives_recovery_handler_and_resumes_active(self):
         calls: list[str] = []
@@ -2489,8 +2744,8 @@ class AgentSessionTests(unittest.TestCase):
         self.assertTrue(any(event["event"] == "session_recovery_gave_up" for event in session.parts.runtime.trace.snapshot()))
 
     def test_recovery_asked_again_after_one_gave_up_queues_a_new_one(self):
-        # H5 2026-10-29: the second recovery hit the key of the first, queued
-        # nothing, and every step asked again: 99,785 times in 49 s (§8.15).
+        # The second recovery hit the key of the first, queued nothing, and
+        # every step asked again, tens of thousands of times a minute.
         calls: list[int] = []
 
         def parts_factory(goal: str) -> AgentRuntimeParts:
@@ -2520,9 +2775,9 @@ class AgentSessionTests(unittest.TestCase):
         self.assertEqual((again.status, len(calls)), ("yielded", 2))
 
     def test_a_body_missing_while_the_world_is_disconnected_is_not_a_death(self):
-        # H5 2026-10-29: a server stall dropped the client; the empty state
+        # A server stall dropped the client; the empty state
         # (missing, health 0) was read as a death and started a respawn
-        # recovery that could not succeed (§8.15).
+        # recovery that could not succeed.
         class GoneBody(FakeBody):
             gone = False
 
@@ -2806,3 +3061,113 @@ def test_a_rejected_request_is_neither_transient_nor_the_account():
     assert not is_rejected_model_request(_quota_model_error())
     response = httpx.Response(401, request=httpx.Request("POST", "https://provider.example/v1/chat/completions"))
     assert not is_rejected_model_request(AuthenticationError("Error code: 401", response=response, body=None))
+
+
+def test_review_queue_is_not_gated_by_need_ledger_or_busy_heartbeat():
+    calls, bodies = [], []
+    session = AgentSession(lambda goal: build_parts(goal, calls, bodies))
+    session.parts = build_parts("goal", calls, bodies)
+    session._goal_active = True
+    session._bind_runtime_callbacks()
+    session.parts.runtime.trace.emit("body_state", health=20, food=20, inventory_counts={})
+    session._review_history.started_at = time.time() - 3601
+    # Due by the floor while the Agent is busy: held for a waiting moment, then handed over anyway.
+    assert not session.queue_review_if_due()
+    session._review_history.held_since -= 601
+    assert session.queue_review_if_due()
+    queued = session.work_queue.queued_intents(WorkIntentKind.MAINTENANCE)
+    assert len(queued) == 1
+    assert queued[0].payload["action"] == "review"
+    assert queued[0].payload["detail"]["cause"] == "floor"
+    session.close()
+
+
+def _review_session(view=None):
+    calls, bodies, policies = [], [], []
+
+    def factory(goal):
+        parts = build_parts(goal, calls, bodies)
+        original = parts.runtime.runner_run
+
+        async def runner(agent, input_text, *, context=None, **kwargs):
+            policies.append(context.body_actions_allowed)
+            return await original(agent, input_text, context=context, **kwargs)
+
+        parts.runtime.runner_run = runner
+        return parts
+
+    session = AgentSession(factory)
+    session.submit(SessionCommand.start("collect useful resources"))
+    asyncio.run(session.step())
+    records = getattr(session.parts.runtime, "fact_records", None)
+    if records is None:
+        records = types.SimpleNamespace(latest_view=None)
+        session.parts.runtime.fact_records = records
+    records.latest_view = view or {"health": 20, "food": 20, "position": [0, 64, 0],
+                                   "own_beds": [{"pos": [3, 64, 4], "dimension": "minecraft:overworld"}]}
+    session.work_queue.enqueue(WorkIntentKind.MAINTENANCE, source="review_trigger",
+                               payload={"action": "review", "trigger": "project_rewritten",
+                                        "detail": {"cause": "project_rewritten", "project": "meat", "writes": 4,
+                                                   "moment": "agent_wait"}})
+    return session, calls, policies
+
+
+def test_review_turn_puts_the_prompt_last_and_may_move_the_body():
+    session, calls, policies = _review_session()
+    result = asyncio.run(session.step())
+    assert result.status == "completed_turn"
+    assert "REVIEW. I have ended my turn and am waiting; I have rewritten meat 4 times" in calls[-1]
+    assert calls[-1].rstrip().rsplit("FACTS: ", 1)[1].startswith("{")
+    assert '"beds":[{"dimension":"minecraft:overworld","distance":5' in calls[-1]
+    assert policies[-1] is True
+    events = session.parts.runtime.trace.snapshot()
+    finished = [e for e in events if e["event"] == "review_finished"]
+    assert finished and finished[-1]["changes"] == "none"
+    assert any(e["event"] == "review_started" for e in events)
+    session.close()
+
+
+def test_review_is_skipped_during_an_instinct_and_the_rate_limit_stays():
+    session, calls, _ = _review_session({"health": 20, "food": 20, "instinct": {"active": "fall_water"}})
+    before = len(calls)
+    asyncio.run(session.step())
+    events = session.parts.runtime.trace.snapshot()
+    skipped = [e for e in events if e["event"] == "review_skipped"]
+    assert skipped and skipped[-1]["reason"] == "instinct"
+    assert session._review_history.last_review_started is None
+    assert not any("REVIEW." in call for call in calls[before:])
+    session.close()
+
+
+def test_silent_model_gets_one_short_recovery_turn_with_a_workable_candidate():
+    requests = []
+
+    def factory(goal):
+        parts = build_parts(goal, [], [])
+
+        async def silence(agent, _input, *, context, hooks, **kwargs):
+            requests.append(_input)
+            blank = SimpleNamespace(type="message", content=[SimpleNamespace(type="output_text", text="  \n")])
+            await hooks.on_llm_end(SimpleNamespace(context=context), agent,
+                                   SimpleNamespace(output=[blank] if len(requests) == 1 else [], usage=None))
+            return {"ok": True}
+
+        parts.runtime.runner_run = silence
+        return parts
+
+    session = AgentSession(factory)
+    try:
+        session.submit(SessionCommand.start("collect stone"))
+        assert asyncio.run(session.step()).status == "incomplete_response"
+        runtime = session.parts.runtime
+        runtime.fact_records = SimpleNamespace(latest_view={"needs": [{"id": "stone", "state": {"workable": True}}]})
+        assert not session.queue_heartbeat_if_due()
+        session._last_work_monotonic -= 10
+        assert session.queue_heartbeat_if_due()
+        assert not session.queue_heartbeat_if_due()
+        assert asyncio.run(session.step()).status == "incomplete_response"
+        session._last_work_monotonic -= 1000
+        assert not session.queue_heartbeat_if_due()
+        assert len(requests) == 2
+    finally:
+        session.close()

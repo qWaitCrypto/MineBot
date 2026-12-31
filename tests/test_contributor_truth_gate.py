@@ -7,6 +7,15 @@ from minebot.contract.results import terminal_event_to_tool_result
 
 
 class ContributorTruthGateTests(unittest.TestCase):
+    def test_native_reason_explains_a_stop_but_never_proves_success(self):
+        for data, why in (({"reason": "death"}, "death"),
+                          ({"reason": "completed", "success": False}, "completed"),
+                          ({"stopped_reason": "death", "reason": "completed"}, "death")):
+            event = Event(seq=8, tick=12, bot="ContributorBot", name="rangedDone", data=data)
+            result = terminal_event_to_tool_result(event)
+            self.assertFalse(result.success)
+            self.assertEqual(result.reason, why)
+
     def test_authoritative_terminal_event_proves_completion(self):
         event = Event(
             seq=12,

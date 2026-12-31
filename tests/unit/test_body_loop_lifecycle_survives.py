@@ -1,18 +1,22 @@
 """A call that ends while Decision is still thinking must not end the lifecycle loop.
 
-Villa run 2026-10-16 (DeepSeek resume): at 12:41:25 Decision request 975 was in
-flight for a running build. The Agent cancelled the reflex activity at 12:41:26.558
-and the supervisor, finishing a millisecond later, cancelled that request. The
+A Decision request was in flight for a running build. The Agent cancelled the
+reflex activity, and the supervisor, finishing a millisecond later, cancelled
+that request. The
 monitor read the cancelled task with ``.result()``, which raises CancelledError, a
 BaseException that ``except Exception`` lets through. The one lifecycle task ended,
 silently and still "started", so no frame was ever asked again and every later
-call that needed a monitor failed with "BodyLoop already has an active monitor"
-(69 failures in two hours; 0 of 57 place_block calls reported success).
+call that needed a monitor failed with "BodyLoop already has an active monitor",
+and no place_block call reported success.
 """
 import asyncio
 from types import SimpleNamespace
 
 from minebot.app.body_loop import BodyLoop
+from tests.unit.frame_answers import answering
+
+# Waits on an effect (a frame asked, a monitor ended) end when it happens; this only bounds a hang.
+GUARD_S = 10.0
 
 
 def _loop():
@@ -56,16 +60,16 @@ def test_monitor_returns_when_its_decision_is_withdrawn_by_the_call_ending():
             entered.set()
             await asyncio.Event().wait()
 
-        loop.judge = judge
+        loop.judge = answering(judge)
         monitor = asyncio.create_task(loop._monitor(
             record, SimpleNamespace(name='build_structure'), record['params'], wake, worker))
         try:
-            await asyncio.wait_for(entered.wait(), .5)
+            await asyncio.wait_for(entered.wait(), GUARD_S)
             # What CallSupervisor.run's finally does when the call is cancelled.
             record['decision_task'].cancel()
             await asyncio.gather(record['decision_task'], return_exceptions=True)
             record['cancel_requested'] = True
-            await asyncio.wait({monitor}, timeout=.5)
+            await asyncio.wait({monitor}, timeout=GUARD_S)
             assert monitor.done()
             assert not monitor.cancelled(), 'the monitor died with CancelledError'
             assert monitor.exception() is None
@@ -85,8 +89,7 @@ def test_the_next_call_is_supervised_after_the_first_ends_with_a_withdrawn_decis
             asked.append(call_id)
             await asyncio.Event().wait()
 
-        loop.judge = judge
-        loop._result_pending['parked'] = {}  # keep the idle branch from reading the Body
+        loop.judge = answering(judge)
         await loop.start()
         tool = SimpleNamespace(name='build_structure')
         try:
@@ -159,7 +162,6 @@ def test_an_error_that_leaves_the_lifecycle_loop_is_reported_and_the_loop_restar
 def test_stop_still_ends_the_lifecycle_task():
     async def run():
         loop, events = _loop()
-        loop._result_pending['parked'] = {}
         await loop.start()
         task = loop._lifecycle_task
         await loop.stop()

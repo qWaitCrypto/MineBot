@@ -1,22 +1,11 @@
-"""F4 Volition — standby stances and long-horizon campaign artifacts.
+"""Store owner-granted stances and long-running campaign goals.
 
-brain-cognitive-framework.md §7. Two things live here, and both are
-**artifacts the model and the operator read and edit — never engines**:
+Guard, follow and standby stances allow relevant Body events to wake the
+Agent at a bounded rate. Idle time alone cannot trigger a wake. Revoking
+a stance removes its additional wake conditions.
 
-1. **Stances** (`guard` / `follow` / `standby`): a durable, owner-granted
-   record that lets the existing event pump treat additional Body events as
-   material wakes, rate-limited by explicit constraints. C2 stands: idle time
-   alone still never wakes the model; an owner-granted stance is the explicit
-   human act that authorizes ambient wakes, and revoking it restores exact
-   prior behavior.
-
-2. **Campaigns**: the data home for week-scale goals (the Ender Dragon is the
-   first content). A campaign has no timer, no watcher, and no
-   "next objective" selector in framework code. `unblocked_objectives` is a
-   read-only projection for context; nothing in the spine consumes it
-   automatically, and a guard test pins that.
-
-Framework-agnostic: imports only stdlib.
+Campaigns describe objectives and dependencies. The read-only projection
+of available objectives leaves scheduling to the Agent.
 """
 
 from __future__ import annotations
@@ -51,10 +40,8 @@ _STANCE_WAKE_EVENTS: Mapping[StanceKind, frozenset[str]] = {
 class StanceConstraints:
     """Bounds an owner places on ambient wakes.
 
-    ``max_wakes_per_minute`` is the anti-token-leak rule from
-    `operating-modes.md` §Standby: near-zero standby must stay near-zero.
-    ``radius`` is advisory for the Body/consumer and is carried, not enforced,
-    here.
+    max_wakes_per_minute limits model requests during standby.
+    The Body may use radius as guidance.
     """
 
     max_wakes_per_minute: int = 4
@@ -64,7 +51,7 @@ class StanceConstraints:
 @dataclass(frozen=True)
 class StancePolicy:
     stance: StanceKind = StanceKind.NONE
-    granted_by: str = ""            # principal id; owner tier only (F5)
+    granted_by: str = ""            # principal id; owner tier only
     constraints: StanceConstraints = field(default_factory=StanceConstraints)
     note: str = ""
 
@@ -141,13 +128,13 @@ class CampaignStatus(str, Enum):
 
 
 class GoalLock(str, Enum):
-    """From `operating-modes.md`: how strongly the mission resists change."""
+    """How strongly the mission resists changes of direction."""
 
     MUTABLE = "mutable"   # casual redirection is allowed
     LOCKED = "locked"     # only a formal command may replace the mission
 
 
-# Statuses whose transition is a truth claim and therefore needs evidence (C5).
+# Statuses whose transition is a truth claim and therefore needs evidence.
 EVIDENCE_REQUIRED_STATUSES = frozenset({ObjectiveStatus.DONE, ObjectiveStatus.BLOCKED})
 
 MAX_OBJECTIVES = 128
@@ -166,7 +153,7 @@ class ObjectiveNode:
     status: ObjectiveStatus = ObjectiveStatus.PENDING
     depends_on: tuple[str, ...] = ()
     evidence_handles: tuple[str, ...] = ()
-    assignee_bot: str | None = None      # F8 delegation hook
+    assignee_bot: str | None = None      # optional delegation
     notes: str = ""
 
 
@@ -197,9 +184,7 @@ class CampaignRecord:
     def unblocked_objectives(self) -> tuple[ObjectiveNode, ...]:
         """Read-only projection: objectives whose dependencies are all done.
 
-        This is context for the model, NOT a scheduler. Nothing in the spine
-        consumes it; a guard test pins that so a convenience call cannot turn
-        the artifact into an engine (C1/C4).
+        Reading the projection does not schedule work.
         """
 
         done = {

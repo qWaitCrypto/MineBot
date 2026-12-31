@@ -3,18 +3,30 @@
 This module owns the SQLite side: schema, migrations, transactions, and the
 ``RuntimeStateStore`` facade. The persisted record vocabulary lives in
 ``runtime_records`` and the pure row/payload/validation layer in
-``runtime_state_mapping`` (framework §12 H2); both are re-exported here so
+``runtime_state_mapping``; both are re-exported here so
 every existing consumer keeps importing one control-plane surface.
 """
 
 from __future__ import annotations
 
+import asyncio
+import atexit
+import copy
+import functools
+import itertools
 import json
+import os
+import queue
 import sqlite3
 import threading
+import time
+import traceback
+from collections.abc import Iterator
+from concurrent.futures import Future
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, Sequence
+from typing import Any, Callable, Literal, Sequence
 from uuid import uuid4
 
 from minebot.contract import ProgressStopReason
@@ -26,7 +38,7 @@ from minebot.app.runtime_records import (
     CheckpointDisposition,
     CompletionAuthority,
     ContinuationContract,
-    ContinuationOperationClass,
+    ContinuationOperationClass,  # noqa: F401 (imported from here)
     MemoryKind,
     MemoryRecord,
     MemorySource,
@@ -51,14 +63,12 @@ from minebot.app.runtime_state_mapping import (
     _checkpoint_from_row,
     _continuation_from_json,
     _continuation_payload,
-    _exploration_coverage_from_row,
     _fuse_memory_lanes,
     _json_dump,
     _json_load,
     _memory_filter_sql,
     _memory_from_row,
     _memory_like_query,
-    _memory_payload,
     _memory_terms_query,
     _memory_trigram_query,
     _normalize_plan_steps,
@@ -77,7 +87,6 @@ from minebot.app.runtime_state_mapping import (
     _tool_observation_from_row,
     _utc_after,
     _utc_now,
-    _validated_json_objects,
     _validated_memory_search_geometry,
     _validated_memory_values,
     _validated_string_tuple,
@@ -92,11 +101,17 @@ RUNTIME_SCHEMA_VERSION = 21
 DEFAULT_RUNTIME_STATE_DB = Path("var/minebot/agent-state.sqlite3")
 
 # Initial value of the historical ``tasks.reconsiderations_remaining`` column.
-# Nothing reads it since the Agent stays live (2026-10-15); kept for the schema.
+# Nothing reads it since the Agent stays live; kept for the schema.
 TASK_RECONSIDERATION_ALLOWANCE = 3
 
 # How often a file store's background thread checkpoints the WAL.
-WAL_CHECKPOINT_INTERVAL_S = 5.0
+WAL_CHECKPOINT_INTERVAL_S = 60.0
+# A write or checkpoint on the store's own threads that takes this long is
+# traced (state_write_slow, state_checkpoint_slow): nothing waits for it, but a
+# disk this slow is the next run's report. The same bound marks a wait of the
+# event loop on the writer thread as slow (state_loop_wait).
+SLOW_STORE_S = 0.1
+LOOP_WAIT_STACK_FRAMES = 12
 
 
 def _rebind_quote(identifier: str) -> str:
@@ -148,11 +163,122 @@ class PlacementEdit:
     edit_index: int | None
 
 
-class RuntimeStateStore:
-    """SQLite owner for MineBot state outside the SDK conversation tables."""
+def _on_event_loop() -> bool:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
 
-    def __init__(self, db_path: str | Path = DEFAULT_RUNTIME_STATE_DB) -> None:
+
+def _serialized(method):
+    """A write runs on the store's writer thread, in order with the deferred
+    ones, and its caller waits for the result: one writer per database, and a
+    read after a write sees it. Awaited from the event loop through
+    asyncio.to_thread when it may wait on the disk; a wait on the loop thread
+    itself is traced (state_loop_wait), since the writer can take seconds."""
+    @functools.wraps(method)
+    def run(self, *args, **kwargs):
+        writer = self._writer
+        if writer is None or threading.current_thread() is writer or not writer.is_alive():
+            return method(self, *args, **kwargs)
+        on_loop = _on_event_loop()
+        if on_loop and self.forbid_loop_wait:
+            self._note_loop_wait(method.__name__, 0.0)
+            raise RuntimeError(
+                f"RuntimeStateStore.{method.__name__} called synchronously on the asyncio event loop; "
+                "await asyncio.to_thread(...) or defer the write"
+            )
+        future: Future = Future()
+        started = time.perf_counter()
+        self._writes.put((_settle, (future, method, self, args, kwargs)))
+        try:
+            return future.result()
+        finally:
+            if on_loop:
+                self._note_loop_wait(method.__name__, time.perf_counter() - started)
+    return run
+
+
+def _settle(future: Future, method, store, args, kwargs) -> None:
+    try:
+        future.set_result(method(store, *args, **kwargs))
+    except BaseException as exc:
+        future.set_exception(exc)
+
+
+class WalCheckpointer:
+    """Checkpoints a WAL database from its own thread and connection.
+
+    A PASSIVE checkpoint neither waits for nor blocks a writer, so no commit
+    pays for the fsync it does.
+    """
+
+    def __init__(self, db_path: str | Path, *, name: str,
+                 on_slow: Callable[[dict[str, object]], None] | None = None) -> None:
         self.db_path = db_path
+        self.on_slow = on_slow
+        # When the checkpoint now running began (perf_counter), else None:
+        # a slow write says whether it overlapped one.
+        self.running_since: float | None = None
+        self.count = 0
+        self.longest_s = 0.0
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._loop, name=name, daemon=True)
+        self._thread.start()
+
+    def _loop(self) -> None:
+        connection = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        connection.execute("PRAGMA busy_timeout=100")
+        try:
+            while not self._stop.wait(WAL_CHECKPOINT_INTERVAL_S):
+                started = self.running_since = time.perf_counter()
+                outcome: tuple | None = None
+                try:
+                    outcome = connection.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+                except sqlite3.Error:
+                    pass  # tried again next round; no commit waits for it
+                finally:
+                    self.running_since = None
+                took = time.perf_counter() - started
+                self.count += 1
+                self.longest_s = max(self.longest_s, took)
+                if took >= SLOW_STORE_S and self.on_slow is not None:
+                    busy, wal_frames, checkpointed = outcome if outcome else (None, None, None)
+                    self.on_slow({"took_s": round(took, 3), "busy": busy, "wal_frames": wal_frames,
+                                  "checkpointed_frames": checkpointed})
+        finally:
+            connection.close()
+
+    def close(self) -> None:
+        self._stop.set()
+        self._thread.join()
+
+
+class RuntimeStateStore:
+    """SQLite owner for MineBot state outside the SDK conversation tables.
+
+    One writer thread owns every write (_serialized, _defer); reads take their
+    own connection. A hard crash loses the deferred writes still queued: the
+    durable copies of work records and tool observations of the last few tens
+    of milliseconds, whose live state the process held in memory. A process
+    crash loses nothing committed (WAL); a power loss can lose the commits
+    since the last checkpoint (WAL_CHECKPOINT_INTERVAL_S). A restart reads the
+    Body's state from the game again.
+    """
+
+    def __init__(
+        self,
+        db_path: str | Path = DEFAULT_RUNTIME_STATE_DB,
+        *,
+        forbid_loop_wait: bool | None = None,
+    ) -> None:
+        self.db_path = db_path
+        if forbid_loop_wait is None:
+            forbid_loop_wait = os.environ.get("MINEBOT_FORBID_STATE_LOOP_WAIT", "").strip().lower() in {
+                "1", "true", "yes",
+            }
+        self.forbid_loop_wait = bool(forbid_loop_wait)
         self._lock = threading.RLock()
         self._closed = False
         if str(db_path) != ":memory:":
@@ -161,20 +287,45 @@ class RuntimeStateStore:
         self._connection.row_factory = sqlite3.Row
         self._connection.execute("PRAGMA journal_mode=WAL")
         # With WAL, NORMAL syncs at checkpoints instead of on every commit; a
-        # crash of this process loses nothing committed. FULL cost 80-100 ms
-        # per commit on the desktop disk and up to 1.9 s under load, all on
-        # the event-loop thread (watchdog, house-continuity run 2026-10-17).
+        # crash of this process loses nothing committed. FULL costs tens of
+        # milliseconds per commit on a desktop disk and up to seconds under
+        # load, all on the event-loop thread (watchdog).
         self._connection.execute("PRAGMA synchronous=NORMAL")
         self._connection.execute("PRAGMA foreign_keys=ON")
         self._connection.execute("PRAGMA busy_timeout=5000")
-        # A checkpoint fsyncs the database file. With autocheckpoint it ran
-        # inside whichever commit crossed 1000 WAL pages, often on the event
-        # loop: up to 1.5 s per commit on the desktop disk (bench 2026-10-18;
-        # 0.5-1.2 s loop stalls in the house run). A file store checkpoints
-        # from its own thread and connection instead; commits never fsync.
-        self._checkpoint_stop = threading.Event()
-        self._checkpointer: threading.Thread | None = None
+        self._connection.execute("PRAGMA temp_store=MEMORY")
+        self._connection.execute("PRAGMA mmap_size=268435456")
+        # Reads take their own connection: in WAL a reader never waits for a
+        # writer, so a read on the event loop never waits behind a commit.
+        # An in-memory store has one connection for both.
+        self._reader: sqlite3.Connection | None = None
+        self._read_lock = threading.Lock()
+        self._fg_task_cache: dict[str, tuple[bool, Any]] = {}
+        self._obs_cache: dict[str, dict[str, object]] = {}
+        # Writes the loop does not wait for run here in order, on the store's
+        # one connection: a second connection to the same file made each wait
+        # for the other's write lock, up to busy_timeout, on the event loop.
+        self._writes: queue.SimpleQueue[tuple[Callable[..., object], tuple] | None] = queue.SimpleQueue()
+        self._writer: threading.Thread | None = None
+        self._write_failures = 0
+        self._checkpointer: WalCheckpointer | None = None
+        # Where the store's own threads trace slow writes, slow checkpoints
+        # and event-loop waits; the session sets it (RuntimeTrace.emit is
+        # thread-safe).
+        self.trace: Any = None
+        self._write_account = {"count": 0, "total_s": 0.0, "longest_s": 0.0, "longest_write": None,
+                               "slow": 0, "deepest_queue": 0, "failures_by_write": {}}
+        self._loop_waits: dict[str, dict[str, object]] = {}
+        # Progress epochs staged on the event loop whose rows the writer has
+        # not committed yet (stage_progress_epoch): reads answer from them
+        # first, so a read after a staged epoch sees it.
+        self._staged_epochs: dict[str, dict[str, object]] = {}
+        self._epoch_cursors: Iterator[int] | None = None
+        self._evidence_keys: dict[str, set[str]] = {}
         if str(db_path) != ":memory:":
+            # A checkpoint fsyncs the database file. With autocheckpoint it ran
+            # inside whichever commit crossed 1000 WAL pages, often on the event
+            # loop; a file store checkpoints from its own thread instead.
             self._connection.execute("PRAGMA wal_autocheckpoint=0")
         self._registered_scopes: set[str] = set()
         try:
@@ -188,26 +339,193 @@ class RuntimeStateStore:
                 raise RuntimeStateError(f"runtime state database error: {exc}") from exc
             raise
         if str(db_path) != ":memory:":
-            self._checkpointer = threading.Thread(
-                target=self._checkpoint_loop, name="runtime-state-checkpoint", daemon=True)
-            self._checkpointer.start()
+            self._reader = sqlite3.connect(str(db_path), check_same_thread=False)
+            self._reader.row_factory = sqlite3.Row
+            self._reader.execute("PRAGMA query_only=ON")
+            self._reader.execute("PRAGMA temp_store=MEMORY")
+            self._reader.execute("PRAGMA mmap_size=268435456")
+            self._writer = threading.Thread(target=self._writer_loop, name="runtime-state-writer", daemon=True)
+            self._writer.start()
+            self._checkpointer = WalCheckpointer(db_path, name="runtime-state-checkpoint",
+                                                 on_slow=self._checkpoint_slow)
+            # A deferred write still queued at exit is committed, not dropped with the daemon thread.
+            atexit.register(self.flush)
 
-    def _checkpoint_loop(self) -> None:
-        connection = sqlite3.connect(str(self.db_path), check_same_thread=False)
+    @contextmanager
+    def _reading(self) -> Iterator[sqlite3.Connection]:
+        """The connection a read uses: the reader, or the writer's own inside a
+        write transaction (where only it sees the rows written so far)."""
+        if self._reader is None or self._lock._is_owned():
+            with self._lock:
+                yield self._connection
+        else:
+            with self._read_lock:
+                yield self._reader
+
+    def _writer_loop(self) -> None:
+        while (item := self._writes.get()) is not None:
+            write, args = item
+            started = time.perf_counter()
+            failed = False
+            try:
+                write(*args)
+            except Exception:
+                self._write_failures += 1
+                failed = True
+            self._account_write(write, args, time.perf_counter() - started, failed)
+
+    @staticmethod
+    def _write_name(write: Callable[..., object], args: tuple) -> str:
+        if write is _settle and len(args) > 1:
+            write = args[1]
+        while isinstance(write, functools.partial):
+            write = write.func
+        return getattr(write, "__qualname__", None) or getattr(write, "__name__", None) or type(write).__name__
+
+    def _account_write(self, write: Callable[..., object], args: tuple, took: float, failed: bool) -> None:
+        """One write's cost on the writer thread: the run's account, and a
+        trace event for one slow enough to show the disk."""
+        account = self._write_account
+        depth = self._writes.qsize()
+        account["count"] += 1
+        account["total_s"] += took
+        account["deepest_queue"] = max(account["deepest_queue"], depth)
+        name = None
+        if failed:
+            name = self._write_name(write, args)
+            account["failures_by_write"][name] = account["failures_by_write"].get(name, 0) + 1
+        if took > account["longest_s"]:
+            name = name or self._write_name(write, args)
+            account["longest_s"], account["longest_write"] = took, name
+        if took < SLOW_STORE_S:
+            return
+        account["slow"] += 1
+        checkpointer = self._checkpointer
+        overlapped = checkpointer is not None and checkpointer.running_since is not None
+        self._emit("state_write_slow", write=name or self._write_name(write, args), took_s=round(took, 3),
+                   queue_depth=depth, failed=failed, checkpoint_running=overlapped)
+
+    def _checkpoint_slow(self, fields: dict[str, object]) -> None:
+        self._emit("state_checkpoint_slow", **fields)
+
+    def _note_loop_wait(self, method: str, waited: float) -> None:
+        """The event loop waited for the writer thread: traced with its stack
+        the first time from each call site and whenever the wait was slow."""
+        stack = traceback.extract_stack()[:-2][-LOOP_WAIT_STACK_FRAMES:]
+        frames = [f"{entry.filename.rsplit('/minebot/', 1)[-1]}:{entry.lineno} {entry.name}" for entry in stack]
+        site = f"{method} <- {frames[-1] if frames else '?'}"
+        seen = self._loop_waits.get(site)
+        first = seen is None
+        if seen is None:
+            seen = self._loop_waits[site] = {"count": 0, "longest_s": 0.0}
+        seen["count"] += 1
+        seen["longest_s"] = max(seen["longest_s"], waited)
+        if first or waited >= SLOW_STORE_S:
+            self._emit("state_loop_wait", method=method, waited_s=round(waited, 4), first=first, stack=frames)
+
+    def _emit(self, event: str, **fields: object) -> None:
+        trace = self.trace
+        if trace is None:
+            return
         try:
-            while not self._checkpoint_stop.wait(WAL_CHECKPOINT_INTERVAL_S):
-                try:
-                    connection.execute("PRAGMA wal_checkpoint(PASSIVE)")
-                except sqlite3.Error:
-                    pass  # tried again next round; no commit waits for it
-        finally:
-            connection.close()
+            trace.emit(event, **fields)
+        except Exception:
+            pass  # telemetry never fails a write
+
+    def write_account(self) -> dict[str, object]:
+        """The run's account of the writer and checkpoint threads and of the
+        event loop's waits for the writer (emitted at stop as state_writes)."""
+        account = dict(self._write_account)
+        account["failures_by_write"] = dict(account["failures_by_write"])
+        account["total_s"] = round(account["total_s"], 3)
+        account["longest_s"] = round(account["longest_s"], 3)
+        account["queue_depth"] = self._writes.qsize()
+        checkpointer = self._checkpointer
+        if checkpointer is not None:
+            account["checkpoints"] = checkpointer.count
+            account["longest_checkpoint_s"] = round(checkpointer.longest_s, 3)
+        account["loop_waits"] = {site: {"count": seen["count"], "longest_s": round(seen["longest_s"], 4)}
+                                 for site, seen in self._loop_waits.items()}
+        return account
+
+    def _defer(self, write: Callable[..., object], *args: object) -> None:
+        """Run write(*args) on the writer thread; at once for an in-memory store."""
+        if self._writer is None:
+            write(*args)
+        else:
+            self._writes.put((write, args))
+
+    def defer(self, write: Callable[..., object], /, *args: object, **kwargs: object) -> None:
+        """Queue write(*args, **kwargs) for the writer thread without waiting:
+        for a caller whose live state is in its own memory (the work queue)."""
+        self._defer(functools.partial(write, *args, **kwargs))
+
+    def flush(self, timeout_s: float = 2.0) -> None:
+        """Wait until every deferred write so far is committed."""
+        if self._writer is None or not self._writer.is_alive() or threading.current_thread() is self._writer:
+            return
+        done = threading.Event()
+        self._writes.put((done.set, ()))
+        done.wait(timeout=timeout_s)
+
+    def load_work_record(self, scope: RuntimeScope) -> tuple[dict | None, int]:
+        with self._reading() as connection:
+            self._require_open()
+            current = connection.execute(
+                "SELECT payload FROM work_records WHERE scope_key = ? AND active = 1", (scope.key,)
+            ).fetchone()
+            version = connection.execute(
+                "SELECT max(version) FROM work_records WHERE scope_key = ?", (scope.key,)
+            ).fetchone()[0]
+            return (json.loads(current[0]) if current else None, version or 0)
+
+    def suspended_work(self, scope: RuntimeScope) -> list[dict]:
+        with self._reading() as connection:
+            self._require_open()
+            return [json.loads(row[0]) for row in connection.execute(
+                'SELECT payload FROM work_records WHERE scope_key = ? AND active = 2', (scope.key,))]
+
+    def work_result(self, scope: RuntimeScope, record_id: str) -> dict | None:
+        with self._reading() as connection:
+            self._require_open()
+            row = connection.execute(
+                "SELECT payload FROM work_records WHERE scope_key = ? AND record_id = ? AND active = 0",
+                (scope.key, record_id),
+            ).fetchone()
+            return json.loads(row[0]) if row else None
+
+    def last_work_result(self, scope: RuntimeScope, goal_key: str) -> dict | None:
+        with self._reading() as connection:
+            self._require_open()
+            row = connection.execute(
+                "SELECT payload FROM work_records WHERE scope_key = ? AND goal_key = ? AND active = 0 "
+                "ORDER BY terminal_at DESC LIMIT 1", (scope.key, goal_key)
+            ).fetchone()
+            return json.loads(row[0]) if row else None
+
+    def save_work_record(self, scope: RuntimeScope, record: dict, goal_key: str) -> None:
+        """Deferred: the live record is the caller's (WorkRecordStore); this is its durable copy."""
+        self._defer(self._save_work_record, scope, record, goal_key)
+
+    @_serialized
+    def _save_work_record(self, scope: RuntimeScope, record: dict, goal_key: str) -> None:
+        with self._lock, self._connection:
+            self._require_open()
+            self._connection.execute(
+                "INSERT INTO work_records VALUES (?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(scope_key, record_id) DO UPDATE SET active = excluded.active, "
+                "version = excluded.version, terminal_at = excluded.terminal_at, payload = excluded.payload "
+                "WHERE work_records.active != 0",
+                (scope.key, record['id'], goal_key, {'active': 1, 'suspended': 2}.get(record['result'], 0),
+                 (record.get('latest') or {}).get('version', 0), record.get('terminal_at'),
+                 json.dumps(record, default=str)),
+            )
 
     @property
     def schema_version(self) -> int:
-        with self._lock:
+        with self._reading() as connection:
             self._require_open()
-            row = self._connection.execute(
+            row = connection.execute(
                 "SELECT version FROM minebot_schema WHERE singleton = 1"
             ).fetchone()
         if row is None:
@@ -216,7 +534,14 @@ class RuntimeStateStore:
 
     def register_scope(self, scope: RuntimeScope) -> None:
         # Every observation, intent and epoch write registers its scope first;
-        # once verified in this process the row needs no second write.
+        # once verified in this process the row needs no second write, and the
+        # caller does not queue behind the writer thread to learn that.
+        if scope.key in self._registered_scopes:
+            return
+        self._register_scope(scope)
+
+    @_serialized
+    def _register_scope(self, scope: RuntimeScope) -> None:
         if scope.key in self._registered_scopes:
             return
         with self._lock, self._connection:
@@ -244,14 +569,15 @@ class RuntimeStateStore:
         self._registered_scopes.add(scope.key)
 
     def has_scope(self, scope: RuntimeScope) -> bool:
-        with self._lock:
+        with self._reading() as connection:
             self._require_open()
-            row = self._connection.execute(
+            row = connection.execute(
                 "SELECT 1 FROM runtime_scopes WHERE scope_key = ?",
                 (scope.key,),
             ).fetchone()
         return row is not None
 
+    @_serialized
     def rebind_scope(
         self, old: RuntimeScope, new: RuntimeScope, *, dry_run: bool
     ) -> dict:
@@ -416,10 +742,12 @@ class RuntimeStateStore:
                     actual_remaining.append({**entry, "rows": count, "samples": excerpts})
             plan["remaining_old_key_text"] = actual_remaining
         # Only alter the registration cache after the transaction has committed.
+        self._obs_cache.clear()
         self._registered_scopes.discard(old.key)
         self._registered_scopes.add(new.key)
         return plan
 
+    @_serialized
     def create_task(
         self,
         scope: RuntimeScope,
@@ -434,6 +762,7 @@ class RuntimeStateStore:
         now = _utc_now()
         self.register_scope(scope)
         try:
+            self._fg_task_cache.clear()
             with self._lock, self._connection:
                 self._require_open()
                 self._connection.execute(
@@ -466,6 +795,7 @@ class RuntimeStateStore:
         assert task is not None
         return task
 
+    @_serialized
     def replace_foreground_task(
         self,
         scope: RuntimeScope,
@@ -474,6 +804,7 @@ class RuntimeStateStore:
         source: str,
         requested_by: str = "",
     ) -> TaskRecord:
+        self._fg_task_cache.clear()
         goal = _required_text("goal_text", goal_text, max_length=4000)
         now = _utc_now()
         task_id = f"task-{uuid4().hex}"
@@ -521,18 +852,21 @@ class RuntimeStateStore:
         return task
 
     def get_task(self, task_id: str) -> TaskRecord | None:
-        with self._lock:
+        with self._reading() as connection:
             self._require_open()
-            row = self._connection.execute(
+            row = connection.execute(
                 "SELECT * FROM tasks WHERE task_id = ?",
                 (task_id,),
             ).fetchone()
         return None if row is None else _task_from_row(row)
 
     def get_foreground_task(self, scope: RuntimeScope) -> TaskRecord | None:
-        with self._lock:
+        cached = self._fg_task_cache.get(scope.key)
+        if cached is not None:
+            return cached[1]
+        with self._reading() as connection:
             self._require_open()
-            row = self._connection.execute(
+            row = connection.execute(
                 """
                 SELECT * FROM tasks
                 WHERE scope_key = ?
@@ -542,8 +876,11 @@ class RuntimeStateStore:
                 """,
                 (scope.key,),
             ).fetchone()
-        return None if row is None else _task_from_row(row)
+        rec = None if row is None else _task_from_row(row)
+        self._fg_task_cache[scope.key] = (True, rec)
+        return rec
 
+    @_serialized
     def transition_task(
         self,
         task_id: str,
@@ -553,6 +890,7 @@ class RuntimeStateStore:
         completion_authority: CompletionAuthority | None = None,
     ) -> TaskRecord:
         now = _utc_now()
+        self._fg_task_cache.clear()
         with self._lock, self._connection:
             self._require_open()
             cursor = self._connection.execute(
@@ -580,6 +918,7 @@ class RuntimeStateStore:
         assert task is not None
         return task
 
+    @_serialized
     def update_plan(
         self,
         task_id: str,
@@ -588,6 +927,7 @@ class RuntimeStateStore:
         summary: str,
         steps: list[dict[str, object]],
     ) -> TaskPlanRecord:
+        self._fg_task_cache.clear()
         normalized_steps = _normalize_plan_steps(steps)
         summary_text = _bounded_text(summary, max_length=4000)
         now = _utc_now()
@@ -677,15 +1017,15 @@ class RuntimeStateStore:
         return plan
 
     def get_plan(self, task_id: str) -> TaskPlanRecord | None:
-        with self._lock:
+        with self._reading() as connection:
             self._require_open()
-            plan_row = self._connection.execute(
+            plan_row = connection.execute(
                 "SELECT * FROM task_plans WHERE task_id = ?",
                 (task_id,),
             ).fetchone()
             if plan_row is None:
                 return None
-            step_rows = self._connection.execute(
+            step_rows = connection.execute(
                 """
                 SELECT * FROM task_plan_steps
                 WHERE plan_id = ?
@@ -695,6 +1035,7 @@ class RuntimeStateStore:
             ).fetchall()
         return _plan_from_rows(plan_row, step_rows)
 
+    @_serialized
     def create_checkpoint(
         self,
         task_id: str,
@@ -708,6 +1049,7 @@ class RuntimeStateStore:
         body_fingerprint: dict[str, object] | None = None,
         continuation: ContinuationContract | None = None,
     ) -> tuple[TaskRecord, TaskCheckpointRecord]:
+        self._fg_task_cache.clear()
         checkpoint_id = f"checkpoint-{uuid4().hex}"
         now = _utc_now()
         status = {
@@ -768,18 +1110,18 @@ class RuntimeStateStore:
         return task, checkpoint
 
     def get_checkpoint(self, checkpoint_id: str) -> TaskCheckpointRecord | None:
-        with self._lock:
+        with self._reading() as connection:
             self._require_open()
-            row = self._connection.execute(
+            row = connection.execute(
                 "SELECT * FROM task_checkpoints WHERE checkpoint_id = ?",
                 (checkpoint_id,),
             ).fetchone()
         return None if row is None else _checkpoint_from_row(row)
 
     def get_latest_checkpoint(self, task_id: str) -> TaskCheckpointRecord | None:
-        with self._lock:
+        with self._reading() as connection:
             self._require_open()
-            row = self._connection.execute(
+            row = connection.execute(
                 """
                 SELECT c.* FROM task_checkpoints c
                 JOIN tasks t ON t.latest_checkpoint_id = c.checkpoint_id
@@ -790,9 +1132,9 @@ class RuntimeStateStore:
         return None if row is None else _checkpoint_from_row(row)
 
     def list_task_checkpoints(self, task_id: str) -> list[TaskCheckpointRecord]:
-        with self._lock:
+        with self._reading() as connection:
             self._require_open()
-            rows = self._connection.execute(
+            rows = connection.execute(
                 """
                 SELECT * FROM task_checkpoints
                 WHERE task_id = ?
@@ -802,6 +1144,7 @@ class RuntimeStateStore:
             ).fetchall()
         return [_checkpoint_from_row(row) for row in rows]
 
+    @_serialized
     def settle_continuation_approach(
         self,
         scope: RuntimeScope,
@@ -880,6 +1223,7 @@ class RuntimeStateStore:
                 "remaining_epochs": max(0, limit - total),
             }
 
+    @_serialized
     def reserve_continuation_epoch(
         self, scope: RuntimeScope, *, checkpoint_id: str, epoch_id: str,
     ) -> bool:
@@ -939,6 +1283,7 @@ class RuntimeStateStore:
             )
             return True
 
+    @_serialized
     def enqueue_work_intent(
         self,
         scope: RuntimeScope,
@@ -951,10 +1296,14 @@ class RuntimeStateStore:
         task_id: str | None = None,
         generation: int | None = None,
         available_at: str | None = None,
+        intent_id: str | None = None,
+        created_at: str | None = None,
     ) -> dict[str, object]:
+        """intent_id and created_at come from a caller that already holds the
+        intent in memory (PersistentWorkIntentQueue) and defers this insert."""
         self.register_scope(scope)
-        intent_id = f"intent-{uuid4().hex}"
-        now = _utc_now()
+        intent_id = intent_id or f"intent-{uuid4().hex}"
+        now = created_at or _utc_now()
         normalized_dedupe = _bounded_text(dedupe_key or "", max_length=500) or None
         values = (
             intent_id,
@@ -995,6 +1344,7 @@ class RuntimeStateStore:
         assert record is not None
         return record
 
+    @_serialized
     def issue_checkpoint_continuation(
         self,
         scope: RuntimeScope,
@@ -1088,30 +1438,11 @@ class RuntimeStateStore:
             return _work_intent_from_row(created)
 
     def get_work_intent(self, intent_id: str) -> dict[str, object] | None:
-        with self._lock:
+        with self._reading() as connection:
             self._require_open()
-            row = self._connection.execute(
+            row = connection.execute(
                 "SELECT * FROM work_intents WHERE intent_id = ?",
                 (intent_id,),
-            ).fetchone()
-        return None if row is None else _work_intent_from_row(row)
-
-    def get_live_work_intent(
-        self,
-        scope: RuntimeScope,
-        dedupe_key: str,
-    ) -> dict[str, object] | None:
-        with self._lock:
-            self._require_open()
-            row = self._connection.execute(
-                """
-                SELECT * FROM work_intents
-                WHERE scope_key = ? AND dedupe_key = ?
-                  AND state IN ('queued', 'leased')
-                ORDER BY created_at ASC
-                LIMIT 1
-                """,
-                (scope.key, dedupe_key),
             ).fetchone()
         return None if row is None else _work_intent_from_row(row)
 
@@ -1120,9 +1451,9 @@ class RuntimeStateStore:
         scope: RuntimeScope,
         dedupe_key: str,
     ) -> dict[str, object] | None:
-        with self._lock:
+        with self._reading() as connection:
             self._require_open()
-            row = self._connection.execute(
+            row = connection.execute(
                 """
                 SELECT * FROM work_intents
                 WHERE scope_key = ? AND dedupe_key = ?
@@ -1133,34 +1464,7 @@ class RuntimeStateStore:
             ).fetchone()
         return None if row is None else _work_intent_from_row(row)
 
-    def list_queued_work_intents(
-        self,
-        scope: RuntimeScope,
-        *,
-        kind: str | None = None,
-    ) -> list[dict[str, object]]:
-        with self._lock:
-            self._require_open()
-            if kind is None:
-                rows = self._connection.execute(
-                    """
-                    SELECT * FROM work_intents
-                    WHERE scope_key = ? AND state = 'queued'
-                    ORDER BY priority DESC, created_at ASC, intent_id ASC
-                    """,
-                    (scope.key,),
-                ).fetchall()
-            else:
-                rows = self._connection.execute(
-                    """
-                    SELECT * FROM work_intents
-                    WHERE scope_key = ? AND state = 'queued' AND kind = ?
-                    ORDER BY priority DESC, created_at ASC, intent_id ASC
-                    """,
-                    (scope.key, kind),
-                ).fetchall()
-        return [_work_intent_from_row(row) for row in rows]
-
+    @_serialized
     def lease_next_work_intent(
         self,
         scope: RuntimeScope,
@@ -1192,7 +1496,7 @@ class RuntimeStateStore:
                     SELECT * FROM work_intents
                     WHERE scope_key = ? AND state = 'queued' AND available_at <= ?
                       AND (? IS NULL OR kind = ?)
-                    ORDER BY priority DESC, created_at ASC, intent_id ASC
+                    ORDER BY priority DESC, created_at ASC, rowid ASC
                     LIMIT 1
                     """,
                     (scope.key, now, kind, kind),
@@ -1229,6 +1533,7 @@ class RuntimeStateStore:
         assert leased is not None
         return _work_intent_from_row(leased)
 
+    @_serialized
     def bind_work_intent_admission(
         self, scope: RuntimeScope, *, intent_id: str, expected_revision: int,
         lease_owner: str, checkpoint_id: str | None, evidence_cursor: int,
@@ -1266,6 +1571,7 @@ class RuntimeStateStore:
         assert bound is not None
         return _work_intent_from_row(bound)
 
+    @_serialized
     def reserve_recovery_attempt(
         self, scope: RuntimeScope, *, intent_id: str, expected_revision: int,
         lease_owner: str, max_attempts: int,
@@ -1296,6 +1602,7 @@ class RuntimeStateStore:
             ).fetchone()
         return _work_intent_from_row(updated)
 
+    @_serialized
     def confirm_recovery(
         self, scope: RuntimeScope, *, intent_id: str, expected_revision: int, lease_owner: str,
     ) -> dict[str, object]:
@@ -1312,6 +1619,7 @@ class RuntimeStateStore:
             ).fetchone()
         return _work_intent_from_row(updated)
 
+    @_serialized
     def reconcile_recovery(
         self, scope: RuntimeScope, *, intent_id: str, expected_revision: int,
         lease_owner: str, state: BodyState,
@@ -1370,6 +1678,64 @@ class RuntimeStateStore:
                 (row["intent_id"], orphan["intent_id"], row["scope_key"]),
             )
 
+    @_serialized
+    def set_work_intent_lease(
+        self, scope: RuntimeScope, *, intent_id: str, expected_revision: int, state: str,
+        lease_owner: str | None, lease_expires_at: str | None, leased_at: str | None,
+        attempt_count: int,
+    ) -> None:
+        """The durable copy of one lease or expired-lease requeue its queue decided in memory."""
+        if state not in {"queued", "leased"}:
+            raise ValueError(f"invalid lease state: {state}")
+        with self._lock, self._connection:
+            self._require_open()
+            cursor = self._connection.execute(
+                """UPDATE work_intents SET state = ?, revision = revision + 1, lease_owner = ?,
+                       lease_expires_at = ?, leased_at = ?, attempt_count = ?
+                   WHERE intent_id = ? AND scope_key = ? AND revision = ?
+                     AND state IN ('queued', 'leased')""",
+                (state, lease_owner, lease_expires_at, leased_at, int(attempt_count),
+                 intent_id, scope.key, int(expected_revision)),
+            )
+            if cursor.rowcount != 1:
+                raise RuntimeStateConflict(f"work intent lease revision conflict: {intent_id}")
+
+    def list_live_work_intents(self, scope: RuntimeScope) -> list[dict[str, object]]:
+        with self._reading() as connection:
+            self._require_open()
+            rows = connection.execute(
+                """SELECT * FROM work_intents WHERE scope_key = ? AND state IN ('queued', 'leased')
+                   ORDER BY priority DESC, created_at ASC, rowid ASC""",
+                (scope.key,),
+            ).fetchall()
+        return [_work_intent_from_row(row) for row in rows]
+
+    def work_intent_ids(self, scope: RuntimeScope, *, kind: str, task_id: str) -> set[str]:
+        with self._reading() as connection:
+            self._require_open()
+            rows = connection.execute(
+                "SELECT intent_id FROM work_intents WHERE scope_key = ? AND kind = ? AND task_id = ?",
+                (scope.key, kind, task_id),
+            ).fetchall()
+        return {str(row[0]) for row in rows}
+
+    @_serialized
+    def renew_work_intent_lease(
+        self, scope: RuntimeScope, *, intent_id: str, expected_revision: int,
+        lease_owner: str, lease_seconds: float = 60.0, lease_expires_at: str | None = None,
+    ) -> None:
+        with self._lock, self._connection:
+            self._require_open()
+            cursor = self._connection.execute(
+                """UPDATE work_intents SET lease_expires_at = ?
+                   WHERE intent_id = ? AND scope_key = ? AND revision = ?
+                     AND state = 'leased' AND lease_owner = ?""",
+                (lease_expires_at or _utc_after(lease_seconds), intent_id, scope.key, int(expected_revision), lease_owner),
+            )
+            if cursor.rowcount != 1:
+                raise RuntimeStateConflict("work intent lease renewal lost its owner")
+
+    @_serialized
     def finish_work_intent(
         self,
         intent_id: str,
@@ -1412,6 +1778,7 @@ class RuntimeStateStore:
         assert record is not None
         return record
 
+    @_serialized
     def supersede_queued_work_intents(
         self,
         scope: RuntimeScope,
@@ -1443,36 +1810,7 @@ class RuntimeStateStore:
             )
         return int(cursor.rowcount)
 
-    def queued_work_intent_count(self, scope: RuntimeScope) -> int:
-        with self._lock:
-            self._require_open()
-            row = self._connection.execute(
-                """
-                SELECT COUNT(*) AS count FROM work_intents
-                WHERE scope_key = ? AND state = 'queued'
-                """,
-                (scope.key,),
-            ).fetchone()
-        return int(row["count"] if row is not None else 0)
-
-    def work_intent_count(
-        self,
-        scope: RuntimeScope,
-        *,
-        kind: str,
-        task_id: str,
-    ) -> int:
-        with self._lock:
-            self._require_open()
-            row = self._connection.execute(
-                """
-                SELECT COUNT(*) AS count FROM work_intents
-                WHERE scope_key = ? AND kind = ? AND task_id = ?
-                """,
-                (scope.key, kind, task_id),
-            ).fetchone()
-        return int(row["count"] if row is not None else 0)
-
+    @_serialized
     def abandon_leased_work_intents(
         self,
         scope: RuntimeScope,
@@ -1517,9 +1855,9 @@ class RuntimeStateStore:
         return [_work_intent_from_row(row) for row in rows]
 
     def get_event_cursor(self, scope: RuntimeScope) -> tuple[int, int, str | None] | None:
-        with self._lock:
+        with self._reading() as connection:
             self._require_open()
-            row = self._connection.execute(
+            row = connection.execute(
                 "SELECT last_seq, last_chat_seq, event_epoch FROM event_cursors WHERE scope_key = ?",
                 (scope.key,),
             ).fetchone()
@@ -1529,6 +1867,7 @@ class RuntimeStateStore:
             None if row["event_epoch"] is None else str(row["event_epoch"])
         )
 
+    @_serialized
     def set_event_cursor(
         self,
         scope: RuntimeScope,
@@ -1561,6 +1900,7 @@ class RuntimeStateStore:
                 ),
             )
 
+    @_serialized
     def replace_conversation_archive(
         self,
         scope: RuntimeScope,
@@ -1601,9 +1941,9 @@ class RuntimeStateStore:
         return revision
 
     def get_conversation_archive(self, scope: RuntimeScope) -> dict[str, object] | None:
-        with self._lock:
+        with self._reading() as connection:
             self._require_open()
-            row = self._connection.execute(
+            row = connection.execute(
                 "SELECT * FROM conversation_archives WHERE scope_key = ?",
                 (scope.key,),
             ).fetchone()
@@ -1622,6 +1962,7 @@ class RuntimeStateStore:
             "updated_at": str(row["updated_at"]),
         }
 
+    @_serialized
     def clear_conversation_archive(self, scope: RuntimeScope) -> None:
         with self._lock, self._connection:
             self._require_open()
@@ -1639,7 +1980,11 @@ class RuntimeStateStore:
         result: dict[str, object],
         complete: bool | None,
         placement_edits: Sequence[PlacementEdit] = (),
+        defer_placements: bool = False,
     ) -> dict[str, object]:
+        """defer_placements: the caller needs the handle only, not how many
+        placement rows changed, so the placement edits commit on the writer
+        thread like a plain observation (placements_applied is None)."""
         self.register_scope(scope)
         observation_id = f"observation-{uuid4().hex}"
         handle = f"observation:{observation_id}"
@@ -1647,37 +1992,115 @@ class RuntimeStateStore:
         encoded = _json_dump(result)
         success = bool(result.get("success"))
         reason = _bounded_text(result.get("reason") or "", max_length=512)
-        with self._lock, self._connection:
-            self._require_open()
-            self._connection.execute(
-                """
-                INSERT INTO tool_observations (
-                    observation_id, scope_key, handle, tool_name, tool_call_id,
-                    success, reason, complete, payload_bytes, result_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    observation_id,
-                    scope.key,
-                    handle,
-                    _required_text("tool_name", tool_name, max_length=128),
-                    _required_text("tool_call_id", tool_call_id, max_length=256),
-                    int(success),
-                    reason,
-                    None if complete is None else int(complete),
-                    len(encoded.encode("utf-8")),
-                    encoded,
-                    now,
-                ),
-            )
-            placements_applied = sum(
-                self._apply_placement_edit(scope, edit, handle=handle, now=now)
-                for edit in placement_edits
-            )
+        payload_bytes = len(encoded.encode("utf-8"))
+        summary = {
+            "observation_id": observation_id,
+            "scope_key": scope.key,
+            "handle": handle,
+            "tool_name": tool_name,
+            "tool_call_id": tool_call_id,
+            "success": success,
+            "reason": reason,
+            "complete": complete,
+            "payload_bytes": payload_bytes,
+            "result": result,
+            "created_at": now,
+        }
+        # Its row as get_tool_observation reads it, until the writer has committed it.
+        self._obs_cache[handle] = ({**{k: v for k, v in summary.items() if k not in ("tool_name", "result")},
+                                    "tool": tool_name}, encoded)
+        if len(self._obs_cache) > 256:
+            self._obs_cache.pop(next(iter(self._obs_cache)))
+        args = (scope, observation_id, handle, tool_name, tool_call_id, success, reason, complete, encoded, now)
+        if not placement_edits:
+            self._defer(self._write_tool_observation, *args)
+            return {**summary, "placements_applied": 0}
+        if defer_placements:
+            self._defer(self._write_observed_placements, args, tuple(placement_edits))
+            return {**summary, "placements_applied": None}
+        placements_applied = self._write_tool_observation(*args, placement_edits)
         record = self.get_tool_observation(scope, handle)
         assert record is not None
         record["placements_applied"] = placements_applied
         return record
+
+    @_serialized
+    def _write_tool_observation(
+        self,
+        scope: RuntimeScope,
+        observation_id: str,
+        handle: str,
+        tool_name: str,
+        tool_call_id: str,
+        success: bool,
+        reason: str,
+        complete: bool | None,
+        encoded: str,
+        now: str,
+        placement_edits: Sequence[PlacementEdit] = (),
+    ) -> int:
+        with self._lock, self._connection:
+            self._require_open()
+            self._insert_tool_observation(
+                self._connection, scope, observation_id, handle, tool_name, tool_call_id,
+                success, reason, complete, encoded, now,
+            )
+            return sum(
+                self._apply_placement_edit(scope, edit, handle=handle, now=now)
+                for edit in placement_edits
+            )
+
+    def _write_observed_placements(self, args: tuple, placement_edits: tuple[PlacementEdit, ...]) -> None:
+        try:
+            self._write_tool_observation(*args, placement_edits)
+        except Exception:
+            # The blocks are placed whether or not their ledger rows were
+            # written: keep the observation and say its record failed.
+            *head, encoded, now = args
+            result = json.loads(encoded)
+            if isinstance(result.get("metrics"), dict):
+                result["metrics"]["provenance_persistence"] = "failed"
+            encoded = _json_dump(result)
+            self._write_tool_observation(*head, encoded, now)
+            handle = head[2]
+            if (cached := self._obs_cache.get(handle)) is not None:
+                self._obs_cache[handle] = (cached[0], encoded)
+
+    @staticmethod
+    def _insert_tool_observation(
+        connection: sqlite3.Connection,
+        scope: RuntimeScope,
+        observation_id: str,
+        handle: str,
+        tool_name: str,
+        tool_call_id: str,
+        success: bool,
+        reason: str,
+        complete: bool | None,
+        encoded: str,
+        now: str,
+    ) -> None:
+        connection.execute(
+            """
+            INSERT INTO tool_observations (
+                observation_id, scope_key, handle, tool_name, tool_call_id,
+                success, reason, complete, payload_bytes, result_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                observation_id,
+                scope.key,
+                handle,
+                _required_text("tool_name", tool_name, max_length=128),
+                _required_text("tool_call_id", tool_call_id, max_length=256),
+                int(success),
+                reason,
+                None if complete is None else int(complete),
+                len(encoded.encode("utf-8")),
+                encoded,
+                now,
+            ),
+        )
 
     def _apply_placement_edit(
         self, scope: RuntimeScope, edit: PlacementEdit, *, handle: str, now: str
@@ -1740,12 +2163,12 @@ class RuntimeStateStore:
     def list_bot_placements(
         self, scope: RuntimeScope, *, states: Sequence[str] = ("confirmed",)
     ) -> list[dict[str, object]]:
-        with self._lock:
+        with self._reading() as connection:
             self._require_open()
             if not states:
                 return []
             placeholders = ", ".join("?" for _ in states)
-            rows = self._connection.execute(
+            rows = connection.execute(
                 f"""
                 SELECT dimension, x, y, z, block_type, purpose, record_state,
                        source_action_id, revision, placement_observation,
@@ -1772,13 +2195,9 @@ class RuntimeStateStore:
             for row in rows
         ]
 
-    def create_progress_epoch(
-        self,
-        scope: RuntimeScope,
-        *,
-        record: dict[str, object],
-    ) -> dict[str, object]:
-        self.register_scope(scope)
+    def _progress_epoch_row(self, scope: RuntimeScope, record: dict[str, object]) -> dict[str, object]:
+        """The validated row of one epoch record, shaped as a stored one reads
+        back (_progress_epoch_from_row) but without cursor and novel keys."""
         epoch_id = _required_text("epoch_id", record.get("epoch_id"), max_length=256)
         run_id = _required_text("run_id", record.get("run_id"), max_length=256)
         model_turn = int(record.get("model_turn") or 0)
@@ -1803,84 +2222,147 @@ class RuntimeStateStore:
             max_items=256,
             max_length=512,
         )
-        now = _utc_now()
-        values = (
-            epoch_id,
-            scope.key,
-            run_id,
-            model_turn,
-            _json_dump(members),
-            _bounded_text(record.get("pre_body_fingerprint") or "", max_length=2000) or None,
-            _bounded_text(record.get("post_body_fingerprint") or "", max_length=2000) or None,
-            _json_dump(evidence_refs),
-            _json_dump(epistemic_keys),
-            _json_dump([]),
-            int(bool(record.get("material_changed"))),
-            int(bool(record.get("progress_aborted"))),
-            (ProgressStopReason(record.get("progress_stop_reason") or "unknown").value
-             if record.get("progress_aborted") else None),
-            _bounded_text(record.get("budget_checkpoint_id") or "", max_length=256) or None,
-            None if commit_input is None else _json_dump(commit_input),
-            now,
-        )
-        try:
-            with self._lock, self._connection:
-                self._require_open()
-                insert = self._connection.execute(
+        aborted = bool(record.get("progress_aborted"))
+        # Round-tripped through JSON as the database would, so a staged row
+        # reads back exactly as its committed copy will.
+        return json.loads(_json_dump({
+            "epoch_id": epoch_id,
+            "scope_key": scope.key,
+            "run_id": run_id,
+            "model_turn": model_turn,
+            "members": members,
+            "pre_body_fingerprint": _bounded_text(record.get("pre_body_fingerprint") or "", max_length=2000) or None,
+            "post_body_fingerprint": _bounded_text(record.get("post_body_fingerprint") or "", max_length=2000) or None,
+            "evidence_refs": list(evidence_refs),
+            "epistemic_keys": list(epistemic_keys),
+            "material_changed": bool(record.get("material_changed")),
+            "progress_aborted": aborted,
+            "progress_stop_reason": (ProgressStopReason(record.get("progress_stop_reason") or "unknown").value
+                                     if aborted else None),
+            "budget_checkpoint_id": _bounded_text(record.get("budget_checkpoint_id") or "", max_length=256) or None,
+            "commit_input": commit_input,
+            "settled_at": _utc_now(),
+        }))
+
+    def _next_progress_epoch_cursor(self) -> int:
+        """Cursors are handed out here, on whichever thread stages or creates
+        an epoch, so a staged epoch knows its cursor before its row is written."""
+        if self._epoch_cursors is None:
+            with self._reading() as connection:
+                last = connection.execute("SELECT COALESCE(MAX(cursor), 0) FROM progress_epochs").fetchone()[0]
+                sequence = connection.execute(
+                    "SELECT seq FROM sqlite_sequence WHERE name = 'progress_epochs'").fetchone()
+            start = max(int(last or 0), int(sequence[0]) if sequence else 0) + 1
+            # Two first callers at once both start here; the later assignment wins and
+            # both counters begin past every committed row, so only a staged pair could
+            # share a cursor, and their insert fails loudly (UNIQUE) rather than silently.
+            self._epoch_cursors = itertools.count(start)
+        return next(self._epoch_cursors)
+
+    def _known_evidence_keys(self, scope: RuntimeScope) -> set[str]:
+        known = self._evidence_keys.get(scope.key)
+        if known is None:
+            with self._reading() as connection:
+                known = {str(row[0]) for row in connection.execute(
+                    "SELECT evidence_key FROM progress_evidence WHERE scope_key = ?", (scope.key,))}
+            known = self._evidence_keys.setdefault(scope.key, known)
+        return known
+
+    def _insert_progress_epoch(self, scope: RuntimeScope, row: dict[str, object]) -> list[str]:
+        """Write one epoch row and its evidence in one transaction; the novel
+        keys are the row's own when it carries them (staged), else the ones
+        this write finds first seen."""
+        epistemic_keys = list(row["epistemic_keys"])
+        evidence_refs = list(row["evidence_refs"])
+        commit_input = row["commit_input"]
+        with self._lock, self._connection:
+            self._require_open()
+            self._connection.execute(
+                """
+                INSERT INTO progress_epochs (
+                    cursor, epoch_id, scope_key, run_id, model_turn, members_json,
+                    pre_body_fingerprint, post_body_fingerprint,
+                    evidence_refs_json, epistemic_keys_json, novel_epistemic_keys_json,
+                    material_changed, progress_aborted, progress_stop_reason, budget_checkpoint_id,
+                    commit_input_json, settled_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    int(row["cursor"]), row["epoch_id"], scope.key, row["run_id"], row["model_turn"],
+                    _json_dump(row["members"]), row["pre_body_fingerprint"], row["post_body_fingerprint"],
+                    _json_dump(evidence_refs), _json_dump(epistemic_keys), _json_dump([]),
+                    int(bool(row["material_changed"])), int(bool(row["progress_aborted"])),
+                    row["progress_stop_reason"], row["budget_checkpoint_id"],
+                    None if commit_input is None else _json_dump(commit_input), row["settled_at"],
+                ),
+            )
+            epoch_cursor = int(row["cursor"])
+            novel_keys: list[str] = []
+            for evidence_key in epistemic_keys:
+                evidence_insert = self._connection.execute(
                     """
-                    INSERT INTO progress_epochs (
-                        epoch_id, scope_key, run_id, model_turn, members_json,
-                        pre_body_fingerprint, post_body_fingerprint,
-                        evidence_refs_json, epistemic_keys_json, novel_epistemic_keys_json,
-                        material_changed, progress_aborted, progress_stop_reason, budget_checkpoint_id,
-                        commit_input_json, settled_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT OR IGNORE INTO progress_evidence (
+                        scope_key, evidence_key, first_epoch_cursor,
+                        last_epoch_cursor, seen_count, last_observation_handle
+                    ) VALUES (?, ?, ?, ?, 1, ?)
                     """,
-                    values,
+                    (
+                        scope.key,
+                        evidence_key,
+                        epoch_cursor,
+                        epoch_cursor,
+                        evidence_refs[-1] if evidence_refs else None,
+                    ),
                 )
-                epoch_cursor = int(insert.lastrowid)
-                novel_keys: list[str] = []
-                for evidence_key in epistemic_keys:
-                    evidence_insert = self._connection.execute(
-                        """
-                        INSERT OR IGNORE INTO progress_evidence (
-                            scope_key, evidence_key, first_epoch_cursor,
-                            last_epoch_cursor, seen_count, last_observation_handle
-                        ) VALUES (?, ?, ?, ?, 1, ?)
-                        """,
-                        (
-                            scope.key,
-                            evidence_key,
-                            epoch_cursor,
-                            epoch_cursor,
-                            evidence_refs[-1] if evidence_refs else None,
-                        ),
-                    )
-                    if evidence_insert.rowcount == 1:
-                        novel_keys.append(evidence_key)
-                        continue
-                    self._connection.execute(
-                        """
-                        UPDATE progress_evidence
-                        SET last_epoch_cursor = ?, seen_count = seen_count + 1,
-                            last_observation_handle = COALESCE(?, last_observation_handle)
-                        WHERE scope_key = ? AND evidence_key = ?
-                        """,
-                        (
-                            epoch_cursor,
-                            evidence_refs[-1] if evidence_refs else None,
-                            scope.key,
-                            evidence_key,
-                        ),
-                    )
+                if evidence_insert.rowcount == 1:
+                    novel_keys.append(evidence_key)
+                    continue
                 self._connection.execute(
                     """
-                    UPDATE progress_epochs
-                    SET novel_epistemic_keys_json = ?
-                    WHERE cursor = ?
+                    UPDATE progress_evidence
+                    SET last_epoch_cursor = ?, seen_count = seen_count + 1,
+                        last_observation_handle = COALESCE(?, last_observation_handle)
+                    WHERE scope_key = ? AND evidence_key = ?
                     """,
-                    (_json_dump(novel_keys), epoch_cursor),
+                    (
+                        epoch_cursor,
+                        evidence_refs[-1] if evidence_refs else None,
+                        scope.key,
+                        evidence_key,
+                    ),
                 )
+            novel = row.get("novel_epistemic_keys")
+            novel_keys = list(novel) if isinstance(novel, list) else novel_keys
+            self._connection.execute(
+                """
+                UPDATE progress_epochs
+                SET novel_epistemic_keys_json = ?
+                WHERE cursor = ?
+                """,
+                (_json_dump(novel_keys), epoch_cursor),
+            )
+        known = self._evidence_keys.get(scope.key)
+        if known is not None:
+            known.update(epistemic_keys)
+        return novel_keys
+
+    @_serialized
+    def create_progress_epoch(
+        self,
+        scope: RuntimeScope,
+        *,
+        record: dict[str, object],
+    ) -> dict[str, object]:
+        """Write one epoch and wait for it (stage_progress_epoch does not wait)."""
+        self.register_scope(scope)
+        row = self._progress_epoch_row(scope, record)
+        epoch_id = str(row["epoch_id"])
+        staged = self._staged_epochs.get(epoch_id)
+        if staged is not None and staged["scope_key"] == scope.key:
+            return copy.deepcopy(staged)
+        row["cursor"] = self._next_progress_epoch_cursor()
+        try:
+            self._insert_progress_epoch(scope, row)
         except sqlite3.IntegrityError as exc:
             existing = self.get_progress_epoch(scope, epoch_id)
             if existing is None:
@@ -1890,14 +2372,116 @@ class RuntimeStateStore:
         assert created is not None
         return created
 
+    def stage_progress_epoch(
+        self,
+        scope: RuntimeScope,
+        *,
+        record: dict[str, object],
+        on_failed: Callable[[str, BaseException], None] | None = None,
+    ) -> dict[str, object]:
+        """create_progress_epoch without waiting for the writer thread.
+
+        The row is validated, given its cursor and its first-seen evidence keys
+        here, held in memory until the writer commits it (every read of
+        progress epochs answers from it first) and queued in order with the
+        other writes. A write that fails calls on_failed(epoch_id, error) on
+        the writer thread: the caller learns it at its next epoch.
+        """
+        if self._writer is None:
+            return self.create_progress_epoch(scope, record=record)
+        self.register_scope(scope)
+        row = self._progress_epoch_row(scope, record)
+        epoch_id = str(row["epoch_id"])
+        existing = self.get_progress_epoch(scope, epoch_id)
+        if existing is not None:
+            return existing
+        known = self._known_evidence_keys(scope)
+        row["novel_epistemic_keys"] = [key for key in row["epistemic_keys"] if key not in known]
+        known.update(row["epistemic_keys"])
+        row["cursor"] = self._next_progress_epoch_cursor()
+        self._staged_epochs[epoch_id] = row
+        self._defer(self._commit_staged_progress_epoch, scope, row, on_failed)
+        return copy.deepcopy(row)
+
+    def _commit_staged_progress_epoch(
+        self, scope: RuntimeScope, row: dict[str, object],
+        on_failed: Callable[[str, BaseException], None] | None,
+    ) -> None:
+        try:
+            self._insert_progress_epoch(scope, row)
+        except Exception as exc:
+            if on_failed is not None:
+                on_failed(str(row["epoch_id"]), exc)
+            raise
+        finally:
+            self._unstage_progress_epoch(row)
+
+    def _unstage_progress_epoch(self, row: dict[str, object]) -> None:
+        # A later overlay (defer_progress_epoch_abort) replaced the row: that
+        # write unstages it once its own update is committed.
+        with self._read_lock:
+            if self._staged_epochs.get(str(row["epoch_id"])) is row:
+                del self._staged_epochs[str(row["epoch_id"])]
+
+    def defer_progress_epoch_abort(
+        self,
+        scope: RuntimeScope,
+        epoch_id: str,
+        *,
+        stop_reason: ProgressStopReason = ProgressStopReason.UNKNOWN,
+        on_failed: Callable[[str, BaseException], None] | None = None,
+    ) -> None:
+        """mark_progress_epoch_aborted without waiting: reads see the stop at
+        once, the update is queued behind the epoch's own row."""
+        if self._writer is None:
+            self.mark_progress_epoch_aborted(scope, epoch_id, stop_reason=stop_reason)
+            return
+        reason = ProgressStopReason(stop_reason).value
+        overlay: dict[str, object] | None = None
+        with self._read_lock:
+            staged = self._staged_epochs.get(str(epoch_id))
+            if staged is not None:
+                overlay = {**staged, "progress_aborted": True,
+                           "progress_stop_reason": staged["progress_stop_reason"] or reason}
+                self._staged_epochs[str(epoch_id)] = overlay
+        self._defer(self._commit_progress_epoch_abort, scope, str(epoch_id), reason, overlay, on_failed)
+
+    def _commit_progress_epoch_abort(
+        self, scope: RuntimeScope, epoch_id: str, reason: str, overlay: dict[str, object] | None,
+        on_failed: Callable[[str, BaseException], None] | None,
+    ) -> None:
+        try:
+            self.mark_progress_epoch_aborted(scope, epoch_id, stop_reason=ProgressStopReason(reason))
+        except Exception as exc:
+            if on_failed is not None:
+                on_failed(epoch_id, exc)
+            raise
+        finally:
+            if overlay is not None:
+                self._unstage_progress_epoch(overlay)
+
+    def _staged_progress_epochs(self, scope: RuntimeScope) -> list[dict[str, object]]:
+        """Staged rows of the scope, copied; taken before a database read so a
+        row committed in between is found in one or the other."""
+        return [copy.deepcopy(row) for row in list(self._staged_epochs.values()) if row["scope_key"] == scope.key]
+
+    @staticmethod
+    def _with_staged(stored: list[dict[str, object]], staged: list[dict[str, object]]) -> list[dict[str, object]]:
+        by_id = {str(row["epoch_id"]): row for row in stored}
+        by_id.update({str(row["epoch_id"]): row for row in staged})
+        return sorted(by_id.values(), key=lambda row: int(row["cursor"]))
+
     def get_progress_epoch(
         self,
         scope: RuntimeScope,
         epoch_id: str,
     ) -> dict[str, object] | None:
-        with self._lock:
+        staged = self._staged_epochs.get(str(epoch_id))
+        if staged is not None and staged["scope_key"] == scope.key:
+            return copy.deepcopy(staged)
+        with self._reading() as connection:
             self._require_open()
-            row = self._connection.execute(
+            row = connection.execute(
                 """
                 SELECT * FROM progress_epochs
                 WHERE scope_key = ? AND epoch_id = ?
@@ -1914,27 +2498,31 @@ class RuntimeStateStore:
         limit: int = 100,
     ) -> list[dict[str, object]]:
         bounded_limit = min(max(int(limit), 1), 500)
-        with self._lock:
+        after = max(int(cursor), 0)
+        staged = [row for row in self._staged_progress_epochs(scope) if int(row["cursor"]) > after]
+        with self._reading() as connection:
             self._require_open()
-            rows = self._connection.execute(
+            rows = connection.execute(
                 """
                 SELECT * FROM progress_epochs
                 WHERE scope_key = ? AND cursor > ?
                 ORDER BY cursor ASC
                 LIMIT ?
                 """,
-                (scope.key, max(int(cursor), 0), bounded_limit),
+                (scope.key, after, bounded_limit),
             ).fetchall()
-        return [_progress_epoch_from_row(row) for row in rows]
+        return self._with_staged([_progress_epoch_from_row(row) for row in rows], staged)[:bounded_limit]
 
     def latest_progress_epoch_cursor(self, scope: RuntimeScope) -> int:
-        with self._lock:
+        staged = max((int(row["cursor"]) for row in list(self._staged_epochs.values())
+                      if row["scope_key"] == scope.key), default=0)
+        with self._reading() as connection:
             self._require_open()
-            row = self._connection.execute(
+            row = connection.execute(
                 "SELECT COALESCE(MAX(cursor), 0) AS cursor FROM progress_epochs WHERE scope_key = ?",
                 (scope.key,),
             ).fetchone()
-        return 0 if row is None else int(row["cursor"])
+        return max(staged, 0 if row is None else int(row["cursor"]))
 
     def latest_task_progress_epoch(
         self, scope: RuntimeScope, *, task_id: str,
@@ -1942,9 +2530,14 @@ class RuntimeStateStore:
         task = self.get_task(task_id)
         if task is None or task.scope_key != scope.key:
             raise RuntimeStateConflict("progress recovery requires a task in the current scope")
-        with self._lock:
+        staged = [
+            row for row in self._staged_progress_epochs(scope)
+            if str(row["settled_at"]) >= str(task.created_at)
+            or (isinstance(row["commit_input"], dict) and row["commit_input"].get("task_id") == task_id)
+        ]
+        with self._reading() as connection:
             self._require_open()
-            rows = self._connection.execute(
+            rows = connection.execute(
                 """SELECT * FROM progress_epochs
                    WHERE scope_key = ? AND (settled_at >= ?
                        OR json_extract(commit_input_json, '$.task_id') = ?)
@@ -1952,8 +2545,7 @@ class RuntimeStateStore:
                 (scope.key, task.created_at, task_id),
             ).fetchall()
         latest = None
-        for row in rows:
-            record = _progress_epoch_from_row(row)
+        for record in self._with_staged([_progress_epoch_from_row(row) for row in rows], staged):
             commit = record["commit_input"]
             if not isinstance(commit, dict) or commit.get("task_identity_bound") is not True:
                 raise RuntimeStateError("progress history has no proven task ownership")
@@ -1966,6 +2558,7 @@ class RuntimeStateStore:
                 latest = record
         return latest
 
+    @_serialized
     def mark_progress_epoch_aborted(
         self,
         scope: RuntimeScope,
@@ -1990,126 +2583,17 @@ class RuntimeStateStore:
                     f"progress epoch not found: scope={scope.key} epoch_id={epoch_id}"
                 )
 
-    def progress_epoch_count_after(self, scope: RuntimeScope, *, cursor: int) -> int:
-        with self._lock:
-            self._require_open()
-            row = self._connection.execute(
-                "SELECT COUNT(*) AS count FROM progress_epochs WHERE scope_key = ? AND cursor > ?",
-                (scope.key, max(int(cursor), 0)),
-            ).fetchone()
-        return 0 if row is None else int(row["count"])
-
-    def append_exploration_coverage(
-        self,
-        scope: RuntimeScope,
-        *,
-        dimension: str,
-        query_signature: str,
-        region_x: int,
-        region_z: int,
-        status: str,
-        center: tuple[int, int, int],
-        reason: str,
-        observations: tuple[dict[str, object], ...] = (),
-        negative_evidence: tuple[str, ...] = (),
-        uncertainty: tuple[dict[str, object], ...] = (),
-    ) -> dict[str, object]:
-        dimension_value = _required_text("dimension", dimension, max_length=128)
-        signature_value = _required_text("query_signature", query_signature, max_length=128)
-        status_value = str(status or "").strip()
-        if status_value not in {
-            "covered",
-            "found",
-            "mobility_blocked",
-            "unloaded_boundary",
-        }:
-            raise ValueError(f"invalid exploration coverage status: {status_value!r}")
-        if not isinstance(center, (list, tuple)) or len(center) != 3:
-            raise ValueError("exploration coverage center must contain three coordinates")
-        center_value = [int(value) for value in center]
-        reason_value = _required_text("reason", reason, max_length=1000)
-        observation_values = _validated_json_objects(
-            "observations",
-            observations,
-            max_items=128,
-        )
-        uncertainty_values = _validated_json_objects(
-            "uncertainty",
-            uncertainty,
-            max_items=128,
-        )
-        negative_values = _bounded_text_list(
-            negative_evidence,
-            max_items=64,
-            max_length=256,
-        )
-        self.register_scope(scope)
-        with self._lock, self._connection:
-            self._require_open()
-            inserted = self._connection.execute(
-                """
-                INSERT INTO exploration_coverage (
-                    scope_key, dimension, query_signature, region_x, region_z,
-                    status, center_json, reason, observations_json,
-                    negative_evidence_json, uncertainty_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    scope.key,
-                    dimension_value,
-                    signature_value,
-                    int(region_x),
-                    int(region_z),
-                    status_value,
-                    _json_dump(center_value),
-                    reason_value,
-                    _json_dump(observation_values),
-                    _json_dump(negative_values),
-                    _json_dump(uncertainty_values),
-                    _utc_now(),
-                ),
-            )
-            cursor = int(inserted.lastrowid)
-            row = self._connection.execute(
-                "SELECT * FROM exploration_coverage WHERE cursor = ?",
-                (cursor,),
-            ).fetchone()
-        if row is None:
-            raise RuntimeStateError("exploration coverage insert was not readable")
-        return _exploration_coverage_from_row(row)
-
-    def list_exploration_coverage(
-        self,
-        scope: RuntimeScope,
-        *,
-        dimension: str,
-        query_signature: str | None = None,
-    ) -> list[dict[str, object]]:
-        dimension_value = _required_text("dimension", dimension, max_length=128)
-        signature_value = (
-            _required_text("query_signature", query_signature, max_length=128)
-            if query_signature is not None else None
-        )
-        with self._lock:
-            self._require_open()
-            rows = self._connection.execute(
-                """
-                SELECT * FROM exploration_coverage
-                WHERE scope_key = ? AND dimension = ? AND (? IS NULL OR query_signature = ?)
-                ORDER BY cursor ASC
-                """,
-                (scope.key, dimension_value, signature_value, signature_value),
-            ).fetchall()
-        return [_exploration_coverage_from_row(row) for row in rows]
-
     def get_tool_observation(
         self,
         scope: RuntimeScope,
         handle: str,
     ) -> dict[str, object] | None:
-        with self._lock:
+        cached = self._obs_cache.get(str(handle))
+        if cached is not None and cached[0]["scope_key"] == scope.key:
+            return {**cached[0], "result": json.loads(cached[1])}
+        with self._reading() as connection:
             self._require_open()
-            row = self._connection.execute(
+            row = connection.execute(
                 """
                 SELECT * FROM tool_observations
                 WHERE scope_key = ? AND handle = ?
@@ -2128,6 +2612,7 @@ class RuntimeStateStore:
         start: int = 0,
         limit: int = 10,
     ) -> dict[str, object]:
+        self.flush()
         query_text = _bounded_text(query, max_length=500)
         tool_text = _bounded_text(tool_name, max_length=128)
         reason_text = _bounded_text(reason, max_length=512)
@@ -2146,13 +2631,13 @@ class RuntimeStateStore:
             needle = f"%{query_text}%"
             params.extend((needle, needle, needle))
         where = " AND ".join(clauses)
-        with self._lock:
+        with self._reading() as connection:
             self._require_open()
-            total_row = self._connection.execute(
+            total_row = connection.execute(
                 f"SELECT COUNT(*) AS count FROM tool_observations WHERE {where}",
                 params,
             ).fetchone()
-            rows = self._connection.execute(
+            rows = connection.execute(
                 f"""
                 SELECT * FROM tool_observations
                 WHERE {where}
@@ -2176,6 +2661,7 @@ class RuntimeStateStore:
             "complete": next_start is None,
         }
 
+    @_serialized
     def create_memory(
         self,
         scope: RuntimeScope,
@@ -2247,14 +2733,15 @@ class RuntimeStateStore:
         return record
 
     def get_memory(self, scope: RuntimeScope, memory_id: str) -> MemoryRecord | None:
-        with self._lock:
+        with self._reading() as connection:
             self._require_open()
-            row = self._connection.execute(
+            row = connection.execute(
                 "SELECT * FROM memory_entries WHERE scope_key = ? AND memory_id = ?",
                 (scope.key, str(memory_id)),
             ).fetchone()
         return None if row is None else _memory_from_row(row)
 
+    @_serialized
     def update_memory(
         self,
         scope: RuntimeScope,
@@ -2335,6 +2822,7 @@ class RuntimeStateStore:
         assert record is not None
         return record
 
+    @_serialized
     def delete_memory(
         self,
         scope: RuntimeScope,
@@ -2354,6 +2842,7 @@ class RuntimeStateStore:
         if cursor.rowcount != 1:
             raise MemoryStateConflict(f"memory revision conflict or missing: {memory_id}")
 
+    @_serialized
     def supersede_memory(
         self,
         scope: RuntimeScope,
@@ -2362,7 +2851,7 @@ class RuntimeStateStore:
         superseded_by: str,
         expected_revision: int,
     ) -> MemoryRecord:
-        """Retire a memory by pointing at its replacement (F3 §6.2).
+        """Retire a memory by pointing at its replacement.
 
         Forgetting is a supersession chain, not a silent delete: the retired
         fact stays resolvable so anything that once cited it can still be
@@ -2392,6 +2881,60 @@ class RuntimeStateStore:
         record = self.get_memory(scope, memory_id)
         assert record is not None
         return record
+
+    @_serialized
+    def record_memory_occurrence(
+        self,
+        scope: RuntimeScope,
+        memory_id: str,
+        *,
+        content: str | None = None,
+    ) -> MemoryRecord:
+        """The remembered thing happened again: count it and stamp the time.
+
+        A given content replaces the text (the latest cause); kind, source,
+        place and identity stay. The revision moves, so a stale update_memory
+        from before this occurrence is rejected as usual.
+        """
+        new_content = None
+        if content is not None:
+            new_content = str(content)[:12000].strip()
+            if not new_content:
+                raise ValueError("memory content must not be empty")
+        now = _utc_now()
+        with self._lock, self._connection:
+            self._require_open()
+            cursor = self._connection.execute(
+                """
+                UPDATE memory_entries
+                SET occurrences = COALESCE(occurrences, 1) + 1,
+                    content = COALESCE(?, content),
+                    revision = revision + 1, updated_at = ?
+                WHERE scope_key = ? AND memory_id = ?
+                """,
+                (new_content, now, scope.key, str(memory_id)),
+            )
+        if cursor.rowcount != 1:
+            raise MemoryStateConflict(f"memory not found in scope: {memory_id}")
+        record = self.get_memory(scope, memory_id)
+        assert record is not None
+        return record
+
+    def recent_memories(
+        self, scope: RuntimeScope, *, kinds: tuple[MemoryKind, ...], limit: int,
+    ) -> tuple[list[MemoryRecord], int]:
+        """The Agent's own memories of these kinds, newest first, at most limit, and how many there are: one the
+        Body wrote (evidence_ref body:...) or one superseded by another is not among them."""
+        where = (f"scope_key = ? AND kind IN ({','.join('?' for _ in kinds)}) "
+                 "AND evidence_ref NOT LIKE 'body:%' AND superseded_by IS NULL")
+        params = [scope.key, *(MemoryKind(kind).value for kind in kinds)]
+        with self._reading() as connection:
+            self._require_open()
+            rows = connection.execute(
+                f"SELECT * FROM memory_entries WHERE {where} ORDER BY updated_at DESC, memory_id LIMIT ?",
+                [*params, max(0, int(limit))]).fetchall()
+            total = connection.execute(f"SELECT COUNT(*) FROM memory_entries WHERE {where}", params).fetchone()[0]
+        return [_memory_from_row(row) for row in rows], int(total)
 
     def search_memories(
         self,
@@ -2435,12 +2978,12 @@ class RuntimeStateStore:
         where = " AND ".join(clauses)
         lanes: dict[str, list[MemoryRecord]] = {}
         lane_truncated: dict[str, bool] = {}
-        with self._lock:
+        with self._reading() as connection:
             self._require_open()
             if query_text:
                 terms_query = _memory_terms_query(query_text)
                 if terms_query:
-                    rows = self._connection.execute(
+                    rows = connection.execute(
                         f"""
                         SELECT e.*, bm25(memory_fts_terms, 2.0, 1.0, 3.0) AS rank_score
                         FROM memory_fts_terms
@@ -2455,7 +2998,7 @@ class RuntimeStateStore:
                     lane_truncated["terms"] = len(rows) > candidate_limit
                 trigram_query = _memory_trigram_query(query_text)
                 if trigram_query:
-                    rows = self._connection.execute(
+                    rows = connection.execute(
                         f"""
                         SELECT e.*, bm25(memory_fts_trigrams, 2.0, 1.0, 3.0) AS rank_score
                         FROM memory_fts_trigrams
@@ -2470,7 +3013,7 @@ class RuntimeStateStore:
                     lane_truncated["trigram"] = len(rows) > candidate_limit
                 like_clauses, like_params = _memory_like_query(query_text)
                 if like_clauses:
-                    rows = self._connection.execute(
+                    rows = connection.execute(
                         f"""
                         SELECT e.* FROM memory_entries e
                         WHERE {where} AND ({like_clauses})
@@ -2482,7 +3025,7 @@ class RuntimeStateStore:
                     lanes["substring"] = [_memory_from_row(row) for row in rows[:candidate_limit]]
                     lane_truncated["substring"] = len(rows) > candidate_limit
             else:
-                rows = self._connection.execute(
+                rows = connection.execute(
                     f"""
                     SELECT e.* FROM memory_entries e
                     WHERE {where}
@@ -2524,6 +3067,7 @@ class RuntimeStateStore:
             "lanes": {name: len(records) for name, records in lanes.items()},
         }
 
+    @_serialized
     def create_skill_head(
         self,
         scope: RuntimeScope,
@@ -2599,6 +3143,7 @@ class RuntimeStateStore:
             raise RuntimeStateError("Skill create did not produce a complete record")
         return head, version
 
+    @_serialized
     def update_skill_head(
         self,
         scope: RuntimeScope,
@@ -2673,6 +3218,7 @@ class RuntimeStateStore:
             raise RuntimeStateError("Skill update did not produce a complete record")
         return updated, version
 
+    @_serialized
     def retire_skill_head(
         self,
         scope: RuntimeScope,
@@ -2739,9 +3285,9 @@ class RuntimeStateStore:
         params: list[object] = [scope.server_id, scope.bot_id, str(name)]
         if not include_retired:
             clauses.append("status = 'active'")
-        with self._lock:
+        with self._reading() as connection:
             self._require_open()
-            row = self._connection.execute(
+            row = connection.execute(
                 f"SELECT * FROM skill_heads WHERE {' AND '.join(clauses)}",
                 params,
             ).fetchone()
@@ -2757,9 +3303,9 @@ class RuntimeStateStore:
         params: list[object] = [scope.server_id, scope.bot_id]
         if not include_retired:
             clauses.append("status = 'active'")
-        with self._lock:
+        with self._reading() as connection:
             self._require_open()
-            rows = self._connection.execute(
+            rows = connection.execute(
                 f"""
                 SELECT * FROM skill_heads
                 WHERE {' AND '.join(clauses)}
@@ -2784,14 +3330,15 @@ class RuntimeStateStore:
         if version_digest is not None:
             clauses.append("version_digest = ?")
             params.append(str(version_digest))
-        with self._lock:
+        with self._reading() as connection:
             self._require_open()
-            row = self._connection.execute(
+            row = connection.execute(
                 f"SELECT * FROM skill_versions WHERE {' AND '.join(clauses)} ORDER BY revision DESC LIMIT 1",
                 params,
             ).fetchone()
         return None if row is None else _skill_version_from_row(row)
 
+    @_serialized
     def record_skill_activation(
         self,
         scope: RuntimeScope,
@@ -2819,8 +3366,8 @@ class RuntimeStateStore:
         )
         self.register_scope(scope)
         if clean_task_id is not None:
-            with self._lock:
-                task = self._connection.execute(
+            with self._reading() as connection:
+                task = connection.execute(
                     "SELECT scope_key FROM tasks WHERE task_id = ?",
                     (clean_task_id,),
                 ).fetchone()
@@ -2891,9 +3438,9 @@ class RuntimeStateStore:
         if owner_id is not None:
             clauses.append("owner_id = ?")
             params.append(str(owner_id))
-        with self._lock:
+        with self._reading() as connection:
             self._require_open()
-            rows = self._connection.execute(
+            rows = connection.execute(
                 f"""
                 SELECT * FROM skill_activations
                 WHERE {' AND '.join(clauses)}
@@ -2903,6 +3450,7 @@ class RuntimeStateStore:
             ).fetchall()
         return tuple(_skill_activation_from_row(row) for row in rows)
 
+    @_serialized
     def end_skill_activation_owner(
         self,
         scope: RuntimeScope,
@@ -2923,6 +3471,7 @@ class RuntimeStateStore:
             )
         return int(cursor.rowcount)
 
+    @_serialized
     def end_skill_activations_for_name(
         self,
         scope: RuntimeScope,
@@ -2964,6 +3513,7 @@ class RuntimeStateStore:
             owner_id=str(task_id),
         )
 
+    @_serialized
     def end_transient_skill_activations(self, scope: RuntimeScope) -> int:
         now = _utc_now()
         with self._lock, self._connection:
@@ -2978,6 +3528,7 @@ class RuntimeStateStore:
             )
         return int(cursor.rowcount)
 
+    @_serialized
     def end_terminal_task_skill_activations(self, scope: RuntimeScope) -> int:
         now = _utc_now()
         with self._lock, self._connection:
@@ -2996,14 +3547,15 @@ class RuntimeStateStore:
         return int(cursor.rowcount)
 
     def get_wiki_cache(self, cache_key: str) -> WikiCacheRecord | None:
-        with self._lock:
+        with self._reading() as connection:
             self._require_open()
-            row = self._connection.execute(
+            row = connection.execute(
                 "SELECT * FROM wiki_cache WHERE cache_key = ?",
                 (str(cache_key),),
             ).fetchone()
         return None if row is None else _wiki_cache_from_row(row)
 
+    @_serialized
     def put_wiki_cache(
         self,
         *,
@@ -3062,6 +3614,7 @@ class RuntimeStateStore:
         assert record is not None
         return record
 
+    @_serialized
     def refresh_wiki_cache_expiry(
         self,
         cache_key: str,
@@ -3081,13 +3634,18 @@ class RuntimeStateStore:
         return self.get_wiki_cache(cache_key)
 
     def close(self) -> None:
+        if self._writer is not None and self._writer.is_alive():
+            self._writes.put(None)
+            self._writer.join()
         with self._lock:
             if self._closed:
                 return
             self._closed = True
-            self._checkpoint_stop.set()
             if self._checkpointer is not None:
-                self._checkpointer.join()
+                self._checkpointer.close()
+            if self._reader is not None:
+                with self._read_lock:
+                    self._reader.close()
             # Closing the last connection checkpoints whatever is left.
             self._connection.close()
 
@@ -3099,6 +3657,19 @@ class RuntimeStateStore:
                     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
                     version INTEGER NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS work_records (
+                    scope_key TEXT NOT NULL REFERENCES runtime_scopes(scope_key) ON DELETE CASCADE,
+                    record_id TEXT NOT NULL,
+                    goal_key TEXT NOT NULL,
+                    active INTEGER NOT NULL,
+                    version INTEGER NOT NULL,
+                    terminal_at REAL,
+                    payload TEXT NOT NULL,
+                    PRIMARY KEY (scope_key, record_id)
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS work_records_current ON work_records(scope_key) WHERE active = 1;
+                CREATE INDEX IF NOT EXISTS work_records_history ON work_records(scope_key, goal_key, terminal_at DESC);
 
                 CREATE TABLE IF NOT EXISTS runtime_scopes (
                     scope_key TEXT PRIMARY KEY,
@@ -3354,7 +3925,8 @@ class RuntimeStateStore:
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     evidence_handles_json TEXT NOT NULL DEFAULT '[]',
-                    superseded_by TEXT
+                    superseded_by TEXT,
+                    occurrences INTEGER NOT NULL DEFAULT 1
                 );
 
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_subject
@@ -3490,8 +4062,10 @@ class RuntimeStateStore:
             elif int(row["version"]) < RUNTIME_SCHEMA_VERSION:
                 self._migrate_schema(int(row["version"]))
             self._ensure_current_skill_indexes()
+            self._ensure_memory_occurrences_column()
 
     def _migrate_schema(self, version: int) -> None:
+        self._fg_task_cache.clear()
         current = version
         while current < RUNTIME_SCHEMA_VERSION:
             if current == 1:
@@ -3692,7 +4266,7 @@ class RuntimeStateStore:
                 )
                 current = 15
             elif current == 15:
-                # F3 §6.2: plural evidence handles + supersession chain.
+                # Multiple evidence handles + supersession chain.
                 columns = {
                     str(row["name"])
                     for row in self._connection.execute(
@@ -3792,6 +4366,22 @@ class RuntimeStateStore:
             self._connection.execute(
                 "UPDATE minebot_schema SET version = ? WHERE singleton = 1",
                 (current,),
+            )
+
+    def _ensure_memory_occurrences_column(self) -> None:
+        """Add the occurrence count to a store written before it existed.
+
+        Added in place rather than by a schema version step: the column has a
+        default, so older code still opens the same file, and every older row
+        reads as one occurrence.
+        """
+        columns = {
+            str(row["name"])
+            for row in self._connection.execute("PRAGMA table_info(memory_entries)").fetchall()
+        }
+        if "occurrences" not in columns:
+            self._connection.execute(
+                "ALTER TABLE memory_entries ADD COLUMN occurrences INTEGER NOT NULL DEFAULT 1"
             )
 
     def _ensure_current_skill_indexes(self) -> None:

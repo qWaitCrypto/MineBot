@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from math import ceil
 from typing import Callable, Literal
 
+from minebot.contract.fuel import FUEL_BURN_SECONDS, FUEL_SELECTION_ORDER, select_fuel as _select_fuel
 from minebot.contract.harvest import PICKAXE_BY_TIER, best_owned_pickaxe, required_pickaxe_tier, tier_satisfies
 
 
@@ -64,37 +65,6 @@ PLANK_ITEMS = (
     "warped_planks",
 )
 PLANK_FROM_LOG = dict(zip(PLANK_ITEMS, LOG_ITEMS, strict=True))
-
-# Vanilla furnaces do not burn crimson or warped wood. Crafting keeps it in
-# PLANK_ITEMS and LOG_ITEMS; only the fuel tables below leave it out.
-FUEL_PLANK_ITEMS = tuple(item for item in PLANK_ITEMS if not item.startswith(("crimson_", "warped_")))
-FUEL_LOG_ITEMS = tuple(item for item in LOG_ITEMS if not item.startswith(("crimson_", "warped_")))
-
-FUEL_BURN_SECONDS = {
-    "coal": 80.0,
-    "charcoal": 80.0,
-    "coal_block": 800.0,
-    **{item: 15.0 for item in FUEL_PLANK_ITEMS},
-    "stick": 5.0,
-    "bamboo": 2.5,
-    "dried_kelp_block": 200.0,
-    "blaze_rod": 120.0,
-    **{item: 15.0 for item in FUEL_LOG_ITEMS},
-    "lava_bucket": 1000.0,
-}
-FUEL_SELECTION_ORDER = (
-    "coal",
-    "charcoal",
-    "coal_block",
-    *FUEL_PLANK_ITEMS,
-    "stick",
-    "bamboo",
-    "dried_kelp_block",
-    "blaze_rod",
-    *FUEL_LOG_ITEMS,
-    "lava_bucket",
-)
-
 
 @dataclass(frozen=True)
 class _CollectRoute:
@@ -192,11 +162,7 @@ class _Planner:
 
         variants = self.recipe_lookup(item)
         if not variants:
-            detail: dict[str, object] = {"missing_recipe": item}
-            source = getattr(self.recipe_lookup, "recipe_source", None)
-            if source:
-                detail["recipe_source"] = source
-            return self._error("unplannable", item, count, chain, detail)
+            return self._error("unplannable", item, count, chain, {"missing_recipe": item})
         return self._resolve_craft(item, count, variants, chain)
 
     def _resolve_collect(
@@ -311,7 +277,7 @@ class _Planner:
                 return None
 
         seconds_needed = crafts * SMELT_SECONDS_PER_ITEM
-        fuel = _select_fuel(self.counts, seconds_needed)
+        fuel = _select_fuel(self.counts, seconds_needed, automatic=True)
         if fuel is None:
             planks_needed = ceil(seconds_needed / FUEL_BURN_SECONDS["oak_planks"])
             error = self.resolve("planks", planks_needed, (*chain, item))
@@ -319,7 +285,7 @@ class _Planner:
                 return error
             if self.deferred:
                 return None
-            fuel = _select_fuel(self.counts, seconds_needed)
+            fuel = _select_fuel(self.counts, seconds_needed, automatic=True)
         if fuel is None:
             return self._error(
                 "fuel_unavailable",
@@ -592,17 +558,6 @@ def _strongest_required_tier(block_types: tuple[str, ...]) -> str | None:
         if strongest is None or not tier_satisfies(strongest, required):
             strongest = required
     return strongest
-
-
-def _select_fuel(counts: dict[str, int], seconds_needed: float) -> tuple[str, int] | None:
-    if seconds_needed <= 0:
-        return None
-    for fuel in FUEL_SELECTION_ORDER:
-        seconds_per_item = FUEL_BURN_SECONDS[fuel]
-        fuel_count = ceil(seconds_needed / seconds_per_item)
-        if counts.get(fuel, 0) >= fuel_count:
-            return fuel, max(1, fuel_count)
-    return None
 
 
 def _usable_fuels(counts: dict[str, int]) -> list[dict[str, object]]:

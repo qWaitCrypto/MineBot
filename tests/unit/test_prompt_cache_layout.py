@@ -26,6 +26,52 @@ class CurrentContextItemTests(unittest.TestCase):
         self.assertEqual(item, {"role": "user", "content": "CURRENT_CONTEXT:\nGOAL: mine\n\nSTATE: pos=(1, 2, 3)"})
         self.assertTrue(is_current_context_item(item))
 
+    def test_item_can_be_a_developer_message(self) -> None:
+        item = current_context_item("GOAL: mine", role="developer")
+        self.assertEqual(item, {"role": "developer", "content": "CURRENT_CONTEXT:\nGOAL: mine"})
+        self.assertTrue(is_current_context_item(item))
+        with self.assertRaises(ValueError):
+            current_context_item("GOAL: mine", role="system")
+
+    def test_responses_route_sends_the_live_context_as_a_developer_item(self) -> None:
+        from agents.run_config import CallModelData, ModelInputData
+
+        from minebot.app.config import provider_registry_from_env
+        from minebot.app.runner import AgentRuntime, RuntimeRunContext
+        from minebot.brain.context import AgentContext
+        from minebot.brain.lifecycle import LifecycleController, LifecycleState
+        from minebot.brain.modes import ModeRuntime
+        from minebot.brain.progress import ProgressAuthority
+        from minebot.brain.registry import ToolRegistry
+        from minebot.game.real_client_body import RealClientBody
+        from tests.unit.test_real_client_body import FakeClientIpc
+
+        env = {"MINEBOT_LLM_MODEL": "gpt-6.1-sol", "MINEBOT_LLM_API_KEY": "provider-key"}
+        for kind, role in (("openai_responses", "developer"), ("openai_chat", "user")):
+            provider = provider_registry_from_env({**env, "MINEBOT_LLM_KIND": kind})
+            runtime = AgentRuntime(
+                body=RealClientBody("Bot", FakeClientIpc()), registry=ToolRegistry(),
+                agent_context=AgentContext(system_prompt="sys", goal_text="mine"),
+                lifecycle=LifecycleController(), mode_runtime=ModeRuntime(), authority=ProgressAuthority(),
+                model_provider=provider,
+            )
+            self.addCleanup(runtime.close)
+            self.addCleanup(lambda provider=provider: asyncio.run(provider.aclose()))
+            context = RuntimeRunContext(
+                agent_context=runtime.agent_context, weld_context=runtime.weld_context,
+                profile=runtime.mode_runtime.profile_for(LifecycleState.ACTIVE), runtime=runtime,
+            )
+            wrapper = type("Wrapper", (), {"context": context})()
+            history = [{"role": "user", "content": "mine"}]
+            data = CallModelData(
+                model_data=ModelInputData(input=history, instructions=runtime._instructions(wrapper, runtime.agent)),
+                agent=None, context=context,
+            )
+            request = asyncio.run(runtime._bounded_model_input(data))
+            self.assertEqual(request.input[:-1], history, kind)
+            self.assertEqual(request.input[-1]["role"], role, kind)
+            self.assertTrue(is_current_context_item(request.input[-1]), kind)
+
     def test_nothing_live_means_no_item(self) -> None:
         self.assertIsNone(current_context_item("", ""))
         self.assertFalse(is_current_context_item({"role": "user", "content": "CURRENT_CONTEXT"}))
@@ -52,7 +98,7 @@ class CurrentContextItemTests(unittest.TestCase):
                 return {**super().state(), "entities": [
                     {"type": "ender_dragon", "boss": True, "health": self.health,
                      "max_health": 200, "phase": "circling", "dist2": 48 ** 2},
-                    {"type": "end_crystal", "caged": True, "dist2": 31 ** 2},
+                    {"type": "end_crystal", "in_sight": False, "dist2": 31 ** 2},
                 ] if self.health else []}
 
         ipc = Ipc()
@@ -93,7 +139,7 @@ class CurrentContextItemTests(unittest.TestCase):
         self.assertTrue(is_current_context_item(first.input[-1]))
         self.assertIn("ender_dragon health 200/200", first.input[-1]["content"])
         self.assertIn("ender_dragon health 150/200", second.input[-1]["content"])
-        self.assertIn("end_crystal ×1 (1 caged) nearest 31 blocks", second.input[-1]["content"])
+        self.assertIn("end_crystal ×1 (1 out of sight) nearest 31 blocks", second.input[-1]["content"])
         self.assertNotIn("NOTABLE:", third.input[-1]["content"])
 
 
@@ -120,7 +166,7 @@ class ModelUsageObservationTests(unittest.TestCase):
     def test_panel_folds_sdk_kernel_usage(self) -> None:
         observation = model_usage_observation(
             Usage(requests=1, input_tokens=200, output_tokens=10, total_tokens=210,
-                  input_tokens_details=InputTokensDetails(cached_tokens=150))
+                  input_tokens_details=InputTokensDetails(cached_tokens=150, cache_write_tokens=0))
         )
         records = [{"seq": index, "ts": 100.0 + index, "event": "model_usage", **observation} for index in (1, 2)]
 

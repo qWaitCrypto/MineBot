@@ -80,6 +80,7 @@
           "z": -12,
           "range": 4.5
         },
+        "allow_break": true,
         "timeout_ticks": 2400
       }
     },

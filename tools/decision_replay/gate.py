@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Replay gate for reflex frame changes (ladder-item-consolidation-20261108 §4).
+"""Replay gate for reflex frame changes.
 
 Recorded frames are recompiled from the trace's own compiler inputs with a
 candidate tree; only frames whose request text changed are asked again, old
 and new, and the answers compared with the live one.
 
-    gate.py harvest --run run-6 TRACE --out corpus/run-6.jsonl
+    gate.py harvest --run NAME TRACE --out corpus/NAME.jsonl
     gate.py recompile --tree TREE corpus/*.jsonl --out out/X.jsonl [--annotate]
     gate.py ask out/X.jsonl --out out/X-answers.jsonl [--concurrency 3] [--sample-identical 200]
-    gate.py report out/X.jsonl [out/X-answers.jsonl] [--at run-6:13:30:4]
+    gate.py report out/X.jsonl [out/X-answers.jsonl] [--at NAME:13:30:4]
 
 `--annotate` (baseline pass, same tree as the run) writes back per-frame
 facts the loop had and the compiler input lacks: idle options the loop
@@ -174,7 +174,7 @@ def _stance_time(value: Any) -> float | None:
 
 def simulate_stance(trace: Path, run: str, rows: list[dict[str, Any]], tree: str,
                     moves_end: bool = False) -> Counter:
-    """ladder-item-consolidation §3: the stance in a frame is the one a ladder
+    """The stance in a frame is the one a ladder
     item set by its first successful Body result, or the Agent's update_life
     stance when written later (an item without a stance leaves it as it is); a
     broken stance check, a death or the Agent clearing it ends whichever is
@@ -287,8 +287,161 @@ def simulate_stance(trace: Path, run: str, rows: list[dict[str, Any]], tree: str
     return counts
 
 
+def simulate_same_failure(trace: Path, run: str, rows: list[dict[str, Any]], tree: str) -> Counter:
+    """The same_failure fact a BodyLoop of the candidate tree would carry in
+    each frame, counted from the trace: every action Decision started (a
+    reflex- call) ends in its tool_raw_result. Written as same_failure_sim;
+    the wakes the loop would send to the Agent are counted too."""
+    mods = Modules(tree)
+    from minebot.app.trace_facts import read_trace
+    told: list[dict[str, Any]] = []
+    runtime = SimpleNamespace(trace=SimpleNamespace(emit=lambda *args, **kwargs: None),
+                              decision_client=SimpleNamespace(ask=None, close=None),
+                              agent_context=SimpleNamespace(goal_text=""), agent_thinking=False,
+                              notify_reflex_fact=told.append)
+    loop = mods.body_loop.BodyLoop(runtime)
+    by_id = {row["id"]: row for row in rows}
+    counts: Counter = Counter()
+    latest: dict[str, Any] = {}
+    with trace.open("rb") as stream:
+        for event in read_trace(stream):
+            kind = event.get("event")
+            if kind == "tool_raw_result" and str(event.get("tool_call_id") or "").startswith("reflex-"):
+                result = event.get("raw_result")
+                if isinstance(result, dict):
+                    before = len(told)
+                    loop._note_same_failure((str(event.get("tool")), dict(event.get("arguments") or {})),
+                                            latest, result)
+                    counts["actions"] += 1
+                    counts["failures"] += result.get("success") is False
+                    counts["agent_wakes"] += len(told) - before
+            elif kind == "call_supervision_request":
+                row = by_id.get(f"{run}:{event.get('seq')}")
+                final = final_facts(row) if row is not None else None
+                if final is None:
+                    continue
+                latest = final
+                fact = loop._same_failure_fact(final)
+                row["same_failure_sim"] = None if fact is None else {"fact": fact}
+                counts["frames_said" if fact else "frames_unsaid"] += 1
+    return counts
+
+
+def simulate_switch_gap(trace: Path, run: str, rows: list[dict[str, Any]], tree: str) -> Counter:
+    """The switch_gap_s fact a BodyLoop of the candidate tree would carry in
+    each frame: a switch starts when a running call is stopped for a default
+    action (call_supervision_stop_requested or call_supervision_default_requested
+    on a running call) and ends at the first native progress of another
+    action; the running median of the latest switches is written as
+    switch_gap_sim."""
+    sys.path.insert(0, tree)
+    from minebot.app.trace_facts import read_trace
+    import statistics
+    by_id = {row["id"]: row for row in rows}
+    samples: list[float] = []
+    started: tuple[float, Any] | None = None
+    action: Any = None
+    counts: Counter = Counter()
+    with trace.open("rb") as stream:
+        for event in read_trace(stream):
+            kind = event.get("event")
+            ts = event.get("ts")
+            if kind == "body_progress":
+                native = event.get("action_id")
+                if started is not None and native and native != started[1]:
+                    gap = float(ts) - started[0]
+                    if gap <= 10.0:
+                        samples.append(gap)
+                        counts["switches"] += 1
+                    started = None
+                action = native
+            elif (kind == "call_supervision_stop_requested" and event.get("reason") == "decision_default_tool") or (
+                    kind == "call_supervision_default_requested" and event.get("tool_call_id") != "idle-loop"
+                    and event.get("purpose") != "result_frame"):
+                if started is None:
+                    started = (float(ts), action)
+            elif kind == "call_supervision_request":
+                row = by_id.get(f"{run}:{event.get('seq')}")
+                if row is None:
+                    continue
+                recent = samples[-15:]
+                row["switch_gap_sim"] = {"gap": round(statistics.median(recent), 2)} if recent else None
+                counts["frames_said" if recent else "frames_unsaid"] += 1
+    if samples:
+        counts["median_ms"] = round(statistics.median(samples) * 1000)
+    return counts
+
+
+def simulate_said_failure(trace: Path, run: str, rows: list[dict[str, Any]], tree: str) -> Counter:
+    """How the attempt the live loop withheld ended, for each idle frame the
+    baseline pass annotated with withheld options: the reason of the latest
+    *_option_withheld event and the words of the latest result of a call
+    Decision started with that tool. Written as said_failure_sim."""
+    mods = Modules(tree)
+    from minebot.app.trace_facts import read_trace
+    by_id = {row["id"]: row for row in rows}
+    latest: dict[str, dict[str, Any]] = {}
+    attempt: dict[str, Any] | None = None
+    counts: Counter = Counter()
+    with trace.open("rb") as stream:
+        for event in read_trace(stream):
+            kind = str(event.get("event"))
+            if kind == "tool_raw_result" and str(event.get("tool_call_id") or "").startswith("reflex-"):
+                if isinstance(event.get("raw_result"), dict):
+                    latest[str(event.get("tool"))] = event["raw_result"]
+            elif kind.endswith("_option_withheld"):
+                raw = latest.get(str(event.get("tool"))) or {}
+                failed = raw.get("success") is not True
+                attempt = {"reason": event.get("reason"), "failed": failed,
+                           "words": mods.rq.failure_words(raw) if failed else mods.rq._unchanged_words(raw)}
+                counts["withheld_events"] += 1
+            elif kind == "call_supervision_request":
+                row = by_id.get(f"{run}:{event.get('seq')}")
+                if row is None or row.get("purpose") != "idle_frame":
+                    continue
+                said = attempt if row.get("withheld") and attempt else None
+                row["said_failure_sim"] = said
+                counts["frames_said" if said else "frames_unsaid"] += 1
+    return counts
+
+
+# What the Body field strikes_for reports on Easy (Mobs.blow: half the blow
+# and one more, at most the blow) for kinds that walk up to strike, from their
+# default attack damage with nothing in hand; for traces recorded before the field.
+DEFAULT_BLOW = {"zombie": 3, "husk": 3, "drowned": 3, "zombie_villager": 3, "spider": 2, "cave_spider": 2,
+                "enderman": 7, "warden": 30, "zombified_piglin": 5, "piglin": 5, "piglin_brute": 7, "hoglin": 6,
+                "zoglin": 6, "vindicator": 5, "ravager": 12, "silverfish": 1, "endermite": 2, "wither_skeleton": 4}
+HOSTILE_LISTS = ("nearby_hostiles", "hostiles", "nearby_entities", "entities", "entities_near")
+
+
+def with_strikes_for(facts: dict[str, Any]) -> dict[str, Any]:
+    out = dict(facts)
+    for key in HOSTILE_LISTS:
+        items = out.get(key)
+        if isinstance(items, list):
+            out[key] = [{**item, "strikes_for": min(DEFAULT_BLOW[kind] / 2 + 1, DEFAULT_BLOW[kind])}
+                        if isinstance(item, dict) and "strikes_for" not in item
+                        and (kind := str(item.get("type") or "").removeprefix("minecraft:")) in DEFAULT_BLOW
+                        else item for item in items]
+    return out
+
+
 def overlay(facts: dict[str, Any], row: dict[str, Any], name: str | None) -> dict[str, Any]:
-    """Apply a simulated derivation to a frame's facts (a copy)."""
+    """Apply a simulated derivation to a frame's facts (a copy); several, comma-separated."""
+    if name and "," in name:
+        for part in name.split(","):
+            facts = overlay(facts, row, part)
+        return facts
+    if name == "strikes_for":
+        return with_strikes_for(facts)
+    if name == "switch_gap":
+        if row.get("switch_gap_sim") is None:
+            return facts
+        return {**facts, "switch_gap_s": row["switch_gap_sim"]["gap"]}
+    if name == "same_failure":
+        if row.get("same_failure_sim") is None:
+            return facts
+        return {**facts, "same_failure": row["same_failure_sim"]["fact"]}
     if name != "stance" or row.get("stance_sim") is None:
         return facts
     facts = dict(facts)
@@ -411,7 +564,7 @@ def strip(request: dict[str, Any] | None) -> tuple[dict[str, Any] | None, Any]:
     if request is None:
         return None, None
     request = copy.deepcopy(request)
-    for key in ("_request_chars", "_request_chars_before"):
+    for key in ("_request_chars", "_request_chars_before", "_frame", "_work"):
         request.pop(key, None)
     return request, request.pop("_done", None)
 
@@ -432,8 +585,13 @@ def compile_once(run: RunLoop, row: dict[str, Any], carry: dict[str, Any] | None
                 withheld = [key for key in fresh if key not in (compiler_input.get("options") or {})]
                 if annotate:
                     row["withheld"] = withheld
-            options = {key: text for key, text in fresh.items() if key not in withheld}
-            request = rq.idle_question(facts, options)
+            if lay == "said_failure" and withheld and row.get("said_failure_sim"):
+                # The candidate says how the last try ended in place of withholding it.
+                options = rq.with_failed_try(dict(fresh), withheld, row["said_failure_sim"], facts)
+            else:
+                options = {key: text for key, text in fresh.items() if key not in withheld}
+            request = (rq.idle_question(facts, options) if hasattr(rq, "idle_question")
+                       else run.loop._idle_frame(facts, options).request)
         request, done = strip(request)
         return request, done, "recomputed"
     loop = run.loop
@@ -473,6 +631,10 @@ def compile_once(run: RunLoop, row: dict[str, Any], carry: dict[str, Any] | None
             if decision_context is not None and body is not execution.get("facts"):
                 decision_context = {**decision_context, "body_state": body}
             options = compiler_input.get("options") or {}
+            if lay == "same_failure" and row.get("same_failure_sim") is not None:
+                # Recorded options are not recompiled; the fact's sentence is
+                # laid on the option it names, as the candidate compiler would.
+                options = rq.with_same_failure(dict(options), body)
             source = "recorded"
         request = loop._question(str(row.get("tool_call_id")), tool, params, restored,
                                  idle_s=float(row.get("idle_s") or 0.0), purpose=purpose,
@@ -491,6 +653,21 @@ def recompile_row(run: RunLoop, row: dict[str, Any], annotate: bool,
            "live_choice": row.get("live_choice"), "live_answers": row.get("live_answers"), "status": None,
            "options_source": None, "request": row["request"], "request_new": None, "done_identical": None, "note": ""}
     compiler_input = row.get("compiler_input") or {}
+    if (purpose not in RECOMPILED or not compiler_input) and lay == "same_failure" \
+            and row.get("same_failure_sim") is not None and isinstance(row.get("request"), dict):
+        # A frame not recompiled (a plan's result): the candidate only adds the
+        # fact's sentence to the options it names, so it is laid on the live text.
+        recorded, _ = strip(row["request"])
+        new = copy.deepcopy(recorded)
+        fact = {"same_failure": row["same_failure_sim"]["fact"]}
+        for question in (new.get("questions") or {}).values():
+            if isinstance(question.get("criteria"), dict):
+                question["criteria"] = run.mods.rq.with_same_failure(question["criteria"], fact)
+        out.update(options_source="laid", request=recorded, request_new=new,
+                   status="identical" if dumps(new) == dumps(recorded) else "changed",
+                   overlay=row["same_failure_sim"])
+        out["note"] = "" if out["status"] == "identical" else describe_change(recorded, new)
+        return out
     if purpose not in RECOMPILED or not compiler_input:
         out["status"] = "skipped"
         return out
@@ -519,7 +696,8 @@ def recompile_row(run: RunLoop, row: dict[str, Any], annotate: bool,
         return out
     out["options_source"] = source
     out["request_new"] = request
-    out["overlay"] = row.get("stance_sim") if lay == "stance" else None
+    out["overlay"] = {"stance": row.get("stance_sim"), "same_failure": row.get("same_failure_sim"),
+                      "said_failure": row.get("said_failure_sim")}.get(lay or "")
     out["live_identical"] = dumps(request) == dumps(recorded)
     if reference is None:
         out["status"] = "unreferenced" if base is not None else ("identical" if out["live_identical"] else "changed")
@@ -606,6 +784,25 @@ def recompile(tree: str, corpus: list[Path], out: Path, annotate: bool, base_pat
 
 # --------------------------------------------------------------------- ask
 
+def fresh_choice(rq: Any, raw: Any, request: dict[str, Any], purpose: str,
+                 facts: dict[str, Any] | None = None) -> str:
+    """The choice as the live loop reads it: BodyLoop reads an idle frame with
+    working=False, so a weak "in danger" stands there; work frames drop it.
+    A running frame is read with its facts as CallSupervisor.judge reads it:
+    a close threat, and a Body harmed now whose staying stops the work."""
+    if "act" in request["questions"]:
+        # One flat action question: its answer is taken as asked.
+        answer = ((raw or {}).get("answers") or {}).get("act") or {}
+        choice = answer.get("choice")
+        return choice if choice in request["questions"]["act"]["criteria"] else "unknown"
+    if purpose == "running_frame" and isinstance(facts, dict) and hasattr(rq, "harm_now"):
+        answer = rq.frame_choice(raw, request["questions"], close=rq.close_threat(facts), harmed=rq.harm_now(facts))
+    else:
+        answer = rq.frame_choice(raw, request["questions"], working=purpose != "idle_frame")
+    # A tree from before frame answers carried their branch returns the bare choice.
+    return getattr(answer, "choice", answer)
+
+
 async def ask_rows(rows: list[dict[str, Any]], out: Path, concurrency: int, sample_identical: int,
                    tree: str, seed: int) -> None:
     sys.path.insert(0, tree)
@@ -636,17 +833,20 @@ async def ask_rows(rows: list[dict[str, Any]], out: Path, concurrency: int, samp
             try:
                 answer = await client.ask(row["request"])
                 result["old_raw"] = answer.raw
-                result["old_fresh"] = rq.frame_choice(answer.raw, row["request"]["questions"])
+                result["old_fresh"] = fresh_choice(rq, answer.raw, row["request"], row["purpose"], final_facts(row))
                 if row["status"] == "changed":
                     answer = await client.ask(row["request_new"])
                     result["new_raw"] = answer.raw
-                    result["new"] = rq.frame_choice(answer.raw, row["request_new"]["questions"])
+                    result["new"] = fresh_choice(rq, answer.raw, row["request_new"], row["purpose"], final_facts(row))
             except Exception as exc:
                 result["error"] = f"{type(exc).__name__}: {exc}"[:200]
         stream.write(dumps(result) + "\n")
         stream.flush()
 
-    async with httpx.AsyncClient(trust_env=False, timeout=10) as http:
+    # A hosted scorer takes a bearer key from the file named by the environment, as the live client reads it.
+    key_file = os.environ.get("MINEBOT_DECISION_API_KEY_FILE")
+    headers = {"Authorization": "Bearer " + open(os.path.expanduser(key_file), encoding="utf-8").read().strip()} if key_file else {}
+    async with httpx.AsyncClient(trust_env=False, timeout=10, headers=headers) as http:
         client = DecisionClient(url=URL, timeout_s=10, client=http)
         await asyncio.gather(*(one(client, row) for row in todo))
     stream.close()
@@ -736,9 +936,10 @@ def main() -> None:
     r.add_argument("--out", type=Path, required=True)
     r.add_argument("--annotate", action="store_true")
     r.add_argument("--base", type=Path, default=None, help="the base tree's recompile output to compare with")
-    r.add_argument("--overlay", choices=["stance"], default=None, help="apply a simulated derivation written by simulate")
+    r.add_argument("--overlay", default=None,
+                   help="apply a simulated derivation written by simulate")
     s = sub.add_parser("simulate", help="replay a new fact derivation over the trace and write it on the corpus")
-    s.add_argument("what", choices=["stance"])
+    s.add_argument("what", choices=["stance", "same_failure", "switch_gap", "said_failure"])
     s.add_argument("trace", type=Path)
     s.add_argument("corpus", type=Path)
     s.add_argument("--run", required=True)
@@ -767,7 +968,10 @@ def main() -> None:
         recompile(args.tree, args.corpus, args.out, args.annotate, args.base, args.overlay)
     elif args.command == "simulate":
         rows = read_rows(args.corpus)
-        counts = simulate_stance(args.trace, args.run, rows, args.tree, moves_end=args.moves_end)
+        counts = (simulate_same_failure(args.trace, args.run, rows, args.tree) if args.what == "same_failure"
+                  else simulate_switch_gap(args.trace, args.run, rows, args.tree) if args.what == "switch_gap"
+                  else simulate_said_failure(args.trace, args.run, rows, args.tree) if args.what == "said_failure"
+                  else simulate_stance(args.trace, args.run, rows, args.tree, moves_end=args.moves_end))
         write_rows(args.corpus, rows)
         print(f"{args.run}: " + ", ".join(f"{key} {value}" for key, value in sorted(counts.items())))
     elif args.command == "ask":

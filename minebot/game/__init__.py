@@ -8,18 +8,12 @@ import either transport.
 from minebot.contract import (
     Action,
     BodyState,
-    BotPlacement,
-    BreakContext,
     Event,
-    InteractionContext,
     InventorySlot,
-    LegalityDecision,
     PerceptionResult,
-    PlaceContext,
-    Region,
     Result,
 )
-from minebot.game.governance import GovernancePolicy
+from minebot.game.own_blocks import BotPlacement, OwnBlocks
 
 
 def __getattr__(name: str):
@@ -36,16 +30,11 @@ def __getattr__(name: str):
 __all__ = [
     "Action",
     "BotPlacement",
-    "BreakContext",
     "BodyState",
     "Event",
     "InventorySlot",
-    "GovernancePolicy",
-    "InteractionContext",
-    "LegalityDecision",
-    "PlaceContext",
+    "OwnBlocks",
     "PerceptionResult",
-    "Region",
     "Result",
     "RconClient",
     "ScarpetBody",

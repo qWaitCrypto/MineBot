@@ -1,0 +1,97 @@
+{
+  "source": "Saved station, block IDs only. Layers +Y, rows +Z, columns +X.",
+  "origin": [
+    228,
+    181,
+    1
+  ],
+  "legend": {
+    "A": "minecraft:spruce_log",
+    "B": "minecraft:stone_bricks",
+    "C": "minecraft:air",
+    "D": "minecraft:wall_torch",
+    "E": "minecraft:chest",
+    "F": "minecraft:crafting_table",
+    "G": "minecraft:oak_planks",
+    "H": "minecraft:glass",
+    "I": "minecraft:glowstone"
+  },
+  "layers": [
+    [
+      "ABBBBBBBA",
+      "BCDCCCCEB",
+      "BCCCCCCCB",
+      "BCCCCCCCB",
+      "CCCCCCCDB",
+      "BCCCCCCCC",
+      "BCCCCCCCB",
+      "BDCCCCCFB",
+      "ABBBBBBBA"
+    ],
+    [
+      "ABBBBBBBA",
+      "BCCCCCCCB",
+      "BCCCCCCCB",
+      "BCCCCCCCB",
+      "CCCCCCCCB",
+      "BCCCCCCCC",
+      "BCCCCCCCB",
+      "BCCCCCCCB",
+      "ABBBBBBBA"
+    ],
+    [
+      "AGHGHGHGA",
+      "GCCCCCCCG",
+      "HCCCCCCCH",
+      "GCCCCCCCG",
+      "GCCCCCCCH",
+      "GCCCCCCCG",
+      "HCCCCCCCH",
+      "GCCCCCCCG",
+      "AGHGHGHGA"
+    ],
+    [
+      "AGHGHGHGA",
+      "GCCCCCCCG",
+      "HCCCCCCCH",
+      "GCCCCCCCG",
+      "GCCCICCCH",
+      "GCCCCCCCG",
+      "HCCCCCCCH",
+      "GCCCCCCCG",
+      "AGHGHGHGA"
+    ]
+  ],
+  "program": [
+    "s = read_state()",
+    "print('feet', s.position, 'health', s.health, 'food', s.food)",
+    "r = read_blocks(start=[228,181,1], end=[236,184,9])",
+    "print('complete', r.complete, 'unread', r.unread, 'truncated', r.truncated)",
+    "for y in (181,182,183,184):",
+    "    print('y',y); print(r.map(y))",
+    "",
+    "corners=[(228,1),(236,1),(228,9),(236,9)]",
+    "perim=[(x,z) for x in range(228,237) for z in range(1,10) if (x in (228,236) or z in (1,9))]",
+    "viol=[]",
+    "for y in range(181,185):",
+    "    for (x,z) in perim:",
+    "        t = r.block_types.get((x,y,z))",
+    "        if (x,z) in corners:",
+    "            if t != 'minecraft:spruce_log': viol.append(('corner',x,y,z,t))",
+    "        elif (x,z)==(228,5) and y in (181,182):",
+    "            if t != 'minecraft:air': viol.append(('door should be air',x,y,z,t))",
+    "        elif y in (181,182):",
+    "            if t != 'minecraft:stone_bricks': viol.append(('foot',x,y,z,t))",
+    "        else:",
+    "            if t in (None,'minecraft:air'): viol.append(('upper hole',x,y,z,t))",
+    "# interior air",
+    "interior=[(x,z) for x in range(229,236) for z in range(2,9)]",
+    "for y in range(181,184):",
+    "    for (x,z) in interior:",
+    "        t=r.block_types.get((x,y,z))",
+    "        if t not in (None,'minecraft:air') and not (x==232 and y==184) and not (x==235 and z in (2,8)):",
+    "            if t not in ('minecraft:air',): viol.append(('interior',x,y,z,t))",
+    "print('violations', viol)",
+    "print('chest', r.block_types.get((235,181,2)), 'table', r.block_types.get((235,181,8)), 'lamp', r.block_types.get((232,184,5)))"
+  ]
+}

@@ -34,26 +34,6 @@ def test_camera_package_is_independent_of_agent_brain_body_and_game() -> None:
     assert offenders == []
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 def test_observer_interactions_are_denied_server_side() -> None:
     source = Path(
         "minecraft/server/bridge/src/main/java/dev/minebot/bridge/observercontrol/ObserverInteractionPolicy.java"

@@ -1,6 +1,6 @@
-"""F1 deliberation-economy skeleton: classifier fixtures + routing identity.
+"""Classification and the default routing policy.
 
-brain-cognitive-framework.md §4. The classifier must be a pure function of
+The classifier must be a pure function of
 enumerated deterministic facts, cover every precedence row, and the default
 routing policy must be a behavior-preserving identity.
 """

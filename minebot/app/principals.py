@@ -1,19 +1,16 @@
-"""F5 Social — principals, trust tiers, and the work-admission matrix.
+"""Principals, trust tiers and admission of work.
 
-brain-cognitive-framework.md §8. This is the data realization of the
-Relationship axis that `operating-modes.md` specified but never built: who is
-asking, how much they are trusted, and therefore what work they may create.
+The admission matrix considers who is asking, how much they are trusted, and therefore what work they may create.
 
 Layered injection defense, first net: an untrusted principal cannot create or
 mutate durable work. A stranger's "tear that house down" is conversation, not
 a goal — it still reaches the model as dialogue, so the bot can answer, refuse,
-or discuss it. Exact mutation legality remains enforced in Body code (the last
-net, unchanged).
+or discuss it.
 
 Behavior preservation: the default mode is ``open`` — every principal is
 treated as owner-equivalent, which is exactly today's behavior. Configuring
 owner names switches the registry to ``enforcing``. Disabling the config
-returns the prior behavior exactly (framework §3.4 rollback rule).
+returns the prior behavior exactly.
 
 This module is an independent domain store by construction: it does not touch
 ``runtime_state.py``. Durable trust promotion lands with activation; the
@@ -112,7 +109,6 @@ class InMemoryPrincipalStore:
 class SqlitePrincipalStore:
     """Durable ``PrincipalStore`` so trust promotion survives restarts.
 
-    The one pre-buildable item on F5's activation list (framework §8.1).
     Independent domain persistence by construction: its own file, connection,
     and lock — never a table appended to the ``runtime_state.py`` monolith.
     Pure persistence only: no timestamps, no trust logic; the registry stays

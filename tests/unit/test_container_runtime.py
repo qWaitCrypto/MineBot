@@ -2,7 +2,6 @@ import unittest
 
 from minebot.body import ContainerTransactions
 from minebot.contract import Action, BodyState, Event, PerceptionResult, Result, ToolResult
-from minebot.game.governance import GovernancePolicy, Region
 from minebot.game.navigation import GoalComposite
 from tests.unit._body_batch_helper import batch_block_cells_from_blockat
 
@@ -198,8 +197,10 @@ class ContainerRuntimeTests(unittest.TestCase):
                     for index in range(36)
                 ]
                 body = FakeContainerBody(
-                    container_pages=[perception("container", [slot(0, "minecraft:diamond", 1)])],
-                    inventory_pages=[perception("inventory", inventory)],
+                    container_pages=[perception("container", [slot(0, "minecraft:diamond", 1)]),
+                                     perception('container', [slot(0)])],
+                    inventory_pages=[perception("inventory", inventory),
+                                     perception('inventory', [*inventory[:-1], slot(35, 'diamond', 1)])],
                 )
                 result = ContainerTransactions(body).transfer_item(
                     (1, 59, 0), item="diamond", count=1, direction="container_to_bot",
@@ -213,10 +214,12 @@ class ContainerRuntimeTests(unittest.TestCase):
 
     def test_transfer_item_reads_inventory_in_safe_pages(self):
         body = FakeContainerBody(
-            container_pages=[perception("container", [slot(0, "minecraft:diamond", 1)])],
+            container_pages=[perception("container", [slot(0, "minecraft:diamond", 1)]),
+                             perception('container', [slot(0)])],
             inventory_pages=[
                 perception("inventory", [slot(index) for index in range(12)], complete=False, next_start=12),
                 perception("inventory", [slot(index) for index in range(12, 46)]),
+                perception('inventory', [slot(0, 'diamond', 1), *[slot(i) for i in range(1, 46)]]),
             ],
         )
 
@@ -230,7 +233,8 @@ class ContainerRuntimeTests(unittest.TestCase):
 
         self.assertTrue(result.success)
         inventory_reads = [params for scope, params in body.perceptions if scope == "inventory"]
-        self.assertEqual(inventory_reads, [{"start": 0, "limit": 12}, {"start": 12, "limit": 12}])
+        self.assertEqual(inventory_reads, [{"start": 0, "limit": 12}, {"start": 12, "limit": 12},
+                                           {"start": 0, "limit": 12}])
 
     def test_transfer_from_container_selects_slots_by_item_and_count(self):
         body = FakeContainerBody(
@@ -458,25 +462,16 @@ class ContainerRuntimeTests(unittest.TestCase):
         self.assertEqual(result.metrics["planned_count"], 1)
         self.assertEqual(len(body.actions), 1)
 
-    def test_transfer_item_respects_governance_protection(self):
+    def test_partial_withdrawal_reports_remaining_without_repeating_full_request(self):
         body = FakeContainerBody(
-            container_pages=[perception("container", [slot(0, "minecraft:diamond", 2)])],
-            inventory_pages=[perception("inventory", [slot(0)])],
-        )
-        runtime = ContainerTransactions(body, governance=GovernancePolicy())
-
-        result = runtime.transfer_item(
-            (1, 59, 0),
-            item="minecraft:diamond",
-            count=1,
-            direction="container_to_bot",
-            total_slots=1,
-        )
-
-        self.assertFalse(result.success)
-        self.assertEqual(result.reason, "container_denied")
-        self.assertEqual(result.metrics["legality"]["reason"], "unknown_provenance")
-        self.assertEqual(body.actions, [])
+            container_pages=[perception("container", [slot(0, "diamond", 2)]), perception("container", [slot(0)])],
+            inventory_pages=[perception("inventory", [slot(i) for i in range(36)]),
+                             perception("inventory", [slot(0, "diamond", 2), *[slot(i) for i in range(1, 36)]])])
+        result = ContainerTransactions(body).transfer_item(
+            (1, 59, 0), item="diamond", count=5, direction="container_to_bot")
+        assert not result.success and result.reason == "partial"
+        assert "2 of 5" in result.next_suggestion and "3 remaining" in result.next_suggestion
+        assert len(body.actions) == 1
 
     def test_transfer_item_rejects_wrong_block_type(self):
         body = FakeContainerBody(
@@ -496,6 +491,7 @@ class ContainerRuntimeTests(unittest.TestCase):
 
         self.assertFalse(result.success)
         self.assertEqual(result.reason, "container_wrong_type")
+        assert "furnace" in result.next_suggestion and "[1, 59, 0]" in result.next_suggestion
         self.assertEqual(body.actions, [])
 
     def test_transfer_nearest_container_reports_not_found(self):
@@ -629,44 +625,23 @@ class ContainerRuntimeTests(unittest.TestCase):
         self.assertTrue(result.metrics["approach"]["navigated"])
         self.assertEqual(len(body.actions), 1)
 
-    def test_transfer_nearest_container_respects_governance_protection(self):
-        body = FakeNearestContainerBody(
-            container_pages=[perception("container", [slot(0, "minecraft:diamond", 2)])],
-            inventory_pages=[perception("inventory", [slot(0)])],
-            found_blocks=[{"x": 8, "y": 64, "z": 0, "type": "minecraft:chest"}],
-            block_states={
-                (8, 64, 0): ("minecraft:chest", "SOLID"),
-                (9, 64, 0): ("minecraft:air", "CLEAR"),
-                (9, 65, 0): ("minecraft:air", "CLEAR"),
-                (9, 63, 0): ("minecraft:stone", "SOLID"),
-                (7, 64, 0): ("minecraft:air", "CLEAR"),
-                (7, 65, 0): ("minecraft:air", "CLEAR"),
-                (7, 63, 0): ("minecraft:stone", "SOLID"),
-                (8, 64, 1): ("minecraft:air", "CLEAR"),
-                (8, 65, 1): ("minecraft:air", "CLEAR"),
-                (8, 63, 1): ("minecraft:stone", "SOLID"),
-                (8, 64, -1): ("minecraft:air", "CLEAR"),
-                (8, 65, -1): ("minecraft:air", "CLEAR"),
-                (8, 63, -1): ("minecraft:stone", "SOLID"),
-            },
-            states=[state_at((0, 64, 0))],
-        )
-        policy = GovernancePolicy(protected_regions=[Region("base", (8, 60, 0), (8, 70, 0))])
-        navigator = FakeInteractionNavigator([ToolResult(success=True, reason="arrived", can_retry=False)])
-        runtime = ContainerTransactions(body, navigator=navigator, governance=policy)
-
-        result = runtime.transfer_nearest_container(
-            item="diamond",
-            count=1,
-            direction="container_to_bot",
-        )
-
-        self.assertFalse(result.success)
-        self.assertEqual(result.reason, "container_denied")
-        self.assertEqual(result.metrics["legality"]["reason"], "protected_region")
-        self.assertEqual(navigator.calls, [])
-        self.assertEqual(body.actions, [])
-
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_withdrawal_limits_share_transfer_rules_and_do_not_allocate_slots_between_choices():
+    from minebot.body.container import withdrawal_limits
+    bag = [dict(slot=i, item="stone", count=64, empty=False) for i in range(36)]
+    box = [dict(slot=i, item="minecraft:copper_ingot", count=64, empty=False) for i in range(8)]
+    box += [dict(slot=8, item="egg", count=16, maxStack=16, empty=False)]
+    counts = {"copper_ingot": 512, "egg": 16}
+    assert withdrawal_limits(box, bag[:-1], counts) == {}
+    assert withdrawal_limits(box, bag, counts) == {"copper_ingot": 0, "egg": 0}
+    bag[0].update(item="copper_ingot", count=61)
+    bag[1].update(item="copper_ingot", count=1, stackRaw="custom")
+    bag[2].update(item=None, count=0, empty=True)
+    assert withdrawal_limits(box, bag, counts) == {"copper_ingot": 67, "egg": 16}
+    for i in range(3, 10):
+        bag[i].update(item=None, count=0, empty=True)
+    assert withdrawal_limits(box, bag, counts) == counts

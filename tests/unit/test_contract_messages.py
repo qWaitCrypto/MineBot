@@ -1,41 +1,9 @@
 import unittest
 
-from minebot.contract import (
-    Action,
-    BodyState,
-    Result,
-    body_rejection_to_tool_result,
-    governance_confirmation_from,
-    is_partial_progress,
-)
+from minebot.contract import Action, BodyState, Result, body_rejection_to_tool_result, is_partial_progress
 
 
 class BodyStateMessageTests(unittest.TestCase):
-    def test_governance_confirmation_is_found_inside_bounded_attempt_evidence(self):
-        challenge = {"challenge_id": "gc-deep-1", "context": "travel"}
-
-        found = governance_confirmation_from(
-            {"metrics": {"attempts": [{"navigation": {"metrics": {"governance_confirmation": challenge}}}]}}
-        )
-
-        self.assertEqual(found, challenge)
-
-    def test_governance_confirmation_is_not_hidden_by_large_diagnostic_sibling(self):
-        challenge = {"challenge_id": "gc-wide-1", "context": "collect_approach"}
-
-        found = governance_confirmation_from(
-            {
-                "attempts": [
-                    {"path_node": index, "details": {"expanded": index}}
-                    for index in range(5000)
-                ],
-                "last_failure": {
-                    "metrics": {"governance_confirmation": challenge}
-                },
-            }
-        )
-
-        self.assertEqual(found, challenge)
 
     def test_partial_progress_requires_authoritative_gain(self):
         self.assertTrue(is_partial_progress("partial", {"collected_delta": 2}))
@@ -67,6 +35,9 @@ class BodyStateMessageTests(unittest.TestCase):
                 "body_owner": "moveTo",
                 "pending_action_count": 1,
                 "hazard_unresolved": {"kind": "water", "pos": [1, 64, 2], "tick": 42},
+                "on_fire": True,
+                "fire_ticks": 80,
+                "fire_resistant": False,
             },
         )
 
@@ -76,6 +47,9 @@ class BodyStateMessageTests(unittest.TestCase):
         self.assertEqual(state.body_owner, "moveTo")
         self.assertEqual(state.pending_action_count, 1)
         self.assertEqual(state.hazard_unresolved["kind"], "water")
+        self.assertTrue(state.on_fire)
+        self.assertEqual(state.fire_ticks, 80)
+        self.assertFalse(state.fire_resistant)
 
     def test_hazard_rejection_stays_typed_and_non_retryable(self):
         result = body_rejection_to_tool_result(

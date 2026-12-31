@@ -16,9 +16,7 @@ import threading
 import traceback
 
 from minebot.contract import Action
-from minebot.contract import Region
 from minebot.app.phase1_runtime import Phase1RuntimeConfig, build_phase1_registry
-from minebot.game.governance import GovernancePolicy
 from minebot.game.rcon import RconClient, RconConfig
 from minebot.game.real_client_body import RealClientBody
 from minebot.game.real_client_ipc import RealClientIpc
@@ -32,10 +30,10 @@ TASKS = {
     "farming": "harvest ripe wheat through Baritone and confirm inventory",
     "controls": "cancel navigation and exploration; verify old controls stop",
     "interactions": "use food, place a block, open a gate, and operate a lever",
+    "block_budgets": "short mining deadline and a progressing multi-segment walk to a lever",
     "consumption": "eat bread, confirm hunger/inventory, and cancel before eating completes",
     "flight": "fly 128 blocks with Elytra, land at the destination, and verify server position",
     "vertical": "dig down, pillar up, return to surface; bounded refusals and cancel",
-    "vertical_denied": "refuse vertical mutation without disposable-world permission",
     "vertical_tools": "Agent tool down/up/surface with chosen scaffold and cancel",
     "handoff": "give two diamonds to a real recipient; full-inventory refusal",
     "handoff_tools": "Agent give_player tool with server recipient/count verification",
@@ -109,10 +107,8 @@ def main() -> int:
 
     def tool(name: str, params: dict[str, object]) -> object:
         report["step"] = {"tool": name, "params": params}
-        region = Region("disposable-task", (-256, 0, -256), (256, 320, 256))
         registry = build_phase1_registry(body, Phase1RuntimeConfig(
-            region, body_provider="real_client",
-            governance_policy=GovernancePolicy(natural_regions=[region], bot_name=args.client_name)))
+            body_provider="real_client"))
         if name == "collect_resource":
             from minebot.brain.composition import CompositionBudget, CompositionContext, collect_resource_tool
             from minebot.brain.lifecycle import LifecycleState
@@ -173,7 +169,6 @@ def main() -> int:
         if args.case == "collection":
             # Preserve existing inventory. This is an isolated supplied fixture,
             # not a from-zero model task.
-            assert report["initial_state"]["disposable_world"] is True
             command("forceload add 208 -6 236 8")
             time.sleep(1)
             command("fill 208 60 -6 236 69 8 minecraft:dirt")
@@ -226,7 +221,6 @@ def main() -> int:
             assert canceled["status"] == "canceled", canceled
             assert not body.ipc.state()["any_process_active"]
         elif args.case == "attention":
-            assert report["initial_state"]["disposable_world"] is True
             command("forceload add 272 -6 312 24")
             time.sleep(1)
             command("fill 272 65 -6 312 69 24 minecraft:dirt")
@@ -276,7 +270,6 @@ def main() -> int:
             # Cross +/-180 on a straight path, then take a forced corner.
             command(f"tp {args.client_name} 274.5 70 0.5 179 0")
             wait_at(274.5, 70, 0.5)
-            body.ipc.control("settings", allow_break=False, allow_place=False)
             north = sampled("moveTo", {"target": [274, 70, -3], "arrival_radius": 0, "timeout_s": 10})
             assert all(abs((sample["yaw"] - 180 + 180) % 360 - 180) < 15 for sample in north["samples"])
             command("fill 282 70 -6 282 73 9 minecraft:stone")
@@ -291,7 +284,6 @@ def main() -> int:
             travel["facing_travel_fraction"] = sum(aligned) / max(1, len(aligned))
             assert len(aligned) > 10 and travel["facing_travel_fraction"] > 0.7, travel["facing_travel_fraction"]
             check_server(f"execute if entity @a[name={args.client_name},x=300,y=70,z=16,distance=..1]")
-            body.ipc.control("settings", allow_break=True, allow_place=True)
             command("setblock 300 74 17 minecraft:oak_log")
             before = body.get_state().inventory_counts.get("oak_log", 0)
             high = sampled("collectBlocks", {"targets": [[300, 74, 17]], "expected_block_ids": ["oak_log"],
@@ -385,7 +377,6 @@ def main() -> int:
             command(f"clear {args.client_name}")
             command(f"item replace entity {args.client_name} armor.chest with minecraft:elytra")
             command(f"give {args.client_name} minecraft:firework_rocket 128")
-            body.ipc.control("settings", allow_break=False, allow_place=False)
             deadline = time.monotonic() + 5
             while body.ipc.state().get("chest_item") != "elytra":
                 assert time.monotonic() < deadline, "client did not observe Elytra equipment"
@@ -455,6 +446,38 @@ def main() -> int:
             settled = body.ipc.state()
             records[-1]["settled_state"] = settled
             assert not settled["using_item"] and not settled["use_key_down"], settled
+        elif args.case == "block_budgets":
+            from minebot.contract.execution import RECEIPT_GRACE_S
+
+            command("forceload add 512 -4 632 6")
+            time.sleep(1)
+            command("fill 512 149 -4 632 149 6 minecraft:stone")
+            command("fill 512 150 -4 632 155 6 minecraft:air")
+            flat_fixture(512)
+            command("setblock 620 150 2 minecraft:dirt")
+            command("setblock 620 150 0 minecraft:lever[face=floor,powered=false]")
+            wait_block([620, 150, 2], "dirt")
+            wait_block([620, 150, 0], "lever")
+            registry = build_phase1_registry(body, Phase1RuntimeConfig(body_provider="real_client"))
+            for name, params in (
+                ("mine_block_collect", {"pos": [620, 150, 2], "timeout_s": 3}),
+                ("use_on_block", {"pos": [620, 150, 0], "expected_properties": {"powered": "true"},
+                                  "stand_points": [[619, 150, 0]], "timeout_s": 60}),
+            ):
+                wait_at(512.5, 150, 0.5)
+                before = time.monotonic()
+                result = registry.get(name).callable(params)
+                elapsed = time.monotonic() - before
+                records.append({"tool": name, "params": params, "elapsed_s": elapsed, "result": result.to_payload()})
+                assert elapsed <= params["timeout_s"] + RECEIPT_GRACE_S, records[-1]
+                if name == "mine_block_collect":
+                    assert not result.success and result.reason == "deadline_exceeded", records[-1]
+                    assert "reach_distance" in result.metrics, records[-1]
+                    check_server("execute if block 620 150 2 minecraft:dirt")
+                    command(f"tp {args.client_name} 512.5 150 0.5")
+                else:
+                    assert elapsed > 15 and result.success, records[-1]
+                    check_server("execute if block 620 150 0 minecraft:lever[powered=true]")
         elif args.case == "interactions":
             flat_fixture(224)
             command(f"give {args.client_name} minecraft:cobblestone 4")
@@ -479,43 +502,34 @@ def main() -> int:
             wait_block([226, 150, -2], "lever")
             tool("set_switch_state", {"pos": [226, 150, -2], "powered": True})
             check_server("execute if block 226 150 -2 minecraft:lever[powered=true]")
-        elif args.case == "vertical_denied":
-            assert not body.ipc.state().get("disposable_world"), "launch without disposable-world opt-in"
-            setup_vertical()
-            data = action("digDown", {"target_y": 149, "max_distance": 8, "max_mutations": 16})
-            assert data["reason"] == "vertical_mutation_not_authorized" and data["mutations"] == 0, data
-            assert command("execute if block 64 149 0 minecraft:stone") == "Test passed"
-            assert body.get_state().pos == (64.5, 150.0, 0.5)
         elif args.case == "vertical":
-            assert body.ipc.state().get("disposable_world"), "launch with MINEBOT_CLIENT_DISPOSABLE_WORLD=true"
             setup_vertical()
-            data = action("digDown", {"target_y": 149, "max_distance": 8, "max_mutations": 16})
+            data = action("digDown", {"target_y": 149, "max_steps": 8})
             verify_height(data, 149)
             floor = command("execute if block 64 149 0 minecraft:air")
             records[-1]["server_floor"] = floor
             assert floor == "Test passed", floor
 
             setup_vertical()
-            data = action("digUp", {"target_y": 152, "max_distance": 8, "max_mutations": 16})
+            data = action("digUp", {"target_y": 152, "max_steps": 8})
             verify_height(data, 152)
-            data = action("ascend", {"max_distance": 8, "max_mutations": 16})
+            data = action("ascend", {"max_distance": 8})
             verify_height(data, 155)
 
             setup_vertical()
-            data = action("digDown", {"target_y": 140, "max_distance": 4, "max_mutations": 16})
+            # dig_down goes down: a target above the Body is refused before any edit.
+            data = action("digDown", {"target_y": 160, "max_steps": 4})
             assert data["reason"] == "vertical_target_out_of_bounds" and data["mutations"] == 0, data
-            data = action("digDown", {"target_y": 149, "max_distance": 4, "max_mutations": 0})
-            assert data["reason"] == "vertical_mutation_budget_exceeded" and data["mutations"] == 0, data
             assert command("execute if block 64 149 0 minecraft:stone") == "Test passed"
 
             command("setblock 64 148 0 minecraft:water")
             time.sleep(0.3)
-            data = action("digDown", {"target_y": 149, "max_distance": 4, "max_mutations": 16})
+            data = action("digDown", {"target_y": 149, "max_steps": 4})
             assert data["reason"] == "vertical_liquid_hazard" and data["mutations"] == 0, data
             assert command("execute if block 64 149 0 minecraft:stone") == "Test passed"
 
             setup_vertical()
-            data = action("digUp", {"target_y": 155, "max_distance": 8, "max_mutations": 16}, cancel=True)
+            data = action("digUp", {"target_y": 155, "max_steps": 8}, cancel=True)
             assert data["status"] == "canceled" and not data["any_process_active"] and not data["pathing"], data
             before = body.get_state().pos
             time.sleep(0.5)
@@ -523,11 +537,8 @@ def main() -> int:
             records[-1]["settled_position"] = body.get_state().pos
             records[-1]["position_at_cancel"] = before
         elif args.case == "vertical_tools":
-            assert body.ipc.state().get("disposable_world")
-            region = Region("disposable-vertical-tools", (60, 147, -4), (68, 165, 4))
             registry = build_phase1_registry(body, Phase1RuntimeConfig(
-                region, body_provider="real_client",
-                governance_policy=GovernancePolicy(natural_regions=[region], bot_name=args.client_name),
+                body_provider="real_client",
             ))
 
             def vertical_tool(name: str, params: dict[str, object], height: int | None) -> dict[str, object]:
@@ -551,7 +562,7 @@ def main() -> int:
             assert command("execute if block 64 150 0 minecraft:dirt") == "Test passed"
             vertical_tool("go_to_surface", {"timeout_s": 15}, 155)
             setup_vertical()
-            failed = vertical_tool("dig_down", {"target_y": 140, "max_steps": 4}, None)
+            failed = vertical_tool("dig_down", {"target_y": 160, "max_steps": 4}, None)
             assert not failed["success"] and failed["reason"] == "vertical_target_out_of_bounds"
             assert command("execute if block 64 149 0 minecraft:stone") == "Test passed"
             setup_vertical()
@@ -574,7 +585,7 @@ def main() -> int:
             print("dig_up canceled", records[-1]["cancel_latency_ms"], "ms", flush=True)
         elif args.case in {"handoff", "handoff_tools"}:
             registry = build_phase1_registry(body, Phase1RuntimeConfig(
-                Region("disposable-handoff-tools", (-4, 69, -4), (4, 74, 4)), body_provider="real_client",
+                body_provider="real_client",
             ))
 
             def handoff(timeout_ticks: int) -> dict[str, object]:
@@ -621,10 +632,8 @@ def main() -> int:
             command("fill 78 149 -4 100 149 6 minecraft:stone")
             command("fill 78 150 -4 100 154 6 minecraft:air")
             command("time set midnight")
-            region = Region("disposable-combat-tools", (78, 149, -4), (100, 155, 6))
             registry = build_phase1_registry(body, Phase1RuntimeConfig(
-                region, body_provider="real_client",
-                governance_policy=GovernancePolicy(natural_regions=[region], bot_name=args.client_name),
+                body_provider="real_client",
             ))
 
             def combat_fixture(weapon: str, *, ammunition: bool = True) -> None:
@@ -684,10 +693,8 @@ def main() -> int:
             command(f"recipe give {args.client_name} *")
             wait_at(100.5, 150, 0.5)
             wait_block([102, 150, 0], "crafting_table")
-            region = Region("disposable-menu-fixture", (98, 149, -4), (108, 155, 4))
             registry = build_phase1_registry(body, Phase1RuntimeConfig(
-                region, body_provider="real_client",
-                governance_policy=GovernancePolicy(natural_regions=[region], bot_name=args.client_name),
+                body_provider="real_client",
             ))
 
             def tool(name: str, params: dict[str, object]) -> dict[str, object]:
@@ -747,15 +754,22 @@ def main() -> int:
             command(f"item replace entity {args.client_name} inventory.8 with minecraft:coal 2")
             time.sleep(0.3)
             record = tool("smelt_item", {"input_item": "raw_iron", "count": 1, "fuel_item": "coal"})
+            assert record["result"]["reason"] == "loaded", record
+            deadline = time.monotonic() + 30
+            while 'minecraft:iron_ingot' not in command('data get block 101 150 -2 Items'):
+                assert time.monotonic() < deadline, record
+                time.sleep(0.5)
+            assert not body.get_state().inventory_counts.get('iron_ingot')
+            record = tool('clear_furnace', {'pos': [101, 150, -2]})
             record["server_furnace"] = command("data get block 101 150 -2 Items")
             assert "minecraft:iron_ingot" in record["server_inventory"]
             assert body.get_state().inventory_counts.get("iron_ingot") == 1
-            assert record["server_furnace"].endswith("[]"), record
+            assert 'minecraft:iron_ingot' not in record['server_furnace'], record
 
             # Both furnace directions with an idle fuel stack (no cooking).
             command("item replace block 101 150 -2 container.1 with minecraft:coal 3")
             time.sleep(0.3)
-            record = tool("clear_furnace", {"pos": [101, 150, -2]})
+            record = tool("clear_furnace", {"pos": [101, 150, -2], "take": "all"})
             record["server_furnace"] = command("data get block 101 150 -2 Items")
             assert record["server_furnace"].endswith("[]"), record
 
@@ -870,17 +884,14 @@ def main() -> int:
         report["failure"] = traceback.format_exc()
         return 1
     finally:
+        if args.case == "block_budgets":
+            rcon.command("forceload remove 512 -4 632 6")
         if args.case == "collection":
             rcon.command("forceload remove 208 -6 236 8")
         if args.case == "attention":
             rcon.command("forceload remove 272 -6 312 24")
             for name in ("AttentionTarget", "AttentionDecoy"):
                 rcon.command(f"kill @e[type=cow,name={name}]")
-            try:
-                body.ipc.control("settings", allow_break=report["initial_state"].get("allow_break", True),
-                                 allow_place=report["initial_state"].get("allow_place", True))
-            except Exception as error:
-                report["client_settings_cleanup_error"] = str(error)
         report["elapsed_s"] = round(time.monotonic() - started, 3)
         try:
             report["final_state"] = body.ipc.state()
@@ -889,12 +900,6 @@ def main() -> int:
         except Exception as error:
             report["final_state_error"] = f"{type(error).__name__}: {error}"
         if args.case == "flight":
-            try:
-                settings = report.get("initial_state", {})
-                body.ipc.control("settings", allow_break=settings.get("allow_break", True),
-                                 allow_place=settings.get("allow_place", True))
-            except Exception as error:
-                report["client_settings_cleanup_error"] = str(error)
             try:
                 rcon.command("forceload remove 304 0 480 64")
             except Exception as error:

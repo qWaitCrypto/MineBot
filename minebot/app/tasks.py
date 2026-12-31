@@ -40,6 +40,7 @@ class TaskWorkspace:
 
     store: RuntimeStateStore
     scope: RuntimeScope
+    unattended: bool = False
 
     @property
     def current_task(self) -> TaskRecord | None:
@@ -130,9 +131,8 @@ class TaskWorkspace:
         """A turn ended without a disposition: the unfinished task goes on.
 
         The Agent used to spend one model request a turn on checkpoint_task
-        with disposition=continue: 53 of 179 requests in easy run-19, 17% of
-        the wall clock, while the Body waited (project-review-20261110.md
-        §2.1). Going on is what an unfinished task does; only waiting for an
+        with disposition=continue, a large share of its requests and of the
+        wall clock, while the Body waited. Going on is what an unfinished task does; only waiting for an
         event, asking the player and claiming completion need the Agent's own
         word. The last continuation the Agent wrote is carried on; without one
         the goal itself is the objective.
@@ -251,6 +251,8 @@ class TaskWorkspace:
             "checkpoint": None if checkpoint is None else _checkpoint_payload(checkpoint),
             "skills": [skill_activation_payload(record) for record in skills],
         }
+        if self.unattended:
+            payload["unattended"] = True
         waiting = self.waiting_for_player()
         if waiting is not None:
             payload["waiting_for_player"] = waiting
@@ -259,11 +261,16 @@ class TaskWorkspace:
     def sync_context(self, context: AgentContext) -> None:
         context.observe_task(self.payload())
 
+    def resume_unattended_question(self) -> None:
+        """Clear only a pending player question when an attended save changes mode."""
+        if self.unattended and self.waiting_for_player() is not None:
+            self.resume()
+
     def waiting_for_player(self) -> dict[str, object] | None:
         """The question the Agent's own yield put to the player, until they speak.
 
-        A yield hands one decision to the player, not the Agent's day
-        (s7-later-20261029.md §8 D1). Asking again before anyone answered
+        A yield hands one decision to the player, not the Agent's day.
+        Asking again before anyone answered
         keeps the first time asked: a reply moves the task on, so asks with a
         reply between them are not consecutive revisions.
         """
@@ -334,8 +341,8 @@ def register_task_tools(
     ended_activity: Callable[[str], dict[str, object] | None] | None = None,
 ) -> None:
     registry.register(_read_task_tool(workspace))
-    # update_plan is gone: the plan is the ladder in the life profile
-    # (plan-ladder-20261028.md §7.1); TASK_ARTIFACT keeps goal and checkpoint.
+    # update_plan is gone: the plan is the ladder in the life profile;
+    # TASK_ARTIFACT keeps goal and checkpoint.
     registry.register(
         _checkpoint_task_tool(
             workspace,
@@ -347,8 +354,16 @@ def register_task_tools(
     )
 
 
-def task_artifact_projector(_reason: str, metrics: dict[str, object]) -> JsonObject:
-    """Model-visible projection for read_task / checkpoint_task."""
+def task_artifact_projector(reason: str, metrics: dict[str, object]) -> JsonObject:
+    """A write receipt confirms what was recorded. read_task returns the record."""
+    task, checkpoint = metrics.get("task"), metrics.get("checkpoint")
+    if reason == "task_checkpoint_recorded" and isinstance(task, dict) and isinstance(checkpoint, dict):
+        # The scheduler's intermediate waiting_event state and the Agent's own
+        # next_step are neither player instructions nor independent evidence.
+        return {"task_artifact": {
+            "task": {"revision": task["revision"]},
+            "recorded_disposition": checkpoint["disposition"],
+        }}
     return {"task_artifact": _task_artifact_summary(metrics)}
 
 
@@ -441,9 +456,18 @@ def _checkpoint_task_tool(
     def checkpoint(params: dict[str, object]) -> ToolResult:
         try:
             disposition = CheckpointDisposition(str(params.get("disposition") or ""))
+            if workspace.unattended and disposition is CheckpointDisposition.YIELD:
+                raise ValueError("No player will answer in this unattended session. "
+                                 "Solve supply and route problems autonomously and continue the goal.")
+            if disposition is CheckpointDisposition.COMPLETE:
+                # The Agent owns success. Check only that it made one unambiguous
+                # declaration, before sampling the Body or writing the checkpoint.
+                if str(params.get("next_step") or "").strip() or params.get("wait_for"):
+                    raise ValueError("Completion conflicts with pending work or a wait. The goal stays active.")
+                if params.get("goal_achieved") is not True:
+                    raise ValueError("The goal stays active. Only affirm goal_achieved for an achieved player goal.")
             # Waiting on a plan that has already ended waits forever: its one
-            # result fact has been delivered (house run 2026-10-18, 23 minutes
-            # asleep). Say so instead of recording the wait.
+            # result fact has been delivered. Say so instead of recording the wait.
             if disposition is CheckpointDisposition.WAIT_EVENT and ended_activity is not None:
                 for condition in params.get("wait_for") or []:
                     ended = ended_activity(str(condition).removeprefix("action:").strip())
@@ -491,16 +515,31 @@ def _checkpoint_task_tool(
             },
         )
 
+    dispositions = ["continue", "wait_event", "complete"]
+    description = (
+        "End this turn. Ordinary turns continue the goal automatically. "
+        "Use continue to specify the next objective, wait_event for a named wake condition. "
+        "Use complete only to confirm you achieved the entire player goal. Cite observed results. "
+        "Never use it for failure, a blocker, a change of plan or a finished subtask. "
+        "It ends the goal and cannot include next_step or wait_for."
+    )
+    if not workspace.unattended:
+        dispositions.insert(2, "yield")
+        description += " Yield asks the player a question in summary while the Body keeps working."
     return RegisteredTool(
         "checkpoint_task",
-        "End the turn otherwise than by going on: wait_event, yield, or complete. A turn that simply ends continues the task by itself and you rest until a result, a hand-back, a Body event, a ladder fact or the heartbeat wakes you, so do not call this to continue. Complete requires bounded evidence and is only a completion request; Body truth or a human remains the completion authority. Yield puts one decision to the player: summary is your question, kept on the task as waiting_for_player until they speak. Your ladder, your home and the Body go on meanwhile, and Body events, ladder facts and the heartbeat still wake you.",
+        description,
         {
             "type": "object",
             "properties": {
                 "expected_task_revision": {"type": "integer", "minimum": 1},
                 "disposition": {
                     "type": "string",
-                    "enum": ["continue", "wait_event", "yield", "complete"],
+                    "enum": dispositions,
+                },
+                "goal_achieved": {
+                    "type": "boolean",
+                    "description": "Required true only for complete. You judge the player's requested outcome.",
                 },
                 "summary": {"type": "string", "maxLength": 4000},
                 "next_step": {"type": "string", "maxLength": 2000},
@@ -575,6 +614,7 @@ def _checkpoint_task_tool(
             permission="checkpoint_task",
             body_scope=(),
             terminal_truth=("TaskCheckpointRecord.revision",),
+            agent=True,
         ),
         projector=task_artifact_projector,
     )
@@ -602,24 +642,6 @@ def _task_payload(task: TaskRecord) -> dict[str, object]:
         "updated_at": task.updated_at,
     }
 
-
-def _plan_payload(plan: TaskPlanRecord) -> dict[str, object]:
-    return {
-        "plan_id": plan.plan_id,
-        "revision": plan.revision,
-        "summary": plan.summary,
-        "steps": [
-            {
-                "step_id": step.step_id,
-                "ordinal": step.ordinal,
-                "title": step.title,
-                "status": step.status.value,
-                "evidence": list(step.evidence),
-                "blocker": step.blocker,
-            }
-            for step in plan.steps
-        ],
-    }
 
 
 def _checkpoint_payload(checkpoint: TaskCheckpointRecord) -> dict[str, object]:

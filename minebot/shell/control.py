@@ -9,7 +9,8 @@ panel that ``minebot`` opens and every ``minebot attach`` talk to it through
 
 Operations: ``snapshot`` (launch steps, phase, process state), ``send`` (one operator line,
 exactly what the session would read from its terminal), ``retry`` (rerun the failed launch
-step) and ``stop`` (``text`` = ``keep_client`` keeps the game client running). Every ``send``
+step), ``rejoin_client`` (the session's ask to start a client that is out of the world again)
+and ``stop`` (``text`` = ``keep_client`` keeps the game client running). Every ``send``
 and ``stop`` is appended to ``control.log`` in the run directory.
 """
 
@@ -28,7 +29,7 @@ from pathlib import Path
 from typing import Any
 
 SOCKET_NAME = "control.sock"
-OPS = ("snapshot", "send", "retry", "restart_client", "stop")
+OPS = ("snapshot", "send", "retry", "restart_client", "rejoin_client", "stop")
 _READ_LIMIT = 1 << 16
 _SUN_PATH_MAX = 100  # sockaddr_un.sun_path is 104 bytes on macOS, 108 on Linux
 
@@ -46,13 +47,15 @@ class ControlServer:
 
     def __init__(self, launcher: Any, *, on_stop: Callable[[bool], None] | None = None,
                  on_retry: Callable[[], None] | None = None,
-                 on_restart_client: Callable[[], None] | None = None) -> None:
+                 on_restart_client: Callable[[], None] | None = None,
+                 on_rejoin_client: Callable[[], None] | None = None) -> None:
         self.launcher = launcher
         self.path = socket_path(launcher.run_dir)
         self.log_path = Path(launcher.run_dir) / "control.log"
         self.on_stop = on_stop
         self.on_retry = on_retry
         self.on_restart_client = on_restart_client
+        self.on_rejoin_client = on_rejoin_client
         self.listening = False
         self._bound: Path | None = None
         self._server: socket.socket | None = None
@@ -188,6 +191,11 @@ class ControlServer:
                 raise ControlError("这个客户端不是我启动的，不自动重启它")
             self.on_restart_client()
             return {}
+        if op == "rejoin_client":
+            if self.on_rejoin_client is None:
+                raise ControlError("这个启动器不支持重启客户端进服")
+            self.on_rejoin_client()
+            return {}
         if op == "stop":
             if self.on_stop is None:
                 raise ControlError("这个启动器不支持远程停止")
@@ -288,7 +296,6 @@ class RemoteLauncher:
         self.client_started = False
         self.client_alive = True
         self.connection: dict[str, Any] = {"state": "unknown", "reason": "", "since": 0.0}
-        self.disposable: bool | None = None
         self.server_info: dict[str, Any] = {}
         self._alive = False
         self._poll_s = poll_s
@@ -341,7 +348,6 @@ class RemoteLauncher:
         self.client_started = bool(snapshot.get("client_started"))
         self.client_alive = bool(snapshot.get("client_alive", True))
         self.connection = snapshot.get("connection") or self.connection
-        self.disposable = snapshot.get("disposable")
         if snapshot.get("server_version"):
             self.server_info = {"version": snapshot["server_version"]}
         self._alive = bool(snapshot.get("session_alive"))

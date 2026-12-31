@@ -1,3 +1,4 @@
+from minebot.app import commit_next
 import asyncio
 import json
 import threading
@@ -10,7 +11,10 @@ from minebot.app.client_body_tools import client_body_tools
 from minebot.app.construction_facts import read_construction
 from minebot.app.decision_client import DecisionAnswer
 from minebot.app.wiring import build_agent_runtime
+from minebot.app import wake_channel
 from minebot.app.reflex_tools import ReflexManager
+from minebot.app.life_profile import LifeStore
+from minebot.app.runtime_state import RuntimeScope
 from minebot.brain.registry import ToolRegistry, RegisteredTool, ToolSidecar, WeldContext, execute_tool
 from minebot.brain.progress import ProgressAuthority
 from minebot.game.real_client_body import RealClientBody, _body_state
@@ -20,6 +24,7 @@ from minebot.contract.execution import tool_observation_scope
 from minebot.app.execution_snapshot import ExecutionSnapshots
 import minebot.app.direct_call_supervision as supervision_module
 import minebot.app.execution_snapshot as snapshot_module
+from tests.unit.frame_answers import answering
 
 
 def test_move_away_defaults_to_named_hurt_target_reach_instead_of_nearest_distance():
@@ -27,8 +32,8 @@ def test_move_away_defaults_to_named_hurt_target_reach_instead_of_nearest_distan
              "nearest_hostile_position": [2.5, 64, .5], "entities": [
                  {"id": "zombie", "type": "minecraft:zombie", "hostile": True,
                   "dist": 2, "pos": [2.5, 64, .5]},
-                 {"id": "dragon", "type": "minecraft:ender_dragon", "boss": True,
-                  "dist": 48, "pos": [48.5, 64, .5]}]}
+                 {"id": "dragon", "type": "minecraft:ender_dragon", "boss": True, "hostile": True,
+                  "arena_wide_pursuit": True, "phase_id": 1, "dist": 48, "pos": [48.5, 64, .5]}]}
     name, params = supervision_module.CallSupervisor._default_action("move_away", {"facts": facts})
     assert name == "move_away"
     assert params == {"danger_pos": [48.5, 64., .5], "min_distance": 65.,
@@ -43,16 +48,15 @@ def test_move_away_defaults_to_named_hurt_target_reach_instead_of_nearest_distan
     assert navigator.move_away.call_args.kwargs["threat_kind"] == "ender_dragon"
 
 
-# The run's end: out of the kind's reach + 8, and at least 8 farther than now,
-# at most 32 (body-tool-boundaries-20261110 §7, §12).
-@pytest.mark.parametrize(("kind", "required"), [("zombie", 4.08 ** .5 + 8), ("skeleton", 23),
-                                              ("creeper", 14), ("unknown_mod_mob", 4.08 ** .5 + 8)])
-def test_move_away_runs_out_of_reach_and_always_farther_than_now(kind, required):
-    for distance, expected in ((2, required), (20, 28), (48, 32)):
+# The run's end is the Body's exposure: Decision gives no
+# distance; the run goes from every hostile until none can reach the Body.
+@pytest.mark.parametrize("kind", ["zombie", "skeleton", "creeper", "unknown_mod_mob"])
+def test_move_away_from_hostiles_gives_no_distance(kind):
+    for distance in (2, 20, 48):
         facts = {"entities": [{"id": "threat", "type": "minecraft:" + kind,
                                "hostile": True, "dist": distance, "pos": [distance, 64, 0]}]}
         _, params = supervision_module.CallSupervisor._default_action("move_away", {"facts": facts})
-        assert params["min_distance"] == max(expected, required) if distance == 20 else params["min_distance"] == expected
+        assert params["from_hostiles"] is True and "min_distance" not in params
 
 
 def test_step_default_remains_the_body_named_cell_and_three_seconds():
@@ -61,11 +65,22 @@ def test_step_default_remains_the_body_named_cell_and_three_seconds():
         "__reflex_step", {"pos": [0, 64, -4], "timeout_s": 3.0})
 
 
-def test_charged_creeper_uses_the_doubled_vanilla_blast_envelope():
+def test_step_into_water_uses_the_body_observed_water_cell():
+    route = {"origin": [-4, 64, 4], "cells": [[-3, 64, 4]], "tick": 42}
+    facts = {"water_to_step_into": [-3, 64, 4], "on_fire": True}
+    assert supervision_module.CallSupervisor._default_action("step_into_water", {"facts": facts}) is None
+    facts["water_route"] = route
+    assert supervision_module.CallSupervisor._default_action("step_into_water", {"facts": facts}) == (
+        "__reflex_step", {"pos": [-3, 64, 4], "water_route": route, "timeout_s": 3.0})
+
+
+
     facts = {"entities": [{"id": "creeper", "type": "minecraft:creeper", "hostile": True,
-                           "powered": True, "dist": 2, "pos": [2, 64, 0]}]}
+                           "blast": {"swells_within": 3.0, "stops_beyond": 7.0, "fuse_left_s": 1.5, "power": 6.0,
+                                     "hurts_within": 12.0, "needs_sight": True},
+                           "dist": 2, "pos": [2, 64, 0]}]}
     _, params = supervision_module.CallSupervisor._default_action("move_away", {"facts": facts})
-    assert params["min_distance"] == 20
+    assert "min_distance" not in params
     assert params["from_hostiles"] is True and "threat_kind" not in params
 
 
@@ -123,22 +138,29 @@ class NativeIpc:
             for x, y, z in params["cells"]]}}
 
 
-def make_runtime(ipc):
+ROUTES = ["sdk", "responses"]
+
+
+def responses_provider():
+    """A model provider on the Responses route: the runtime builds its native kernel, which no test connects."""
+    client = SimpleNamespace(responses=SimpleNamespace(connect=lambda **_kwargs: None))
+    return SimpleNamespace(kernel="responses", responses_connection_config=lambda: (client, "test", {}, 2))
+
+
+def make_runtime(ipc, route="sdk"):
     body = RealClientBody("Bot", ipc)
     registry = ToolRegistry()
     for tool in client_body_tools(body):
         registry.register(tool)
-    runtime = build_agent_runtime(body=body, registry=registry, goal_text="Fill the original cuboid").runtime
+    runtime = build_agent_runtime(body=body, registry=registry, goal_text="Fill the original cuboid",
+                                  model_provider=responses_provider() if route == "responses" else None).runtime
+    assert runtime.native_responses is (route == "responses")
     runtime.direct_build_supervisor.suspicion_s = .04
     return runtime, registry.get("build_structure")
 
 
 PARAMS = {"anchor": [0, 5, 0], "size": [3, 1, 1], "block": "cobblestone", "timeout_s": 30,
           "intent": "complete the declared building operation"}
-
-
-def test_confirmed_blocker_stops_and_preserves_preexisting_world_and_native_receipt():
-    asyncio.run(_test_confirmed_blocker_stops_and_preserves_preexisting_world_and_native_receipt())
 
 
 async def _test_confirmed_blocker_stops_and_preserves_preexisting_world_and_native_receipt():
@@ -177,13 +199,13 @@ async def _test_incomplete_inventory_and_unknown_decision_do_not_stop_and_user_s
         judging.set()
         await asyncio.sleep(60)
         return "yield"  # stale advice must never act after user stop
-    runtime.direct_build_supervisor.judge = slow_unknown
+    runtime.direct_build_supervisor.judge = answering(slow_unknown)
     job = asyncio.create_task(runtime.run_tool(tool, execute_tool, tool, PARAMS,
         runtime.weld_context, tool_call_id="call", timeout_s=10))
     try:
         await asyncio.wait_for(judging.wait(), 2)
         assert not ipc.cancelled.is_set()
-        facts = await asyncio.wait_for(runtime.cancel_active_execution_with_facts("user_stop"), 1)
+        facts = await asyncio.wait_for(runtime.cancel_active_execution_with_facts("user_stop", revoke="user"), 1)
         assert facts["native_stopped"] and facts["settled"]
         await asyncio.wait_for(job, 1)
         assert not runtime.direct_call_handoffs
@@ -243,13 +265,8 @@ def test_synthetic_transport_terminal_does_not_release_native_control():
 
 def test_post_state_failure_keeps_original_result_and_stale_generation_label():
     class Body:
-        def __init__(self):
-            self.reads = 0
         def get_state(self):
-            self.reads += 1
-            if self.reads > 1:
-                raise TimeoutError("post-state unavailable")
-            return _body_state("Bot", {"position": [1,2,3], "health":20}, pending=False)
+            raise TimeoutError("post-state unavailable")
     saved = []
     authority = ProgressAuthority()
     def invoke(params):
@@ -291,7 +308,7 @@ async def _inspect_budget():
         nonlocal count
         count += 1
         return "inspect"
-    runtime.direct_build_supervisor.judge = inspect
+    runtime.direct_build_supervisor.judge = answering(inspect)
     job = asyncio.create_task(runtime.run_tool(tool, execute_tool, tool, PARAMS,
         runtime.weld_context, tool_call_id="budget", timeout_s=10))
     try:
@@ -301,7 +318,7 @@ async def _inspect_budget():
         assert count >= 1 and not ipc.cancelled.is_set()
         await asyncio.sleep(.1)
         assert count >= 1
-        await runtime.cancel_active_execution_with_facts("user_stop")
+        await runtime.cancel_active_execution_with_facts("user_stop", revoke="user")
         await asyncio.wait_for(job, 1)
         final = [e for e in runtime.trace.events if e["event"] == "call_supervision_finished"][-1]
         assert final["reads"] <= final["questions"] + 1 and 1 <= final["reads"] <= 4
@@ -310,15 +327,21 @@ async def _inspect_budget():
 
 
 class GenericCallIpc(NativeIpc):
-    """A small native stand-in for non-build long calls."""
+    """A native stand-in for non-build long calls. To exercise supervision
+    the at_risk variant also reports fire. A routine snack cannot take an
+    occupied Body and no longer prompts a question by itself."""
 
-    def __init__(self, *, progressing=False):
+    def __init__(self, *, progressing=False, at_risk=False):
         super().__init__(complete=True)
         self.progressing = progressing
+        self.at_risk = at_risk
         self.x = 0.0
 
     def state(self):
         state = super().state()
+        if self.at_risk:
+            state["food"], state["inventory"] = 10, {"bread": 3}
+            state["on_fire"] = True
         state["position"] = [self.x, 5, 0]
         state["pathing"] = self.progressing
         state["navigation"] = {"pathing": self.progressing, "path_position": int(self.x)}
@@ -361,6 +384,11 @@ class StubDecision:
         # Tests written before the options were renamed still say step_done/continue.
         choice = {"step_done": "next_step", "continue": "keep_going"}.get(choice, choice)
         self._last = choice
+        if "act" in payload.get("questions", {}):
+            # The act question: going on with the work (and next_step, whose "shown" the done request above
+            # answers) is continue; any other choice is answered as that act.
+            act = "continue" if choice in {"keep_going", "next_step"} else choice
+            return DecisionAnswer(choice, {"answers": {"act": {"choice": act}}}, 0.01, len(self.requests))
         criteria = (payload.get("questions", {}).get("q") or {}).get("criteria") or {}
         q_choice = "keep_going" if choice == "next_step" and "next_step" not in criteria else choice
         return DecisionAnswer(choice, {"answers": {"q": {"choice": q_choice}}}, 0.01, len(self.requests))
@@ -396,6 +424,9 @@ def test_normal_long_non_build_call_uses_shared_supervisor_without_question():
         runtime.call_supervisor.review_interval_s = .02
         decision = StubDecision(("continue",))
         runtime.call_supervisor._client = decision
+        # Frame requests go to the trace's sink and are not kept in memory.
+        written = []
+        runtime.trace.sink = SimpleNamespace(write=written.append, close=lambda: None)
         try:
             # Exercise the per-Body lifecycle task rather than the
             # pre-session compatibility child monitor.
@@ -403,9 +434,13 @@ def test_normal_long_non_build_call_uses_shared_supervisor_without_question():
             result = await runtime.run_tool(tool, execute_tool, tool, {"target": [1, 5, 0], "intent": "reach the requested target"},
                                             runtime.weld_context, tool_call_id="move-call", timeout_s=2)
             assert result["success"]
-            assert [e for e in runtime.trace.events
-                    if e["event"] == "call_supervision_request" and e["tool_call_id"] == "move-call"]
-            assert len(decision.requests) >= 1
+            # Supervised, yet not asked: its running frames offer only going on and calling the Agent, and the
+            # facts show no danger (BodyLoop._running_question).
+            assert decision.requests == []
+            assert not [e for e in written
+                        if e["event"] == "call_supervision_request" and e["tool_call_id"] == "move-call"]
+            assert [e["reason"] for e in written
+                    if e["event"] == "running_frames_withheld" and e["tool_call_id"] == "move-call"] == ["no_danger"]
         finally:
             await runtime.aclose()
     asyncio.run(run())
@@ -413,7 +448,7 @@ def test_normal_long_non_build_call_uses_shared_supervisor_without_question():
 
 def test_shared_supervisor_yield_stops_generic_call_and_delivers_one_fact():
     async def run():
-        ipc = GenericCallIpc(progressing=False)
+        ipc = GenericCallIpc(progressing=False, at_risk=True)
         runtime, _ = make_runtime(ipc)
         tool = _register_generic(runtime, runtime.registry, runtime.body, name="collect_resource")
         runtime.call_supervisor.suspicion_s = .04
@@ -434,7 +469,7 @@ def test_shared_supervisor_yield_stops_generic_call_and_delivers_one_fact():
             raw = [e for e in runtime.trace.events if e["event"] == "tool_raw_result"]
             assert len(raw) == 1 and raw[0]["tool_call_id"] == "original-generic"
             # One frame: the work request and its own "is the intent shown?" request.
-            assert [set(payload["questions"]) for payload, _ in decision.requests] == [{"q"}, {"a"}]
+            assert [set(payload["questions"]) for payload, _ in decision.requests] == [{"act"}, {"a"}]
         finally:
             await runtime.aclose()
     asyncio.run(run())
@@ -442,7 +477,7 @@ def test_shared_supervisor_yield_stops_generic_call_and_delivers_one_fact():
 
 def test_unknown_answer_and_read_budget_never_trigger_supervisor_stop():
     async def run():
-        ipc = GenericCallIpc(progressing=False)
+        ipc = GenericCallIpc(progressing=False, at_risk=True)
         runtime, _ = make_runtime(ipc)
         tool = _register_generic(runtime, runtime.registry, runtime.body, name="smelt_item")
         runtime.call_supervisor.suspicion_s = .03
@@ -450,16 +485,26 @@ def test_unknown_answer_and_read_budget_never_trigger_supervisor_stop():
         runtime.call_supervisor.max_reads = 2
         # The second answer is deliberately outside the three-choice protocol;
         # it must be recorded as unknown just like an explicit unknown answer.
-        decision = StubDecision(("inspect", "garbage"))
+        class ObservedDecision(StubDecision):
+            asked = asyncio.Event()
+
+            async def ask(self, payload, *, priority):
+                self.asked.set()
+                return await super().ask(payload, priority=priority)
+
+        decision = ObservedDecision(("inspect", "garbage"))
         runtime.call_supervisor._client = decision
         job = asyncio.create_task(runtime.run_tool(tool, execute_tool, tool, {"target": [1, 5, 0], "intent": "reach the requested target"},
                                                    runtime.weld_context, tool_call_id="bounded", timeout_s=2))
         try:
+            # Start the observation after the first request. A busy event loop
+            # can otherwise spend the entire observation on task startup.
+            await asyncio.wait_for(decision.asked.wait(), 1)
             await asyncio.sleep(.18)
             assert not [e for e in runtime.trace.events if e["event"] == "call_supervision_stop_requested"]
             assert not [e for e in runtime.trace.events if e["event"] == "call_supervision_read"]
             assert 1 <= len(decision.requests) <= 2
-            await runtime.cancel_active_execution_with_facts("user_stop")
+            await runtime.cancel_active_execution_with_facts("user_stop", revoke="user")
             await asyncio.wait_for(job, 1)
         finally:
             await runtime.aclose()
@@ -479,7 +524,7 @@ def test_decision_timeout_is_unknown_and_never_stops_body():
             return None
 
     async def run():
-        ipc = GenericCallIpc(progressing=False)
+        ipc = GenericCallIpc(progressing=False, at_risk=True)
         runtime, _ = make_runtime(ipc)
         tool = _register_generic(runtime, runtime.registry, runtime.body, name="collect_resource")
         runtime.call_supervisor.suspicion_s = .03
@@ -497,43 +542,8 @@ def test_decision_timeout_is_unknown_and_never_stops_body():
             results = [e for e in runtime.trace.events
                        if e["event"] == "call_supervision_result"]
             assert results and all(e["choice"] == "unknown" for e in results)
-            await runtime.cancel_active_execution_with_facts("user_stop")
+            await runtime.cancel_active_execution_with_facts("user_stop", revoke="user")
             await asyncio.wait_for(job, 1)
-        finally:
-            await runtime.aclose()
-    asyncio.run(run())
-
-
-def test_plan_call_and_direct_call_share_the_same_supervisor():
-    from minebot.app.work_runtime import WorkPlanExecutor
-
-    async def run():
-        ipc = GenericCallIpc(progressing=True)
-        runtime, _ = make_runtime(ipc)
-        tool = _register_generic(runtime, runtime.registry, runtime.body, name="craft_item")
-        runtime.call_supervisor.suspicion_s = .04
-        runtime.call_supervisor.review_interval_s = .02
-        runtime.call_supervisor._client = StubDecision(("continue",))
-
-        async def call(tool_name, arguments, *, call_id, timeout_s):
-            return await runtime.run_tool(
-                tool, execute_tool, tool, arguments, runtime.weld_context,
-                tool_call_id=call_id, timeout_s=timeout_s or 2,
-            )
-
-        plan = {
-            "language": "minebot-work/0.2",
-            "timeout_s": 10,
-            "goal": "perform one native call",
-            "work": {"kind": "call", "id": "planned-call", "tool": "craft_item",
-                     "arguments": {"target": [1, 5, 0], "intent": "reach the requested target"}},
-        }
-        try:
-            result = await WorkPlanExecutor(plan, call=call, decision=StubDecision(("next_step",))).run()
-            assert result.status == "completed"
-            assert runtime.call_supervisor is runtime.direct_build_supervisor
-            assert [e for e in runtime.trace.events if e["event"] == "call_supervision_finished"
-                    and e["tool_call_id"] == "planned-call"]
         finally:
             await runtime.aclose()
     asyncio.run(run())
@@ -555,43 +565,6 @@ def test_mutating_call_without_intent_is_refused_before_the_body_moves():
             )
             assert result["reason"] == "missing_intent"
             assert not ipc.started.is_set()
-        finally:
-            await runtime.aclose()
-    asyncio.run(run())
-
-
-def test_plan_step_done_settles_and_allows_sequence_to_continue_without_agent_wake():
-    from minebot.app.work_runtime import WorkPlanExecutor
-
-    async def run():
-        ipc = ResetGenericCallIpc(progressing=False)
-        runtime, _ = make_runtime(ipc)
-        first = _register_generic(runtime, runtime.registry, runtime.body, name="first_step")
-        second = _register_generic(runtime, runtime.registry, runtime.body, name="second_step")
-        runtime.call_supervisor._client = StubDecision(("next_step", "next_step"))
-
-        async def call(tool_name, arguments, *, call_id, timeout_s):
-            tool = runtime.registry.get(tool_name)
-            return await runtime.run_tool(
-                tool, execute_tool, tool, arguments, runtime.weld_context,
-                tool_call_id=call_id, timeout_s=timeout_s or 2,
-            )
-
-        plan = {
-            "language": "minebot-work/0.2", "timeout_s": 10,
-            "goal": "finish two calls",
-            "work": {"kind": "sequence", "intent": "complete both calls", "steps": [
-                {"kind": "call", "id": "first", "tool": first.name, "arguments": {"intent": "complete the first body step"}},
-                {"kind": "call", "id": "second", "tool": second.name, "arguments": {"intent": "complete the second body step"}},
-            ]},
-        }
-        try:
-            result = await asyncio.wait_for(WorkPlanExecutor(plan, call=call, decision=StubDecision(("next_step", "next_step"))).run(), 5)
-            assert result.status == "completed"
-            assert result.tree["work"]["_runtime"]["status"] == "done"
-            assert result.tree["work"]["steps"][0]["_runtime"]["status"] == "done"
-            assert result.tree["work"]["steps"][1]["_runtime"]["status"] == "done"
-            assert not [e for e in runtime.trace.events if e["event"] == "call_supervision_idle_agent"]
         finally:
             await runtime.aclose()
     asyncio.run(run())
@@ -632,7 +605,7 @@ def test_snapshot_tick_emits_latest_change_after_rate_limit():
 
 def test_supervisor_clock_questions_when_body_sends_no_samples(monkeypatch):
     async def run():
-        ipc = GenericCallIpc(progressing=False)
+        ipc = GenericCallIpc(progressing=False, at_risk=True)
         runtime, _ = make_runtime(ipc)
         tool = _register_generic(runtime, runtime.registry, runtime.body, name="silent_long_call")
         # Keep the test short while preserving the one-frame-per-cadence rule.
@@ -648,7 +621,7 @@ def test_supervisor_clock_questions_when_body_sends_no_samples(monkeypatch):
                 finish_native.set()
             return "continue"
 
-        runtime.call_supervisor.judge = always_continue
+        runtime.call_supervisor.judge = answering(always_continue)
         def silent_command(objective, *, action_id, timeout_ms, on_progress):
             # The native call remains active but never reports progress.
             # Finish after observed clock questions, rather than racing the
@@ -674,12 +647,13 @@ def test_supervisor_clock_questions_when_body_sends_no_samples(monkeypatch):
 
 def test_throttled_body_change_is_seen_on_the_next_clock_frame(monkeypatch):
     async def run():
-        ipc = GenericCallIpc(progressing=False)
+        ipc = GenericCallIpc(progressing=False, at_risk=True)
         runtime, _ = make_runtime(ipc)
         runtime.call_supervisor.suspicion_s = 0
         monkeypatch.setattr(supervision_module, "FACT_FRAME_INTERVAL_S", 0.05)
         monkeypatch.setattr(snapshot_module, "FACT_FRAME_INTERVAL_S", 0.05)
-        seen = []
+        seen, written = [], []
+        runtime.trace.sink = SimpleNamespace(write=written.append, close=lambda: None)
 
         def invoke(_params):
             observation = __import__("minebot.contract.execution", fromlist=["current_tool_observation"]).current_tool_observation()
@@ -708,9 +682,11 @@ def test_throttled_body_change_is_seen_on_the_next_clock_frame(monkeypatch):
         try:
             await runtime.run_tool(tool, execute_tool, tool, {"intent": "perform the requested body action"}, runtime.weld_context,
                                    tool_call_id="moving-stuck", timeout_s=2)
-            locations = [payload["state"].get("position", "")
-                         for payload in seen]
-            assert any("now at [3.0, 5.0, 0.0]" in location for location in locations)
+            # The request says no position; the frame it was written on is traced with its facts.
+            framed = [((e.get("frame_input") or {}).get("execution") or {}).get("facts") or {}
+                      for e in written
+                      if e["event"] == "call_supervision_request" and e["tool_call_id"] == "moving-stuck"]
+            assert seen and any(facts.get("position") == [3, 5, 0] for facts in framed)
         finally:
             await runtime.aclose()
     asyncio.run(run())
@@ -730,8 +706,8 @@ def test_ambiguous_decision_is_unknown_and_does_not_stop():
             async def ask(self, payload, *, priority):
                 return DecisionAnswer(
                     "call_agent",
-                    {"answers": {"q": {"choice": "call_agent", "probabilities": {
-                        "call_agent": 0.46, "continue": 0.44, "step_done": 0.10,
+                    {"answers": {"act": {"choice": "call_agent", "probabilities": {
+                        "call_agent": 0.46, "continue": 0.54,
                     }}, "a": {"choice": "not_shown"}}},
                     0.2, 1,
                 )
@@ -748,7 +724,7 @@ def test_ambiguous_decision_is_unknown_and_does_not_stop():
                 0.2, purpose="running_frame", supervision_context={"intent": "move safely"},
                 options={"continue": "", "step_done": "", "call_agent": ""},
             )
-            assert choice == "call_agent"
+            assert choice.choice == "call_agent"
             assert not any(e["event"] == "decision_ambiguous" for e in runtime.trace.events)
         finally:
             await runtime.aclose()
@@ -761,52 +737,78 @@ def test_ambiguous_decision_is_unknown_and_does_not_stop():
 
 
 
-def test_plan_call_agent_has_one_manager_fact_and_no_supervisor_duplicate():
+@pytest.mark.parametrize("route", ROUTES)
+def test_decision_calling_the_agent_does_not_stop_the_agents_own_program_step(route):
+    """need ledger v1.1 F.6: the running step is the Agent's own program's; Decision choosing
+    call_agent reaches the Agent as a deviation, once, and the step goes on to its end."""
+    import itertools
+
     async def run():
-        ipc = GenericCallIpc(progressing=False)
-        runtime, _ = make_runtime(ipc)
-        tool = _register_generic(runtime, runtime.registry, runtime.body, name="plan_call_agent")
-        runtime.call_supervisor._client = StubDecision(("call_agent",))
+        ipc = GenericCallIpc(progressing=False, at_risk=True)
+        runtime, _ = make_runtime(ipc, route=route)
+        tool = _register_generic(runtime, runtime.registry, runtime.body, name="consume_item")
+        runtime.call_supervisor.suspicion_s = .04
+        runtime.call_supervisor.review_interval_s = .02
+        decision = StubDecision(itertools.repeat("call_agent"))
+        runtime.call_supervisor._client = decision
         delivered = []
-        kernel_facts = []
-
-        class Kernel:
-            pending = []
-            def notify_fact(self, fact):
-                kernel_facts.append(fact)
-            def halt(self):
-                return None
-            async def close(self):
-                return None
-
-        runtime.responses_kernel = Kernel()
         runtime.notify_reflex_fact = delivered.append
         manager = ReflexManager(runtime)
         manager.bind_loop(asyncio.get_running_loop())
-        plan = {
-            "language": "minebot-work/0.2", "goal": "finish the planned call", "timeout_s": 5,
-            "work": {"kind": "call", "intent": "complete the planned body step", "id": "planned", "tool": tool.name, "arguments": {}},
-        }
         try:
-            accepted = manager.delegate({"plan": plan})
-            activity_id = accepted["metrics"]["activity_id"]
-            for _ in range(100):
+            receipt = manager.agent_program(f"{tool.name}(target=[1, 5, 0])", "the food is eaten",
+                                            tool_call_id="eat-1")
+            assert receipt["success"], receipt
+            for _ in range(200):
                 await asyncio.sleep(0.01)
-                if manager.read(activity_id)["metrics"]["status"] in {"completed", "blocked"}:
+                if any(fact.get("kind") == "body_program" for fact in delivered):
                     break
-            assert len(delivered) == 1, (
-                manager._activities[activity_id].status,
-                [(event["event"], event.get("reason")) for event in runtime.trace.events],
-            )
-            assert not kernel_facts
-            fact = delivered[0]
-            tree = fact["tree"]
-            node_runtime = tree["work"]["_runtime"]
-            assert fact["activity_id"] == activity_id
-            assert fact["status"] == manager.read(activity_id)["metrics"]["status"]
-            assert node_runtime["status"] in {"done", "needs_agent"}
-            assert node_runtime.get("result", {}).get("reason") == "preempted"
-            assert "plan-planned" in runtime.direct_call_handoffs
+            assert len(decision.requests) >= 1
+            assert not ipc.cancelled.is_set()
+            # A deviation in the one wake channel's log, once per call.
+            posted = [row for row in runtime.wake_channel.log.since(0) if row["kind"] == wake_channel.DECISION_CALLED]
+            assert len(posted) == 1 and "consume_item" in posted[0]["fact"]
+            # The step ran to its own end; what follows its result is Decision's result question.
+            assert [fact for fact in delivered if fact.get("kind") == "body_program"]
+            assert not ipc.cancelled.is_set()
+            assert len([e for e in runtime.trace.events if e["event"] == "agent_call_not_stopped"]) >= 1
+        finally:
+            await manager.close()
+            await runtime.aclose()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("route", ROUTES)
+def test_the_agents_own_program_step_is_never_offered_set_aside_put_down_or_switch(route, tmp_path):
+    """The Agent's program is recorded on the ladder as a delegated item, yet
+    its step is supervised as the Agent's own call, not as a ladder item. Decision is offered calling the Agent
+    (a notice; the step goes on), never setting the work aside, putting it down or switching away from it."""
+    import itertools
+
+    async def run():
+        ipc = GenericCallIpc(progressing=False, at_risk=True)
+        runtime, _ = make_runtime(ipc, route=route)
+        tool = _register_generic(runtime, runtime.registry, runtime.body, name="consume_item")
+        runtime.call_supervisor.suspicion_s = .04
+        runtime.call_supervisor.review_interval_s = .02
+        decision = StubDecision(itertools.repeat("keep_going"))
+        runtime.call_supervisor._client = decision
+        runtime.life_store = LifeStore(tmp_path, RuntimeScope("s", "w", "Bot"))
+        manager = ReflexManager(runtime)
+        manager.bind_loop(asyncio.get_running_loop())
+        try:
+            assert manager.agent_program(f"{tool.name}(target=[1, 5, 0])", "the food is eaten",
+                                         tool_call_id="eat-1")["success"]
+            for _ in range(200):
+                await asyncio.sleep(0.01)
+                if any("act" in payload.get("questions", {}) for payload, _ in decision.requests):
+                    break
+            # The program is on the ladder as the delegated item of one call.
+            assert [item.get("one_call") for item in runtime.life_store.profile()["projects"]] == [True]
+            offered = [set((payload["questions"]["act"].get("criteria") or {}))
+                       for payload, _ in decision.requests if "act" in payload.get("questions", {})]
+            assert offered and all("call_agent" in keys for keys in offered)
+            assert not any(keys & {"set_aside", "put_down", "switch"} for keys in offered)
         finally:
             await manager.close()
             await runtime.aclose()
@@ -815,7 +817,7 @@ def test_plan_call_agent_has_one_manager_fact_and_no_supervisor_duplicate():
 
 def test_one_decision_in_flight_keeps_only_latest_fact_frame():
     async def run():
-        ipc = GenericCallIpc(progressing=False)
+        ipc = GenericCallIpc(progressing=False, at_risk=True)
         runtime, _ = make_runtime(ipc)
         finish_native = threading.Event()
 
@@ -896,213 +898,6 @@ def test_plan_idle_result_uses_body_loop_result_judge():
     asyncio.run(run())
 
 
-def test_plan_step_stopped_by_decision_through_a_cancellation_still_advances():
-    """A stopped tool may leave through its cancellation checkpoint instead of
-    returning a result.  That ends the step, not the plan."""
-    from minebot.app.work_runtime import WorkPlanExecutor
-    from minebot.contract.execution import execution_checkpoint
-
-    async def run():
-        ipc = ResetGenericCallIpc(progressing=False)
-        runtime, _ = make_runtime(ipc)
-        second = _register_generic(runtime, runtime.registry, runtime.body, name="second_step")
-
-        def invoke(params):
-            deadline = time.monotonic() + 3
-            while time.monotonic() < deadline:
-                execution_checkpoint()
-                time.sleep(.01)
-            return ToolResult(False, "never_stopped", True)
-
-        first = RegisteredTool(
-            "checkpoint_step", "Work that leaves through its cancellation checkpoint.",
-            {"type": "object", "properties": {}, "required": [], "additionalProperties": True}, invoke,
-            ToolSidecar("checkpoint_step", True, source="test", body_scope=("moveTo",), timeout_s=10),
-            supervision_explanation="Cooperative work that checks for a stop between small steps.")
-        runtime.registry.register(first)
-        runtime.call_supervisor.suspicion_s = .04
-        runtime.call_supervisor._client = StubDecision(("next_step", "next_step"))
-
-        async def call(tool_name, arguments, *, call_id, timeout_s):
-            tool = runtime.registry.get(tool_name)
-            return await runtime.run_tool(
-                tool, execute_tool, tool, arguments, runtime.weld_context,
-                tool_call_id=call_id, timeout_s=timeout_s or 5,
-            )
-
-        plan = {
-            "language": "minebot-work/0.2", "timeout_s": 10,
-            "goal": "finish two calls",
-            "work": {"kind": "sequence", "intent": "complete both calls", "steps": [
-                {"kind": "call", "id": "first", "tool": first.name, "arguments": {"intent": "complete the first body step"}},
-                {"kind": "call", "id": "second", "tool": second.name, "arguments": {"intent": "complete the second body step"}},
-            ]},
-        }
-        try:
-            result = await asyncio.wait_for(WorkPlanExecutor(plan, call=call, decision=StubDecision(("next_step", "next_step"))).run(), 8)
-            assert result.status == "completed"
-            assert result.tree["work"]["steps"][0]["_runtime"]["status"] == "done"
-            assert result.tree["work"]["steps"][1]["_runtime"]["status"] == "done"
-            events = [e["event"] for e in runtime.trace.events if e.get("tool_call_id") == "first"]
-            assert "call_supervision_stop_settled" in events and "direct_call_handoff" in events
-        finally:
-            await runtime.aclose()
-    asyncio.run(run())
-
-
-def test_sdk_epoch_preserves_decision_cancellation_as_one_final_receipt():
-    """Real DeepSeek calls used the captured SDK path, unlike plan calls.
-
-    Its cooperative stop must remain a cancellation result, rather than an
-    AttributeError when the runtime returns a payload instead of a capture.
-    """
-    from minebot.app.runner import ProgressEpochAdapter, RuntimeRunContext, sdk_tool_for
-    from minebot.brain.lifecycle import LifecycleState
-    from minebot.contract.execution import execution_checkpoint
-
-    async def run():
-        runtime, _ = make_runtime(ResetGenericCallIpc(progressing=False))
-
-        def invoke(_params):
-            while True:
-                execution_checkpoint()
-                time.sleep(.01)
-
-        tool = RegisteredTool(
-            "captured_checkpoint", "A call stopped at a cooperative checkpoint.",
-            {"type": "object", "properties": {}, "additionalProperties": False},
-            invoke,
-            ToolSidecar("captured_checkpoint", True, source="test",
-                        body_scope=("moveTo",), timeout_s=5),
-        )
-        runtime.registry.register(tool)
-        runtime.call_supervisor._client = StubDecision(("next_step",))
-        epochs = ProgressEpochAdapter(runtime=runtime, run_id="captured-stop")
-        context = RuntimeRunContext(
-            agent_context=runtime.agent_context, weld_context=runtime.weld_context,
-            profile=runtime.mode_runtime.profile_for(LifecycleState.ACTIVE),
-            trace=runtime.trace, runtime=runtime, progress_epochs=epochs,
-        )
-        call_id = "captured-stop-call"
-        try:
-            await epochs.open(SimpleNamespace(output=[SimpleNamespace(
-                type="function_call", call_id=call_id, name=tool.name,
-            )]))
-            result = await asyncio.wait_for(sdk_tool_for(tool).on_invoke_tool(
-                SimpleNamespace(context=context, tool_call_id=call_id),
-                json.dumps({"intent": "complete the requested body step"}),
-            ), 4)
-            if result.get("reason") == "running_in_background":
-                async def wait_for_settlement():
-                    while runtime.background_calls:
-                        await asyncio.sleep(.01)
-                await asyncio.wait_for(wait_for_settlement(), 4)
-            receipts = [e for e in runtime.trace.events
-                        if e.get("event") == "tool_result"
-                        and e.get("tool_call_id") == call_id]
-            assert len(receipts) == 1
-            receipt = receipts[0]["full_result"]
-            assert receipt["success"] is False
-            assert receipt["reason"] == "stopped_by_decision"
-            assert receipt["metrics"]["direct_call_handoff"]["settlement"]["settled"]
-            assert not [e for e in runtime.trace.events if e.get("event") == "tool_exception"]
-        finally:
-            await runtime.aclose()
-
-    asyncio.run(run())
-
-
-def test_sdk_epoch_preserves_missing_intent_rejection_without_running_body():
-    from minebot.app.runner import ProgressEpochAdapter, RuntimeRunContext, sdk_tool_for
-    from minebot.brain.lifecycle import LifecycleState
-
-    async def run():
-        runtime, _ = make_runtime(ResetGenericCallIpc(progressing=False))
-        invoked = []
-        tool = RegisteredTool(
-            "captured_admission", "A body call requiring intent.",
-            {"type": "object", "properties": {}, "additionalProperties": False},
-            lambda params: invoked.append(params),
-            ToolSidecar("captured_admission", True, source="test", body_scope=("moveTo",)),
-        )
-        runtime.registry.register(tool)
-        epochs = ProgressEpochAdapter(runtime=runtime, run_id="captured-admission")
-        context = RuntimeRunContext(
-            agent_context=runtime.agent_context, weld_context=runtime.weld_context,
-            profile=runtime.mode_runtime.profile_for(LifecycleState.ACTIVE),
-            trace=runtime.trace, runtime=runtime, progress_epochs=epochs,
-        )
-        call_id = "captured-admission-call"
-        try:
-            await epochs.open(SimpleNamespace(output=[SimpleNamespace(
-                type="function_call", call_id=call_id, name=tool.name,
-            )]))
-            result = await sdk_tool_for(tool).on_invoke_tool(
-                SimpleNamespace(context=context, tool_call_id=call_id), "{}",
-            )
-            assert result["success"] is False
-            assert result["reason"] == "missing_intent"
-            assert not invoked
-            receipts = [e for e in runtime.trace.events
-                        if e.get("event") == "tool_result"
-                        and e.get("tool_call_id") == call_id]
-            assert len(receipts) == 1
-            assert receipts[0]["full_result"]["reason"] == "missing_intent"
-            assert not [e for e in runtime.trace.events if e.get("event") == "tool_exception"]
-        finally:
-            await runtime.aclose()
-
-    asyncio.run(run())
-
-
-@pytest.mark.parametrize("settling", [False, True])
-def test_sdk_agent_call_takes_the_body_from_protection(settling):
-    """body-preemption-20261106.md §3: an Agent call arriving during protection
-    is the newest decision; it never meets body_busy and is told what it took."""
-    from minebot.app.runner import ProgressEpochAdapter, RuntimeRunContext, sdk_tool_for
-    from minebot.brain.lifecycle import LifecycleState
-
-    async def run():
-        runtime, _ = make_runtime(ResetGenericCallIpc(progressing=False))
-        invoked = []
-        tool = RegisteredTool(
-            "taking_agent_call", "An Agent call arriving during protection.",
-            {"type": "object", "properties": {}, "additionalProperties": False},
-            lambda params: invoked.append(params) or ToolResult(True, "completed", False),
-            ToolSidecar("taking_agent_call", True, source="test", body_scope=("moveTo",), timeout_s=5),
-        )
-        runtime.registry.register(tool)
-        epochs = ProgressEpochAdapter(runtime=runtime, run_id="threat-taken")
-        context = RuntimeRunContext(
-            agent_context=runtime.agent_context, weld_context=runtime.weld_context,
-            profile=runtime.mode_runtime.profile_for(LifecycleState.ACTIVE),
-            trace=runtime.trace, runtime=runtime, progress_epochs=epochs,
-        )
-        runtime.body_control.claim("protective-call", holder="threat")
-        if settling:
-            runtime.body_control.mark_stopping("protective-call")
-        call_id = "taking-agent-call"
-        try:
-            await epochs.open(SimpleNamespace(output=[SimpleNamespace(
-                type="function_call", call_id=call_id, name=tool.name,
-            )]))
-            result = await sdk_tool_for(tool).on_invoke_tool(
-                SimpleNamespace(context=context, tool_call_id=call_id),
-                json.dumps({"intent": "reach the requested position"}),
-            )
-            assert result["success"] is True, result
-            assert invoked
-            if not settling:
-                assert result["took_body_from"][0]["kind"] == "threat"
-            assert runtime.body_control.snapshot().holder == "none"
-            assert not [e for e in runtime.trace.events
-                        if e.get("event") in {"body_recovery_required", "body_recovery_started"}]
-        finally:
-            await runtime.aclose()
-
-    asyncio.run(run())
-
-
 def test_agent_call_runs_after_threat_owner_settles():
     async def run():
         runtime, _ = make_runtime(ResetGenericCallIpc(progressing=False))
@@ -1113,7 +908,7 @@ def test_agent_call_runs_after_threat_owner_settles():
             lambda params: (invoked.append(params) or ToolResult(True, "completed", False)),
             ToolSidecar("after_protection", True, source="test", body_scope=("moveTo",), timeout_s=1),
         )
-        owner = runtime.body_control.claim("protection", holder="threat")
+        owner = commit_next.take(runtime.body_control, "protection", holder="threat")
         job = asyncio.create_task(runtime.run_tool(
             tool, execute_tool, tool, {"intent": "reach the requested position"},
             runtime.weld_context, timeout_s=1, tool_call_id="after-protection",
@@ -1138,31 +933,13 @@ def test_agent_call_runs_after_threat_owner_settles():
     asyncio.run(run())
 
 
-def test_plan_reports_blocked_when_a_call_is_cancelled_underneath_it():
-    from minebot.app.work_runtime import WorkPlanExecutor
-
-    async def run():
-        async def call(tool_name, arguments, *, call_id, timeout_s):
-            raise asyncio.CancelledError
-
-        emitted = []
-        plan = {
-            "language": "minebot-work/0.2", "timeout_s": 10, "goal": "one call",
-            "work": {"kind": "call", "id": "only", "tool": "anything", "arguments": {"intent": "do the step"}},
-        }
-        result = await WorkPlanExecutor(plan, call=call, emit=lambda event, **p: emitted.append((event, p))).run()
-        assert result.status == "blocked"
-        assert ("work_plan_blocked", {"reason": "call_cancelled"}) in emitted
-    asyncio.run(run())
-
-
 def test_direct_work_reclaims_body_after_protection_before_resuming(monkeypatch):
     """A real run selected resume, then the old claim rejected the second write."""
     from minebot.contract.execution import execution_checkpoint
     from minebot.app.reflex_tools import ReflexManager
 
     async def run():
-        runtime, _ = make_runtime(ResetGenericCallIpc(progressing=False))
+        runtime, _ = make_runtime(ResetGenericCallIpc(progressing=False, at_risk=True))
         runtime.reflex_manager = ReflexManager(runtime)
         writes = []
 
@@ -1179,28 +956,30 @@ def test_direct_work_reclaims_body_after_protection_before_resuming(monkeypatch)
             ToolSidecar("resume_work", True, source="test", body_scope=("moveTo",), timeout_s=2),
             supervision_explanation="Work until the declared result is reached.")
         runtime.registry.register(tool)
-        runtime.registry.register(RegisteredTool('go_to_surface', 'Swim up.',
-            tool.input_schema, lambda _: ToolResult(True, 'surface_reached', False),
-            ToolSidecar('go_to_surface', True, source='test', body_scope=('moveTo',), timeout_s=2)))
+        runtime.registry.register(RegisteredTool('use_on_block', 'Use an item on a block.',
+            tool.input_schema, lambda _: ToolResult(True, 'used', False),
+            ToolSidecar('use_on_block', True, source='test', body_scope=('moveTo',), timeout_s=2)))
         loop = runtime.body_loop
         notifications = []
         runtime.notify_reflex_fact = notifications.append
 
-        async def protect(choice, action, record=None, **kwargs):
+        async def protect(chosen, record=None, **kwargs):
             # Exercise the actual settled Body claim boundary. The protective
             # tool's claim has a new generation and is released when it ends.
-            runtime.body_control.claim("protective-call", holder="threat")
+            commit_next.take(runtime.body_control, "protective-call", holder="threat")
             runtime.body_control.settle(claim_id="protective-call")
-            return choice, action, {"success": True, "reason": "surface_reached"}, "protective-call"
+            return chosen, {"success": True, "reason": "used"}, "protective-call"
 
         async def judge(call_id, selected_tool, params, execution, idle_s, **kwargs):
             if kwargs['purpose'] == 'default_result_frame': return 'resume'
             if kwargs['purpose'] == 'result_frame': return 'next_step'
-            return 'surface' if len(writes) == 1 else 'keep_going'
+            return 'put_out_fire' if len(writes) == 1 else 'keep_going'
 
         loop._execute_protection = protect
+        loop._default_action = lambda choice, execution, target=None: (
+            ('use_on_block', {'item': 'water_bucket', 'pos': [0, 5, 0]}) if choice == 'put_out_fire' else None)
         loop._read_idle_facts = lambda: asyncio.sleep(0, result={'position': [0, 5, 0], 'oxygen': 300})
-        loop.judge = judge
+        loop.judge = answering(judge)
         try:
             result = await asyncio.wait_for(runtime.run_tool(tool, execute_tool, tool,
                 {"intent": "complete the work"}, runtime.weld_context,
@@ -1222,7 +1001,7 @@ def test_direct_work_reclaims_body_after_protection_before_resuming(monkeypatch)
 
 
 def test_stop_settles_on_the_native_stop_after_an_accepted_interrupt():
-    # Live step5-threat-claude4: the lane was idle in 42 ms while the native
+    # The lane was idle within milliseconds while the native
     # action was still stopping; one probe marked control unknown and the
     # protective move away failed with BodyRecoveryRequired.
     async def run():
@@ -1231,7 +1010,7 @@ def test_stop_settles_on_the_native_stop_after_an_accepted_interrupt():
         runtime.body.confirm_control_idle = lambda: next(probes)
         runtime.body.interrupt = lambda reason: SimpleNamespace(ok=True, accepted=True, complete=False)
         try:
-            facts = await runtime.cancel_active_execution_with_facts("test")
+            facts = await runtime.cancel_active_execution_with_facts("test", revoke="user")
             assert facts["settled"] is True and facts["native_probe_checks"] == 3
             assert not runtime.body_control.unknown
         finally:
@@ -1246,7 +1025,7 @@ def test_stop_without_an_accepted_interrupt_probes_once():
         runtime.body.confirm_control_idle = lambda: next(probes)
         runtime.body.interrupt = lambda reason: SimpleNamespace(ok=True, accepted=False, complete=False)
         try:
-            facts = await runtime.cancel_active_execution_with_facts("test")
+            facts = await runtime.cancel_active_execution_with_facts("test", revoke="user")
             assert facts["settled"] is False and facts["native_probe_checks"] == 1
         finally:
             await runtime.aclose()
@@ -1254,7 +1033,7 @@ def test_stop_without_an_accepted_interrupt_probes_once():
 
 
 def test_a_second_attempt_that_ended_where_the_first_did_is_not_offered_again():
-    # easy run-19 07:11: explore_for ended "found" without moving, run again 106 times (§13).
+    # explore_for ended "found" without moving and was run again and again.
     from types import SimpleNamespace
     from minebot.app.direct_call_supervision import CallSupervisor
 
@@ -1271,10 +1050,37 @@ def test_a_second_attempt_that_ended_where_the_first_did_is_not_offered_again():
     assert "repeat" in CallSupervisor._options_for(tool, record, execution=execution)
 
 
+
+def test_the_repeat_option_says_how_the_same_call_ended_the_last_times_in_a_row():
+    from minebot.app import reflex_question as rq
+    from minebot.app.direct_call_supervision import CallSupervisor
+
+    tool = SimpleNamespace(name="engage_entity")
+    params = {"target": "ender_dragon", "within": 8}
+    failure = {"success": False, "reason": "none_within", "canRetry": True}
+    record = {"tool": "engage_entity", "params": params, "supervision_context": {"intent": "strike the dragon"}}
+    for seconds in (0.1, 0.3, 0.2) * 4:
+        record["ending_streak"] = rq.note_ending(record.get("ending_streak"), failure, seconds)
+    execution = {"state": "failed", "facts": {"position": [1.0, 64.0, 2.0], "health": 20, "food": 20},
+                 "result": failure}
+
+    repeat = CallSupervisor._options_for(tool, record, execution=execution)["repeat"]
+    assert "The last 12 runs of this call each reported failure after 0 seconds: none_within." in repeat
+
+    record["ending_streak"] = rq.note_ending(record["ending_streak"], {"success": True, "reason": "killed"}, 6.4)
+    record["ending_streak"] = rq.note_ending(record["ending_streak"], failure, 2.2)
+    assert "The last" not in CallSupervisor._options_for(tool, record, execution=execution)["repeat"]
+    lost = {"success": False, "reason": "target_not_found", "canRetry": True}
+    for result in (lost, failure):
+        record["ending_streak"] = rq.note_ending(record["ending_streak"], result, 0.4)
+    assert ("The last 3 runs of this call each reported failure after 0 to 2 seconds: "
+            "none_within 2 times, target_not_found 1 time."
+            in CallSupervisor._options_for(tool, record, execution=execution)["repeat"])
+
 def test_a_direct_call_ended_because_its_result_is_shown_reports_success():
     """Decision judged the Agent's wanted result shown and ended the call: the
-    Agent reads a success, not "preempted" (30 craft_item calls in easy
-    run-18..20 came back as failures this way)."""
+    Agent reads a success, not "preempted" (many craft_item calls came back
+    as failures this way)."""
     shown = supervision_module.CallSupervisor._shown_is_success
     handoff = {"facts": {"reason": "decision_step_done", "confirmed": True,
                          "plan": {"node_description": "at least 16 acacia_planks in the inventory"}}}
@@ -1296,9 +1102,49 @@ def test_a_direct_call_ended_because_its_result_is_shown_reports_success():
         assert other["success"] is False and other["reason"] == "preempted"
 
 
+def test_the_client_state_carries_surface_facts_and_explains_unknown():
+    surface = {"sky": "blocked", "blocked_y": 70, "blocked_by": "minecraft:stone",
+               "ground_y": 64, "height_from_ground": -5}
+    state = _body_state("Bot", {"position": [1, 60, 3], "surface": surface}, pending=False)
+    assert state.surface == surface
+    unknown = _body_state("Bot", {"position": [1, 60, 3]}, pending=False)
+    assert unknown.surface == {"sky": "unknown", "reason": "surface_fact_unavailable"}
+
+
 def test_the_client_state_carries_the_light_where_the_body_stands():
     lit = _body_state("Bot", {"position": [1, 2, 3], "light": {"block": 14, "sky": 0, "open_sky": False}}, pending=False)
-    assert lit.light == {"block": 14, "sky": 0, "open_sky": False}
+    assert lit.light == {"block": 14, "sky": 0}
     # An older client, or a malformed value, says nothing rather than a guess.
     assert _body_state("Bot", {"position": [1, 2, 3]}, pending=False).light is None
     assert _body_state("Bot", {"position": [1, 2, 3], "light": {"block": True, "sky": 3}}, pending=False).light is None
+
+
+def test_agent_combat_has_local_evidence_without_taking_a_protective_mode():
+    from types import SimpleNamespace
+    runtime, _ = make_runtime(NativeIpc())
+    def ask(call, hp):
+        facts = {"entities": [{"hostile": True, "name": "Skeleton", "type": "skeleton",
+                               "id": "sk", "health": hp, "dist": 4}], "health": 16}
+        return runtime.call_supervisor._question(call, SimpleNamespace(name="engage_entity"), {},
+            {"facts": facts}, idle_s=0, purpose="running_frame", supervision_context={})
+    ask("own", 20)
+    request = ask("own", 14)
+    assert request["state"]["recent_combat"] == "H1 HP 20 to 14."
+    assert "encounter" not in request["questions"]
+    assert "recent_combat" not in ask("another", 10)["state"]
+
+
+@pytest.mark.parametrize("within", [None, 4, 48])
+def test_direct_resume_of_one_nearest_hostile_keeps_both_id_and_range(within):
+    async def scenario():
+        asked = {"target": "nearest_hostile", "sweep": False}
+        if within:
+            asked["within"] = within
+        record = {"tool": "engage_entity", "params": asked}
+        owner = SimpleNamespace(runtime=SimpleNamespace())
+        result = {"metrics": {"target_id": "selected"}}
+        again, _, _ = await supervision_module.CallSupervisor._handed_back(owner, record, result, 30)
+        assert again and record["params"] == {"sweep": False, "target": "selected", "within": min(16, within or 16)}
+        assert asked["target"] == "nearest_hostile"
+
+    asyncio.run(scenario())

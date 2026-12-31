@@ -10,6 +10,7 @@ from uuid import uuid4
 from minebot.app.runtime_state import RuntimeScope, RuntimeStateStore
 from minebot.app.work_queue import WorkIntentKind, WorkIntentQueue, WorkIntentState
 from minebot.brain.volition import StanceWakeGate
+from minebot.app import counterexample, world_record
 from minebot.contract import Event
 
 
@@ -55,14 +56,19 @@ TASK_TERMINAL_BODY_EVENTS = {
 
 MATERIAL_BODY_EVENTS = ALWAYS_MATERIAL_BODY_EVENTS | TASK_TERMINAL_BODY_EVENTS
 
-# What happens to what a player drops on death, by the game's rules (vision-and-home-20261028.md §7.7).
+# What happens to what a player drops on death, by the game's rules.
 DEATH_DROPS = ("Dropped items that fall into lava or fire burn up, and those that fall into the void are lost; "
                "the rest disappear about 5 minutes after the death, if that area stays loaded the whole time.")
 # Facts the Body loop adds on waking: the respawn point, home, the death place, home's storage.
 # Said once in the death notice when the Agent's look-down walk setting was on
-# (set_walk_gaze; user 2026-11-05: 死亡之后刷新).
-WALK_GAZE_RESET_ON_DEATH = "Walking gaze is back to level after the death; turn look-down on again if you want it."
-WAKING_KEYS = ("respawn_point", "home", "death_place", "home_storage")
+# (set_walk_gaze).
+WALK_GAZE_RESET_ON_DEATH = ("Your Body settings ended with the death: walks look level, the eyes no longer keep"
+                            " off faces, and the Body steps out of places that take health by itself again;"
+                            " set them again if you want them.")
+# What the Body says on waking; "stance" is the Agent's own setting that
+# ended with the death (body_loop._stance_after_death);
+# "plan": its own ladder items and rules wait for its next ledger write (_plan_after_death).
+WAKING_KEYS = ("respawn_point", "home", "death_place", "home_storage", "stance", "plan")
 # Said in the death notice when the Agent's keep_moving was on (the client resets the legs to stand).
 MOVEMENT_RESET_ON_DEATH = "The legs are back to standing after the death; set_movement keep_moving again if you want it."
 
@@ -82,12 +88,15 @@ def agent_event_data(event: Event) -> dict[str, object]:
     if event.name not in {"death", "respawned"}:
         return dict(event.data)
     keys = ("position", "dimension", "sampled_at_ms", "health", "oxygen",
-            "food", "head_in_liquid", "on_ground", "in_lava", "on_fire", "cloud",
+            "food", "head_in_liquid", "on_ground", "in_lava", "on_fire", "hurting_place", "inside_block", "inside_portal",
             "hurt_source", "cause_of_death")
     data = {key: event.data[key] for key in keys if key in event.data}
     if event.name == "respawned":
         data.update({key: event.data[key] for key in WAKING_KEYS if key in event.data})
     if event.name == "death":
+        sequence = world_record.damage_sequence(event.data) or event.data.get("damage_sequence")
+        if sequence:
+            data["damage_sequence"] = sequence
         cause = _death_cause_sentence(event.data)
         if cause:
             data["cause_of_death"] = cause
@@ -101,6 +110,15 @@ def agent_event_data(event: Event) -> dict[str, object]:
         if isinstance(carried, dict):
             data["carried"] = dict(carried)
         data["drops"] = DEATH_DROPS
+        if isinstance(event.data.get("protection_pause"), dict):
+            data["protection_pause"] = dict(event.data["protection_pause"])
+        # The Agent's own rule or item that Decision had chosen when the Body died (counterexample.AgentChoices.take):
+        # the death notice is the one notice of this incident, so it carries what the Agent needs to change it.
+        chosen = event.data.get("agent_choice")
+        if isinstance(chosen, dict):
+            data["counterexample"] = counterexample.counterexample(chosen, cause or "The Body died.")
+        elif isinstance(event.data.get("counterexample"), dict):
+            data["counterexample"] = event.data["counterexample"]
         if "walking_gaze" in event.data:
             data["walking_gaze"] = event.data["walking_gaze"]
         if "movement" in event.data:
@@ -126,7 +144,9 @@ def movement_ended_data(data: dict[str, object]) -> dict[str, object]:
     out["keep_moving"] = {key: moving[key] for key in ("center", "radius", "points_visited", "last_refusals") if key in moving}
     reason = str(data.get("reason") or "unknown")
     words = {"cannot_move": "the Body could not move for 10 seconds",
-             "no_safe_point": "no safe point to walk to was left inside the area"}.get(reason, reason)
+             "no_safe_point": "no safe point to walk to was left inside the area",
+             "hunt": "the Body was sent after a creature that is no enemy (a hunt), and circling "
+                     "would carry it away from the animal"}.get(reason, reason)
     position = data.get("position")
     where = f" at {[round(float(v)) for v in position]}" if isinstance(position, (list, tuple)) and len(position) == 3 else ""
     out["message"] = f"keep_moving ended{where}: {words}. The Body stands now; set_movement again to move on."
@@ -137,6 +157,8 @@ def _death_cause_sentence(data: dict[str, object]) -> str | None:
     """Render the observed death source for the Agent's wake text."""
     source = data.get("hurt_source")
     if isinstance(source, dict):
+        if source.get("damage_type") and not (source.get("name") or source.get("type")):
+            return f"The final observed damage was {source['damage_type']}."
         label = str(source.get("name") or source.get("type") or "an observed source")
         source_id = source.get("id")
         detail = f" ({source_id})" if source_id else ""
@@ -184,9 +206,9 @@ class BodyEventPump:
         self.queue = queue
         self.store = store
         self.scope = scope
-        # F4: None (default) means no ambient wake sources at all — exactly
+        # None (default) means no ambient wake sources at all — exactly
         # today's behavior. A gate is installed only when an owner grants a
-        # stance (brain-cognitive-framework.md §7.4).
+        # stance.
         self.stance_gate = stance_gate
         head = body.event_head(f"app-{uuid4().hex}")
         self.epoch = str(head["epoch"])
@@ -270,7 +292,11 @@ class BodyEventPump:
         return self.body.poll_events()
 
     def acknowledge_cursor(self) -> None:
-        self.store.set_event_cursor(
+        # Queued behind the intents enqueued for these events (the store's one
+        # writer keeps order), so a restart never skips an event whose intent
+        # was not written; the loop does not wait for the commit.
+        self.store.defer(
+            self.store.set_event_cursor,
             self.scope,
             last_seq=self.body.last_seq,
             last_chat_seq=self.body.last_chat_seq,
@@ -288,7 +314,7 @@ def _coalesce_material_events(
 ) -> list[Event]:
     """Select material events.
 
-    F4 stance grants can add ambient wake sources (`stance_gate`); with no
+    Active stance grants can add ambient wake sources (`stance_gate`); with no
     grant the gate declines everything and selection is byte-identical to the
     pre-stance behavior. Already-material events are never gated — throttling
     death, bodyMissing, or an awaited terminal would suppress survival and

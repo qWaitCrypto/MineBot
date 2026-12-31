@@ -1,4 +1,4 @@
-"""The Bot's own blocks, kept across restarts from confirmed world edits (pro plan P4).
+"""The Bot's own blocks, kept across restarts from confirmed world edits.
 
 The only source of new ownership is an action's ``world_edit_receipt``: block changes the client
 saw the server confirm, numbered per action. A block counts as the Bot's when
@@ -11,12 +11,12 @@ results are never read for ownership.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any
 from uuid import uuid4
 
 from minebot.app.runtime_state import PlacementEdit
-from minebot.game.governance import DEFAULT_DIMENSION, GovernancePolicy
+from minebot.game.own_blocks import DEFAULT_DIMENSION, OwnBlocks
 from minebot.game.real_client_body import WORLD_EDIT_RECEIPT
 
 _PURPOSE_BY_ACTION = {"build": "build", "placeBlock": "place"}
@@ -24,16 +24,10 @@ _NOT_A_BLOCK = frozenset({"air", "cave_air", "void_air"})
 
 
 class OwnershipLedger:
-    """Turns receipts into ledger edits and mirrors stored rows into governance."""
+    """Turns receipts into ledger edits and mirrors stored rows into the own-block record."""
 
-    def __init__(
-        self,
-        governance: GovernancePolicy,
-        *,
-        protected_positions_sink: Callable[[tuple[tuple[int, int, int], ...]], None] | None = None,
-    ) -> None:
-        self.governance = governance
-        self._protected_positions_sink = protected_positions_sink
+    def __init__(self, own_blocks: OwnBlocks) -> None:
+        self.own_blocks = own_blocks
         self._applied_receipts: set[tuple[str, str, tuple[int, int, int], int | None]] = set()
 
     def edits_from(self, result: Mapping[str, Any]) -> list[PlacementEdit]:
@@ -47,13 +41,17 @@ class OwnershipLedger:
         """Revoke ownership when an explicit Body observation contradicts it.
 
         Missing cells and unknown types say nothing. Observations can remove
-        ownership, but only a placement receipt can establish it.
+        ownership, but only a placement receipt can establish it. A block
+        search that read its whole box and found none of the kinds it looked
+        for observes every own block of those kinds in the box gone (go_to_bed
+        finding no bed where the record keeps one).
         """
         observed = {}
-        for dimension, pos, block in _block_observations(result, self.governance._current_dimension()):
+        for dimension, pos, block in _block_observations(result, self.own_blocks.current_dimension()):
             observed[dimension, pos] = block
+        searches = list(_whole_searches(result, self.own_blocks.current_dimension()))
         placements = {(dimension, pos): entry.block_type
-                      for dimension, entries in self.governance.all_bot_placements().items()
+                      for dimension, entries in self.own_blocks.all_bot_placements().items()
                       for pos, entry in entries.items()}
         for edit in after:
             key = (edit.dimension, edit.pos)
@@ -61,47 +59,35 @@ class OwnershipLedger:
                 placements[key] = edit.block_type
             else:
                 placements.pop(key, None)
+        gone = {key: block_type for key, block_type in placements.items()
+                if (key in observed and block_type.removeprefix("minecraft:") != observed[key])
+                or any(_inside(search, key, block_type) for search in searches)}
         action_id = f"observation-{uuid4()}"
         return [PlacementEdit(op="remove", dimension=dimension, pos=pos,
                               block_type=block_type, purpose="", action_id=action_id,
                               instance=None, edit_index=None)
-                for (dimension, pos), block in observed.items()
-                if (block_type := placements.get((dimension, pos))) is not None
-                and block_type.removeprefix("minecraft:") != block]
+                for (dimension, pos), block_type in gone.items()]
 
     def applied(self, edits: Iterable[PlacementEdit]) -> None:
         for edit in edits:
             self._applied_receipts.add((edit.action_id, edit.dimension, edit.pos, edit.edit_index))
             if edit.op == "place":
-                self.governance.record_bot_placement(
+                self.own_blocks.record_bot_placement(
                     edit.pos, edit.block_type, edit.purpose, self._bot(), dimension=edit.dimension)
             else:
-                self.governance.forget_bot_placement(edit.pos, dimension=edit.dimension)
-        self._sync_protected_positions()
+                self.own_blocks.forget_bot_placement(edit.pos, dimension=edit.dimension)
 
     def load(self, rows: Iterable[Mapping[str, Any]]) -> int:
         loaded = 0
         for row in rows:
             pos = tuple(int(v) for v in row["pos"])
-            self.governance.record_bot_placement(
+            self.own_blocks.record_bot_placement(
                 pos, str(row["block_type"]), str(row["purpose"]), self._bot(), dimension=str(row["dimension"]))
             loaded += 1
-        self._sync_protected_positions()
         return loaded
 
-    def _sync_protected_positions(self) -> None:
-        if self._protected_positions_sink is None:
-            return
-        # Travel protection is position-specific. Keep the wire bounded while
-        # retaining a deterministic prefix for unusually large ledgers.
-        protected = tuple(sorted(
-            pos for pos, entry in self.governance.bot_placements.items()
-            if not self.governance.can_break(pos, entry.block_type, "travel").allowed
-        )[:4096])
-        self._protected_positions_sink(protected)
-
     def _bot(self) -> str:
-        return str(getattr(self.governance, "bot_name", None) or "")
+        return str(self.own_blocks.bot_name or "")
 
 
 def _receipts(value: object, around: Mapping[str, Any] | None = None):
@@ -164,6 +150,31 @@ def _block_observations(value: object, dimension: str):
         yield from cell_block(target, value["block_after"])
     if "observed_after" in value:
         yield from cell_block(value.get("observe_pos"), value["observed_after"])
+
+
+def _whole_searches(value: object, dimension: str):
+    """Each block search in a result that read its whole box and found none:
+    (dimension, the cell it searched from, radius, y radius, the kinds)."""
+    if isinstance(value, Mapping):
+        dimension = str(value.get("dimension") or dimension)
+        center = _cell(value.get("searched_from"))
+        radius, y_radius, kinds = value.get("search_radius"), value.get("y_radius"), value.get("block_types")
+        if (center is not None and type(radius) is int and type(y_radius) is int and isinstance(kinds, list)
+                and kinds and all(isinstance(kind, str) for kind in kinds)):
+            yield dimension, center, radius, y_radius, frozenset(kind.removeprefix("minecraft:") for kind in kinds)
+        for item in value.values():
+            yield from _whole_searches(item, dimension)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _whole_searches(item, dimension)
+
+
+def _inside(search, key, block_type: str) -> bool:
+    dimension, center, radius, y_radius, kinds = search
+    place_dimension, pos = key
+    return (place_dimension == dimension and block_type.removeprefix("minecraft:") in kinds
+            and abs(pos[0] - center[0]) <= radius and abs(pos[2] - center[2]) <= radius
+            and abs(pos[1] - center[1]) <= y_radius)
 
 
 def _receipt_edits(receipt: Mapping[str, Any], around: Mapping[str, Any]) -> list[PlacementEdit]:

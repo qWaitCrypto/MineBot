@@ -95,7 +95,6 @@ def main():
     try:
         body.get_state()
         initial = body.ipc.state()
-        assert initial.get("disposable_world") is True
         assert initial.get("player") == args.player
         validated = True
         fixture()

@@ -30,6 +30,7 @@ _BASE_TOOL_NAMES = (
     "engage_entity",
     "ranged_attack",
     "search_for_block",
+    "search_history",
     "mine_block_collect",
     "craft_item",
     "equip_item",
@@ -41,6 +42,7 @@ _BASE_TOOL_NAMES = (
     "place_bed_and_sleep",
     "get_to_block",
     "search_for_entity",
+    "watch_entity",
     "give_player",
     "consume_item",
     "discard_item",
@@ -59,12 +61,15 @@ _BASE_TOOL_NAMES = (
     "use_on_entity",
     "use_on_block",
     "place_block",
+    "build_cells",
     "place_here",
     "dig_down",
     "dig_up",
     "pickup_items",
     "collect_block_domain",
     "read_block",
+    "read_blocks",
+    "scan",
     "read_nearby_blocks",
     "read_area",
     "read_nearby_entities",
@@ -79,11 +84,14 @@ _CLIENT_TOOL_NAMES = (
     "build_structure",
     "clear_area",
     "farm_area",
+    "fish",
+    "swim",
     "elytra_travel",
     "read_body_processes",
     "build_schematic",
     "set_movement",
     "set_walk_gaze",
+    "return_into",
 )
 
 CANONICAL_BODY_TOOL_SPECS = tuple(
@@ -137,7 +145,7 @@ BODY_OBJECTIVE_PROVIDER_TABLE: dict[str, dict[str, str]] = {
 
 
 # Tools whose job is to walk somewhere. On the real client they take an
-# optional look_down (user 2026-11-05: 默认平视，传参之后就低头): the default
+# optional look_down: the default
 # walk is unchanged; with it the Body walks looking at the ground. Whether to
 # use it is the caller's strategy.
 WALKING_TOOL_NAMES = frozenset({
@@ -150,13 +158,8 @@ WALKING_TOOL_NAMES = frozenset({
     "follow_entity",
 })
 
-LOOK_DOWN_PROPERTY = {
-    "type": "boolean",
-    "description": (
-        "Walk looking at the ground; use where looking around is risky, "
-        "e.g. endermen in the End. Without it, your set_walk_gaze setting decides."
-    ),
-}
+# What look_down does is said once, in the system prompt (persona.py), not on every walking tool.
+LOOK_DOWN_PROPERTY = {"type": "boolean"}
 
 
 def with_look_down(tool: RegisteredTool) -> RegisteredTool:

@@ -44,7 +44,7 @@ def make_state(x: float = 0.0, dim: str | None = None) -> BodyState:
 # --- AgentContext -----------------------------------------------------------
 
 def test_goal_single_ownership() -> None:
-    ctx = AgentContext(system_prompt="sys", goal_text="mine 10 iron", goal_reinject_every=3)
+    ctx = AgentContext(system_prompt="sys", goal_text="mine 10 iron")
     ctx.begin_turn()
     check("goal injected on turn 1", "GOAL: mine 10 iron" in ctx.turn_preamble())
     ctx.begin_turn()
@@ -55,8 +55,8 @@ def test_goal_single_ownership() -> None:
     check("goal still visible on turn 4", "GOAL: mine 10 iron" in ctx.turn_preamble())
 
 
-def test_set_goal_resets_cadence() -> None:
-    ctx = AgentContext(system_prompt="sys", goal_text="a", goal_reinject_every=5)
+def test_set_goal_replaces_the_preamble_goal() -> None:
+    ctx = AgentContext(system_prompt="sys", goal_text="a")
     for _ in range(3):
         ctx.begin_turn()
     ctx.set_goal("build a shelter")
@@ -67,7 +67,7 @@ def test_set_goal_resets_cadence() -> None:
 
 
 def test_state_injection_every_turn() -> None:
-    ctx = AgentContext(system_prompt="sys", goal_text="g", goal_reinject_every=2)
+    ctx = AgentContext(system_prompt="sys", goal_text="g")
     ctx.observe_state(make_state(x=12.5, dim="the_nether"))
     ctx.begin_turn()
     pre = ctx.turn_preamble()
@@ -186,7 +186,7 @@ def test_history_tracked() -> None:
 def main() -> int:
     for test in (
         test_goal_single_ownership,
-        test_set_goal_resets_cadence,
+        test_set_goal_replaces_the_preamble_goal,
         test_state_injection_every_turn,
         test_profile_injection,
         test_no_state_no_crash,

@@ -15,6 +15,8 @@ from minebot.game.errors import BodyActionTimeoutError
 from minebot.contract import Action, Body, Position, ToolResult, execution_checkpoint, terminal_event_to_tool_result
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from minebot.body.resource_collection import ResourceCollectionConfig
 
 # A native mining process that shows nothing for this long is reported instead
@@ -79,8 +81,11 @@ def _path_state(body: Body) -> tuple[int, int, str, str, int | None]:
         return 0, 0, "", "", None
     data = read.data if read.ok and isinstance(read.data, dict) else {}
     events = data.get("path_events") if isinstance(data.get("path_events"), dict) else {}
-    failed, started = events.get("CALC_FAILED"), events.get("CALC_STARTED")
+    # The live state projects counters in navigation. path_events accompanies
+    # observer updates and terminals and is absent on ordinary state reads.
     navigation = data.get("navigation") if isinstance(data.get("navigation"), dict) else {}
+    failed = navigation.get("failed_path_calculations", events.get("CALC_FAILED"))
+    started = navigation.get("path_calculations", events.get("CALC_STARTED"))
     scaffold = data.get("scaffold_blocks")
     return ((failed if isinstance(failed, int) else 0), (started if isinstance(started, int) else 0),
             str(data.get("baritone_goal") or "")[:200],
@@ -167,12 +172,69 @@ def _await_with_progress(body: Body, action: Action, inventory_total) -> tuple[T
         return terminal_event_to_tool_result(event), facts
 
 
+def unreachable_words(stalled: dict) -> str | None:
+    """What a mining action stopped for no way to its target measured: the path calculations and where the target
+    is from the Body. None when it stopped for another reason."""
+    if stalled.get("reason") != "path_unreachable":
+        return None
+    where = ""
+    if "target_above_feet" in stalled:
+        where = (f" The target {stalled['target']} is {stalled['target_above_feet']} blocks above the "
+                 f"Body's feet and {stalled['target_horizontal_distance']} blocks away horizontally; "
+                 f"the Body holds {stalled.get('selected_item') or 'nothing'}.")
+        if "scaffold_blocks" in stalled:
+            where += (f" It carries {stalled['scaffold_blocks']} blocks that Baritone may place "
+                      "to climb or bridge.")
+    failed_count = stalled.get("failed_path_calculations") or 0
+    tried = (f"failed {failed_count} path calculations in a row" if failed_count else
+             f"planned {stalled.get('path_calculations_without_moving')} paths without moving")
+    return f"Baritone {tried} and found no way to this target.{where}"
+
+
+def _run_native(body: Body, action: Action, inventory_total) -> tuple[str | None, ToolResult | None, dict | None]:
+    """Send one native mining action and wait for it as _await_with_progress does: (rejection, terminal, stalled)."""
+    accepted = body.execute(action)
+    if not accepted.ok or not accepted.accepted:
+        return accepted.error or "body_rejected", None, None
+    terminal, stalled = _await_with_progress(body, action, inventory_total)
+    return None, terminal, stalled
+
+
+def collect_group(body: Body, targets: list[Position], block_types: tuple[str, ...], expected_drops: tuple[str, ...],
+                  timeout_s: float, *, pickup_reserve_s: float = 0) -> tuple[str | None, ToolResult | None, dict | None]:
+    """Mine the given cells of one connected group in one native collectBlocks action, as a player breaks a vein
+    or a trunk block after block with the key held, and follows the drops once at the end."""
+    blocks = [str(b).removeprefix("minecraft:") for b in block_types]
+    drops = tuple(str(b).removeprefix("minecraft:") for b in expected_drops)
+
+    def inventory_total() -> int:
+        inventory = body.get_state().inventory_counts or {}
+        return sum(inventory.get(item, 0) for item in drops)
+
+    action = Action.create("collectBlocks", {"targets": [list(pos) for pos in targets], "expected_block_ids": blocks,
+                                             "expected_item_ids": list(drops), "timeout_s": timeout_s,
+                                             "pickup_reserve_ms": int(1000 * pickup_reserve_s)})
+    return _run_native(body, action_with_timeout(action, timeout_s), inventory_total)
+
+
+def inside_box(box: object, cell: Position) -> bool:
+    """Whether a cell lies in a scope box given as its payload ({"lo": [x, y, z], "hi": [x, y, z]})."""
+    if not isinstance(box, dict):
+        return True
+    lo, hi = box.get("lo"), box.get("hi")
+    return all(int(lo[i]) <= cell[i] <= int(hi[i]) for i in range(3))
+
+
 def collect_native_cluster(
     body: Body, *, block_types: tuple[str, ...], expected_drops: tuple[str, ...],
     remaining_count: int, dry: bool, config: ResourceCollectionConfig,
     unreachable: dict[Position, float] | None = None,
+    make_room: Callable[..., ToolResult] | None = None,
 ) -> ToolResult | None:
-    """Return None to retain the governed legacy path outside disposable worlds.
+    """Mine the cluster with the client's own process; None for a dry run.
+
+    ``make_room`` frees bag slots as a player does mid-work (InventoryTransactions.make_room): once the drops
+    still to come no longer all fit, before the bag is full, so the work goes on instead of ending inventory_full.
 
     ``unreachable`` remembers targets no path reached and when. They are
     skipped until the memory fades or the caller asks to retry them, so one
@@ -180,16 +242,15 @@ def collect_native_cluster(
     """
     if dry:
         return None
-    process = body.perceive("baritoneState", {})
-    if not process.ok or process.data.get("disposable_world") is not True:
-        return None
     blocks = tuple(str(b).removeprefix("minecraft:") for b in block_types)
     drops = tuple(str(b).removeprefix("minecraft:") for b in expected_drops)
     tree = all(b.endswith(("_log", "_stem")) for b in blocks)
+    bounded = config.within is not None
     def inventory_total() -> int:
         inventory = body.get_state().inventory_counts or {}
         return sum(inventory.get(item, 0) for item in drops)
 
+    from minebot.body.capacity import check_capacity
     before = inventory_total()
     deadline = time.monotonic() + config.max_wall_s
     if unreachable is not None:
@@ -200,6 +261,8 @@ def collect_native_cluster(
     avoided = {tuple(int(value) for value in pos) for pos in config.avoid} | set(unreachable or ())
     attempts, excluded, actions_used = [], set(avoided), 0
     finish_target: Position | None = None
+    # Each make_room receipt; one that frees nothing is not asked again in this call.
+    room_receipts: list[dict] = []
 
     def result(success: bool, reason: str, stalled: dict | None = None) -> ToolResult:
         current = inventory_total()
@@ -207,6 +270,8 @@ def collect_native_cluster(
             "collected": current - before, "requested_count": remaining_count,
             "remaining_count": max(0, remaining_count - (current - before)),
             "attempts": attempts, "collection_strategy": "native_resource_collection"}
+        if room_receipts:
+            metrics["made_room"] = room_receipts
         torches = sum(int(((attempt.get("mine") or {}).get("metrics") or {}).get("torches_placed") or 0)
                       for attempt in attempts)
         if torches:
@@ -220,23 +285,10 @@ def collect_native_cluster(
         if stalled is not None:
             # Top level, so it survives the bounded projection the Agent reads.
             metrics["stalled"] = stalled
-            if stalled.get("reason") == "path_unreachable":
-                where = ""
-                if "target_above_feet" in stalled:
-                    where = (f" The target {stalled['target']} is {stalled['target_above_feet']} blocks above the "
-                             f"Body's feet and {stalled['target_horizontal_distance']} blocks away horizontally; "
-                             f"the Body holds {stalled.get('selected_item') or 'nothing'}.")
-                    if "scaffold_blocks" in stalled:
-                        where += (f" It carries {stalled['scaffold_blocks']} blocks that Baritone may place "
-                                  "to climb or bridge.")
-                failed_count = stalled.get("failed_path_calculations") or 0
-                tried = (f"failed {failed_count} path calculations in a row" if failed_count else
-                         f"planned {stalled.get('path_calculations_without_moving')} paths without moving")
-                suggestion = (
-                    f"Baritone {tried} and found no way to this target.{where} Collections in the next "
-                    f"{UNREACHABLE_MEMORY_S // 60} minutes skip it; pass retry_unreachable=true once the "
-                    "Body has a way to reach it."
-                )
+            suggestion = unreachable_words(stalled)
+            if suggestion is not None:
+                suggestion += (f" Collections in the next {UNREACHABLE_MEMORY_S // 60} minutes skip it; pass "
+                               "retry_unreachable=true once the Body has a way to reach it.")
         return ToolResult(success, reason, can_retry=not success, next_suggestion=suggestion, metrics=metrics)
 
     while time.monotonic() < deadline and actions_used < config.mutation_budget:
@@ -255,20 +307,33 @@ def collect_native_cluster(
         if finishing and finish_target is None:
             return result(True, "resource_collected")
         needed = max(0, remaining_count - (current - before))
+        # Drop ids are alternatives (e.g. different species of log), not a shopping list.
+        if needed and drops:
+            check = check_capacity(body, {item: needed for item in drops})
+            if check['fits'] is False and make_room is not None and not any(
+                    not receipt.get('success') for receipt in room_receipts):
+                room = make_room(slots=max(1, int(check['missing_slots'] or 1)), keep=drops)
+                room_receipts.append(room.to_payload())
+                if room.success:
+                    check = check_capacity(body, {item: needed for item in drops})
+            if all(n == 0 for n in check['fit_by_item'].values()):
+                return result(False, 'inventory_full', {'reason': 'inventory_full', **check})
+            if len(drops) == 1 and check['fits'] is False:
+                needed = check['fit_by_item'][drops[0]]
         timeout = min(300.0, deadline - time.monotonic())
         if timeout <= 0:
             break
         cluster: list[Position] = []
         anchor = finish_target if finishing else None
         finish_target = None
-        if tree and not finishing:
+        if (tree or bounded) and not finishing:
             scan = body.perceive("findBlocks", {"block_types": list(blocks),
                 "radius": config.search_radius, "y_radius": min(64, max(16, config.search_radius)), "limit": 256})
             if not scan.ok:
                 return result(False, scan.error or "resource_search_failed")
             candidates = [tuple(int(cell[k]) for k in ("x", "y", "z"))
                           for cell in scan.data.get("blocks", [])]
-            candidates = [pos for pos in candidates if pos not in excluded]
+            candidates = [pos for pos in candidates if pos not in excluded and inside_box(config.within, pos)]
             if not candidates:
                 return result(False, "resource_candidates_not_found")
             origin = body.get_state().pos
@@ -282,13 +347,17 @@ def collect_native_cluster(
             probe_limit = min(257, needed + finish_allowance + 1)
             cluster = resource_cluster(body, anchor, blocks, probe_limit,
                 tree=tree or all(b.endswith("_ore") for b in blocks), include_neighbors=finishing)
-            cluster = [pos for pos in cluster if tuple(pos) not in avoided]
+            cluster = [pos for pos in cluster if tuple(pos) not in avoided and inside_box(config.within, pos)]
             if not cluster:
                 if finishing:
                     return result(True, "resource_collected")
                 excluded.add(anchor)
                 continue
-            if len(cluster) >= probe_limit or len(cluster) > 256:
+            if bounded:
+                # Under a scope the work keeps to the cells in its box: what is found there is mined, and never a
+                # MineProcess that goes wherever the resource is.
+                cluster = cluster[:256]
+            elif len(cluster) >= probe_limit or len(cluster) > 256:
                 cluster = []
         if finishing and not cluster:
             return result(True, "resource_collected")
@@ -308,11 +377,9 @@ def collect_native_cluster(
                 native_blocks = [item]
             action = Action.create("mineResource", {"blocks": native_blocks, "item": item,
                 "quantity": needed, "timeout_s": timeout})
-        action = action_with_timeout(action, timeout)
-        accepted = body.execute(action)
-        if not accepted.ok or not accepted.accepted:
-            return result(False, accepted.error or "body_rejected")
-        terminal, stalled = _await_with_progress(body, action, inventory_total)
+        rejected, terminal, stalled = _run_native(body, action_with_timeout(action, timeout), inventory_total)
+        if rejected is not None:
+            return result(False, rejected)
         attempts.append({"target": list(anchor) if anchor is not None else None,
                          "targets": [list(pos) for pos in cluster], "action": action.name,
                          "mine": terminal.to_payload(), **({"no_progress": stalled} if stalled else {})})

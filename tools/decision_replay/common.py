@@ -43,6 +43,8 @@ def frame_choice(payload: dict, answers: dict) -> str:
     when d says safe. A standalone intent/place question has its own choice.
     """
     questions = payload["questions"]
+    if "act" in questions:
+        return answers["act"]["choice"]
     key = "p" if "d" in questions and answers["d"]["choice"] == "in_danger" else "q"
     if key not in questions:
         key = next(iter(questions))

@@ -5,22 +5,93 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import sqlite3
 import threading
+from bisect import bisect_left
 from collections import Counter
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
 from agents import SQLiteSession, SessionSettings
-from agents.run_config import CallModelData, ModelInputData
 
 from minebot.app.observability import sanitize_observation
-from minebot.app.prompt_cache import current_context_item
-from minebot.app.runtime_state import RuntimeScope, RuntimeStateStore
+from minebot.app.runtime_state import RuntimeScope, RuntimeStateStore, WalCheckpointer
 
 CONVERSATION_WINDOW_TURNS = 12
-MODEL_INPUT_MAX_ITEMS = 96
-MODEL_INPUT_MAX_CHARS = 64_000
+# What the persistent session hands a turn, in characters of stored items. The
+# window is only a bound on what one request has to read through. Forgetting is
+# the compactor's work (context_compaction.py): it replaces the older part by
+# notes when a request reaches its threshold, and its boundary has to stay
+# inside the window, or turns leave without ever being summarised. The window
+# moves a step at a time, because a request whose first item moved repeats
+# nothing of the one before it and the provider cache misses on all of it.
+CONVERSATION_WINDOW_KEEP_CHARS = 900_000
+CONVERSATION_WINDOW_STEP_CHARS = 300_000
+# Handles of compacted turns the summary names, newest last. The summary is in
+# every model input; one handle per compacted turn, never dropped, grows over
+# days of play into most of each input. Older handles are found with query_conversation_archive.
+COVERED_HANDLES_SHOWN = 20
+
+
+def conversation_db_path(state_db_path: str | Path) -> str | Path:
+    """The conversation's own file beside the runtime state database.
+
+    The SDK's commits on a shared file held its write lock while the state
+    store's writes on the event loop waited for it, seconds at a time.
+    """
+    if str(state_db_path) == ":memory:":
+        return state_db_path
+    path = Path(state_db_path)
+    return path.with_name(f"{path.stem}.conversation{path.suffix}")
+
+
+def rebind_conversation(state_db_path: str | Path, old: RuntimeScope, new: RuntimeScope, *,
+                        dry_run: bool) -> dict[str, int]:
+    """Move the SDK sessions whose ids name the old scope, in the conversation's own file
+    (RuntimeStateStore.rebind_scope moves the rest): rows per table."""
+    path = Path(conversation_db_path(state_db_path))
+    if not path.exists():
+        return {}
+    counts: dict[str, int] = {}
+    with closing(sqlite3.connect(path)) as connection, connection:
+        tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        for table in ("agent_sessions", "agent_messages"):
+            if table not in tables:
+                continue
+            if connection.execute(f"SELECT 1 FROM {table} WHERE instr(session_id, ?) > 0 LIMIT 1",
+                                  (new.key,)).fetchone():
+                raise ValueError(f"new scope already has data in {table}")
+            counts[table] = connection.execute(
+                f"SELECT COUNT(*) FROM {table} WHERE instr(session_id, ?) > 0", (old.key,)).fetchone()[0]
+            if not dry_run:
+                connection.execute(f"UPDATE {table} SET session_id = replace(session_id, ?, ?) "
+                                   "WHERE instr(session_id, ?) > 0", (old.key, new.key, old.key))
+    return counts
+
+
+class _ConversationSQLiteSession(SQLiteSession):
+    """The SDK session with the state store's WAL settings: a commit does not
+    fsync, and a background thread checkpoints (WalCheckpointer)."""
+
+    def __init__(self, session_id: str, db_path: str | Path) -> None:
+        super().__init__(session_id=session_id, db_path=db_path)
+        self._checkpointer = None if self._is_memory_db else WalCheckpointer(
+            db_path, name="conversation-checkpoint")
+
+    def _get_connection(self):
+        fresh = not self._is_memory_db and not hasattr(self._local, "connection")
+        connection = super()._get_connection()
+        if fresh:
+            connection.execute("PRAGMA synchronous=NORMAL")
+            connection.execute("PRAGMA wal_autocheckpoint=0")
+        return connection
+
+    def close(self) -> None:
+        super().close()
+        if self._checkpointer is not None:
+            self._checkpointer.close()
 
 
 class WindowedConversationSession:
@@ -91,8 +162,7 @@ class PersistentWindowedConversationSession:
     index that grow with each write. Rereading, resanitizing and rewriting the
     whole stream on every write held the event loop for 5-15 s once the
     conversation reached 11590 items (63 MB), and the Body loop, the Decision
-    channel and the IPC readers stopped with it (living-continuity-20261017
-    §1.2). Every write now costs what it adds.
+    channel and the IPC readers stopped with it. Every write now costs what it adds.
     """
 
     def __init__(
@@ -100,15 +170,22 @@ class PersistentWindowedConversationSession:
         session_id: str,
         db_path: str | Path,
         *,
-        max_turns: int = CONVERSATION_WINDOW_TURNS,
+        max_turns: int | None = None,
+        keep_chars: int = CONVERSATION_WINDOW_KEEP_CHARS,
+        step_chars: int = CONVERSATION_WINDOW_STEP_CHARS,
         archive_store: RuntimeStateStore | None = None,
         scope: RuntimeScope | None = None,
     ) -> None:
         if str(db_path) != ":memory:":
             Path(db_path).expanduser().parent.mkdir(parents=True, exist_ok=True)
         self.session_id = session_id
-        self.max_turns = max(1, int(max_turns))
-        self._session = SQLiteSession(session_id=session_id, db_path=db_path)
+        # A turn count, when given, is the whole rule (the last max_turns
+        # turns); without one the window is counted in characters.
+        self.max_turns = None if max_turns is None else max(1, int(max_turns))
+        self.keep_chars = max(1, int(keep_chars))
+        self.step_chars = max(1, int(step_chars))
+        # db_path names the runtime state database; the conversation keeps its own file beside it.
+        self._session = _ConversationSQLiteSession(session_id, conversation_db_path(db_path))
         self.session_settings = self._session.session_settings
         if (archive_store is None) != (scope is None):
             raise ValueError("archive_store and scope must be provided together")
@@ -122,7 +199,7 @@ class PersistentWindowedConversationSession:
     async def get_items(self, limit: int | None = None) -> list[Any]:
         async with self._lock:
             index = await self._loaded()
-            items = bounded_session_input([], index.items, max_turns=self.max_turns)
+            items = index.items[self._window_start(index):]
         if limit is not None:
             if limit <= 0:
                 return []
@@ -157,19 +234,26 @@ class PersistentWindowedConversationSession:
         async with self._lock:
             await self._session.clear_session()
             if self.archive_store is not None and self.scope is not None:
-                self.archive_store.clear_conversation_archive(self.scope)
+                await asyncio.to_thread(self.archive_store.clear_conversation_archive, self.scope)
             self._index = _ArchiveIndex()
             self._revision += 1
 
     def close(self) -> None:
         self._session.close()
 
+    def _window_start(self, index: "_ArchiveIndex") -> int:
+        if self.max_turns is not None:
+            return index.turn_window_start(self.max_turns)
+        return index.char_window_start(keep_chars=self.keep_chars, step_chars=self.step_chars)
+
     def summary_payload(self) -> dict[str, object] | None:
         if self.scope is None or self._index is None:
             return None
         if self._summary is None or self._summary[0] != self._revision:
+            window = ({"max_turns": self.max_turns} if self.max_turns is not None
+                      else {"live_start": self._window_start(self._index)})
             self._summary = (self._revision, {
-                **self._index.summary(self.scope, max_turns=self.max_turns),
+                **self._index.summary(self.scope, **window),
                 "archive_revision": self._revision,
                 "archive_item_count": len(self._index.items),
             })
@@ -269,6 +353,8 @@ class _ArchiveIndex:
         self.items: list[Any] = []
         self._chars: list[int] = [0]
         self._starts: list[int] = []
+        # Characters stored before each turn start, for the character window.
+        self._start_chars: list[int] = []
         self._sealed: list[bool] = []
         self._turn_summaries: dict[int, dict[str, object]] = {}
         self._open = _OpenTurn()
@@ -283,6 +369,7 @@ class _ArchiveIndex:
             if self._starts:
                 self._sealed.append(self._open.closed())
             self._starts.append(index)
+            self._start_chars.append(self._chars[index])
             self._open = _OpenTurn()
         elif self._starts:
             self._open.add(index - self._starts[-1], item)
@@ -302,10 +389,37 @@ class _ArchiveIndex:
             })
         return turns
 
-    def summary(self, scope: RuntimeScope, *, max_turns: int) -> dict[str, object]:
+    def turn_window_start(self, max_turns: int) -> int:
+        """First item of the last max_turns turns."""
+        return self._starts[-max_turns] if len(self._starts) > max_turns else 0
+
+    def char_window_start(self, *, keep_chars: int, step_chars: int) -> int:
+        """First item of the character window: a turn start, moved a step at a time.
+
+        The stream is cut into steps of step_chars; the window starts at the
+        first turn of the latest step that still leaves keep_chars behind it.
+        It is a function of the stored stream alone, so a restart finds the
+        same window, and it stays put until a whole further step is written.
+        """
+        limit = self._chars[-1] - keep_chars
+        step = limit // step_chars if limit > 0 else 0
+        while step > 0:
+            at = bisect_left(self._start_chars, step * step_chars)
+            if at < len(self._starts) and self._start_chars[at] <= limit:
+                return self._starts[at]
+            step -= 1
+        return 0
+
+    def summary(self, scope: RuntimeScope, *, max_turns: int | None = None,
+                live_start: int | None = None) -> dict[str, object]:
         turns = self.closed_turns(scope)
-        compacted = turns[:-max_turns] if len(turns) > max_turns else []
-        live_start = self._starts[-max_turns] if len(self._starts) > max_turns else 0
+        if live_start is None:
+            compacted = turns[:-max_turns] if len(turns) > max_turns else []
+            live_start = self.turn_window_start(max_turns)
+            live_turns = min(len(turns), max_turns)
+        else:
+            compacted = [turn for turn in turns if self._starts[int(turn["ordinal"]) - 1] < live_start]
+            live_turns = len(turns) - len(compacted)
         recent = []
         for turn in compacted[-20:]:
             # Compacted turns are never the open one, so their items are fixed.
@@ -316,9 +430,10 @@ class _ArchiveIndex:
         return {
             "scope_key": scope.key,
             "total_closed_turns": len(turns),
-            "live_turns": min(len(turns), max_turns),
+            "live_turns": live_turns,
             "compacted_turns": len(compacted),
-            "covered_turn_handles": [turn["handle"] for turn in compacted],
+            "covered_turn_handles": [turn["handle"] for turn in compacted[-COVERED_HANDLES_SHOWN:]],
+            "covered_turn_handles_omitted": max(0, len(compacted) - COVERED_HANDLES_SHOWN),
             "recent_compacted": copy.deepcopy(recent),
             "live_item_count": len(self.items) - live_start,
             "live_item_chars": self._list_chars(live_start, len(self.items)),
@@ -385,85 +500,13 @@ def bounded_session_input(
     return combined[user_turn_starts[-max_turns] :]
 
 
-def bounded_model_input(data: CallModelData[Any], *, live_context: str = "") -> ModelInputData:
-    """Bound one long SDK run while retaining the current request and closed tool pairs.
+def joined_session_input(history: list[Any], new_items: list[Any]) -> list[Any]:
+    """The session's window and the new items, whole.
 
-    Instructions are returned untouched: they are the cached head of the request
-    (``prompt_cache.py``). ``live_context`` and the window notice, which both move
-    between calls, ride together as the one trailing CURRENT_CONTEXT item.
+    The session bounded what it returned; cutting again here, by another rule,
+    would move the start of the request between two turns.
     """
-
-    original = data.model_data.input
-    bounded = bounded_model_input_items(original)
-    notice = None
-    if len(bounded) != len(original):
-        notice = (
-            "MODEL_INPUT_WINDOW complete=true "
-            f"omitted_items={len(original) - len(bounded)} retained_items={len(bounded)}. "
-            "Current task, Body state, active Skills, and recent complete tool results in this "
-            "request are authoritative. Use conversation archive tools only when an older exact "
-            "exchange is materially needed."
-        )
-    context_item = current_context_item(live_context, notice or "")
-    if context_item is None:
-        return data.model_data
-    return ModelInputData(
-        input=[*bounded, context_item],
-        instructions=data.model_data.instructions,
-    )
-
-
-def bounded_model_input_items(
-    items: list[Any],
-    *,
-    max_items: int = MODEL_INPUT_MAX_ITEMS,
-    max_chars: int = MODEL_INPUT_MAX_CHARS,
-) -> list[Any]:
-    """Keep a recent coherent suffix without splitting function call/result pairs."""
-
-    max_items = max(1, int(max_items))
-    max_chars = max(1, int(max_chars))
-    if len(items) <= max_items and model_input_chars(items) <= max_chars:
-        return list(items)
-
-    latest_user = next(
-        (index for index in range(len(items) - 1, -1, -1) if _session_item_role(items[index]) == "user"),
-        None,
-    )
-    selected: set[int] = set()
-    if latest_user is not None:
-        selected.add(latest_user)
-
-    pair_indices: dict[str, set[int]] = {}
-    for index, item in enumerate(items):
-        if _session_item_type(item) not in {"function_call", "function_call_output"}:
-            continue
-        call_id = _session_item_call_id(item)
-        if call_id:
-            pair_indices.setdefault(call_id, set()).add(index)
-
-    selected_chars = sum(_model_item_chars(items[index]) for index in selected)
-    retained_suffix_item = False
-    for index in range(len(items) - 1, -1, -1):
-        if index in selected:
-            continue
-        group = {index}
-        call_id = _session_item_call_id(items[index])
-        if call_id and _session_item_type(items[index]) in {"function_call", "function_call_output"}:
-            group.update(pair_indices.get(call_id, ()))
-        group.difference_update(selected)
-        group_chars = sum(_model_item_chars(items[item_index]) for item_index in group)
-        exceeds_window = (
-            len(selected) + len(group) > max_items
-            or selected_chars + group_chars > max_chars
-        )
-        if exceeds_window and retained_suffix_item:
-            break
-        selected.update(group)
-        selected_chars += group_chars
-        retained_suffix_item = True
-
-    return [item for index, item in enumerate(items) if index in selected]
+    return [*history, *new_items]
 
 
 def model_input_chars(items: list[Any]) -> int:
@@ -498,16 +541,8 @@ def _session_item_role(item: Any) -> object:
     return getattr(item, "role", None)
 
 
-def _session_item_type(item: Any) -> str:
-    if isinstance(item, dict):
-        return str(item.get("type") or "")
-    return str(getattr(item, "type", "") or "")
 
 
-def _session_item_call_id(item: Any) -> str:
-    if isinstance(item, dict):
-        return str(item.get("call_id") or item.get("id") or "")
-    return str(getattr(item, "call_id", None) or getattr(item, "id", None) or "")
 
 
 def _model_item_chars(item: Any) -> int:
@@ -607,12 +642,9 @@ def _item_text(item: dict[str, object]) -> str:
 
 __all__ = [
     "CONVERSATION_WINDOW_TURNS",
-    "MODEL_INPUT_MAX_CHARS",
-    "MODEL_INPUT_MAX_ITEMS",
     "PersistentWindowedConversationSession",
     "WindowedConversationSession",
-    "bounded_model_input",
-    "bounded_model_input_items",
     "bounded_session_input",
+    "joined_session_input",
     "model_input_chars",
 ]

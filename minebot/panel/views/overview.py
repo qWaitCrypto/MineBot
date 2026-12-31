@@ -5,7 +5,7 @@ from __future__ import annotations
 from rich.cells import cell_len
 
 from minebot.panel import theme
-from minebot.panel.canvas import BOX_DASHED, BOX_ROUND, Canvas, fit, pad, wrap
+from minebot.panel.canvas import Canvas, fit, pad, wrap
 from minebot.panel.model import PHASE_LABELS, REQUEST_PHASES, Call, PanelState, percentile
 from minebot.panel.views.common import (
     GROUP_LABELS,

@@ -1,4 +1,4 @@
-"""Going home across dimensions and the portal pairs it needs (vision-and-home-20261028.md §7.7 item 4)."""
+"""Going home across dimensions and the portal pairs it needs."""
 import asyncio
 from types import SimpleNamespace
 
@@ -83,6 +83,26 @@ def test_a_dimension_change_between_living_frames_is_a_portal_walk(tmp_path):
     assert link["to"] == {"dimension": "minecraft:the_nether", "pos": [15, 70, 12]}
     assert events[-1] == ("portal_walked", {"from_dimension": "minecraft:overworld", "from_pos": [120.6, 64.0, 100.4],
                                             "to_dimension": "minecraft:the_nether", "to_pos": [15.5, 70.0, 12.5]})
+
+
+def test_first_lite_progress_in_a_new_call_can_already_be_across_the_portal(tmp_path):
+    from minebot.app.execution_snapshot import ExecutionSnapshots
+
+    loop, store, events = loop_with(tmp_path)
+    prior = alive("minecraft:overworld", [194.82, 70, -196.48])
+    loop._frame({"facts": {**prior, "snapshot_seq": 9, "entities": [{"name": "cow"}], "time": 12000}})
+    snapshots = ExecutionSnapshots()
+    snapshots.begin("next", "move_to")
+    landing = alive("minecraft:the_nether", [32.5, 44, -16.48])
+    snapshots.observe("next", {**landing, "lite": True})
+    arrived = loop._frame(snapshots.current())["facts"]
+    assert not {"snapshot_seq", "entities", "time"} & arrived.keys()
+    loop._frame({"facts": alive("minecraft:the_nether", [31.6, 44, -16.5])})
+    [crossing] = [item for event, item in events if event == "portal_walked"]
+    assert crossing["from_pos"] == prior["position"]
+    assert crossing["to_pos"] == [32.5, 44, -16.5]
+    [pair] = store.world.portals()
+    assert pair["from"]["pos"] == [194, 70, -197] and pair["to"]["pos"] == [32, 44, -17]
 
 
 def test_a_death_or_respawn_between_frames_is_not_a_portal_walk(tmp_path):

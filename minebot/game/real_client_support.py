@@ -64,7 +64,7 @@ SUPPORTED_26_1_2 = SupportMatrixEntry(
     ),
     status=SupportStatus.SUPPORTED,
     evidence=(
-        "Phase A and Body conformance evidence: the pinned tuple starts, joins, "
+        "The tested client starts, joins, "
         "reaches terrain, mines with an inventory delta, cancels within a "
         "measured bound, and exposes all eight main Baritone process families"
     ),

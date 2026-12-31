@@ -1,26 +1,9 @@
-"""F3 Memory System — one recall interface over all persistent knowledge.
+"""Define a common query and result format for persistent knowledge.
 
-brain-cognitive-framework.md §6. Five stores already answer "what do I know"
-(explicit memory, conversation archive, observation archive, Skills, advisory
-wiki) through five different query surfaces. Every long-term feature —
-semantic retrieval, team memory, reflection distillation — is a "remember
-things" feature, and without one interface each would grow a private query
-path.
-
-This module owns the *contract*, not the storage: query/result types, the
-bounded-projection rule, and the evidence-handle discipline. `app/recall.py`
-supplies the fan-out over the concrete stores.
-
-Two rules the types enforce by construction:
-
-- **Recall returns projections, never full payloads.** Every item carries a
-  resolvable ``handle`` so the model can fetch the complete artifact through
-  the existing archive tools when it actually needs it.
-- **Provenance is source-as-trust, not a confidence score.** ``provenance``
-  names where a fact came from; it never asserts how true it is
-  (`memory-and-knowledge.md`).
-
-Framework-agnostic: imports only stdlib.
+The application queries explicit memory, conversation and observation
+archives, Skills and the advisory wiki. Each result contains a bounded
+summary, its source and a handle for retrieving the full artifact.
+Provenance identifies the source without assigning a confidence score.
 """
 
 from __future__ import annotations
